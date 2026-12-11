@@ -30,10 +30,10 @@ See ROADMAP.md and GitHub issues for work breakdown. Do not wait for the full pl
 - No alternative Node/CLI/REST runtime adapters unless reproducible blockers justify a superseding ADR. Node may be used as a diagnostic baseline only. Caddy, BoxLite shim and native assets may be distributed alongside the compiled executable.
 - Scale-to-zero and general-purpose backend services are deferred; mandatory safety controls are not.
 
-## Execution protocol (SDD)
+## Development workflow
 
 1. Read this file, ROADMAP.md, relevant GitHub issue, docs/requirements.md, docs/architecture.md, docs/threat-model.md and relevant ADRs. Inspect current implementation and tests before proposing changes.
-2. Work on one dependency-ready issue at a time. Establish scope, acceptance criteria, explicit non-goals, invariants, test plan and failure cases before implementation. Resolve ambiguities from repository evidence; ask the owner only for material decisions that cannot safely be inferred.
+2. Work on one dependency-ready issue at a time. Understand the issue scope and acceptance criteria before implementation. Use the development approach appropriate to the task; SDD and separate specification documents are not required. Resolve ambiguities from repository evidence; ask the owner only for material decisions that cannot safely be inferred.
 3. M0 (#1–#4) is a mandatory technical validation gate before production runtime implementation. Use pinned versions and disposable Linux KVM environments. Prove Bun native SDK lifecycle, compiled clean-host execution, required native assets, Docker KVM least privilege, networking, resource isolation and representative Astro/Elysia workloads. A desk-research finding is not a successful experiment.
 4. Implement the smallest complete vertical slice meeting the issue criteria. Keep TypeScript strict, interfaces typed, error handling explicit, migrations reproducible and commits scoped. Avoid speculative abstractions, unrelated refactors, duplicate frameworks and production stubs. Test doubles are acceptable only in tests.
 5. Run relevant unit, integration and real-environment acceptance tests. Test negative paths, cancellation, cleanup, restart and reconciliation where applicable. Record exact commands, versions, observed results, limitations and unresolved failures. Never fabricate benchmark or test outcomes.
