@@ -14,7 +14,7 @@ Agent-first, self-hosted application hosting engine for Astro and Elysia applica
 
 ## Architecture
 
-TypeScript control plane, Elysia API, Astro dashboard, SQLite/Drizzle metadata, Caddy gateway, BoxLite candidate runtime. Bun is preferred, but Node.js with tsup is an alternative subject to compatibility tests. No Next.js, NestJS, Coolify, Dokploy or Kubernetes dependency.
+TypeScript control plane, Elysia API, Astro dashboard, SQLite/Drizzle metadata, Caddy gateway, BoxLite native SDK, Bun runtime and compiled executable are the selected architecture; integration and packaging remain subject to M0 acceptance tests. No Next.js, NestJS, Coolify, Dokploy or Kubernetes dependency.
 
 ## Project status
 
