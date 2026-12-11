@@ -1,0 +1,5 @@
+# Distribution
+
+Native Linux: versioned release, systemd supervision, dedicated service identities, configurable data root, doctor checks and graceful shutdown. OCI: Docker Compose example with /dev/kvm mapping subject to M0; validate exact permissions, cgroups, networking, PID reaping and persistence. No blanket privileged mode or docker.sock. Same metadata schema, API and behavior across modes. Do not require Docker for native installation.
+
+Data root: config, database, artifacts/releases, runtime persistent volumes, gateway config/certs, encrypted secrets and backup manifests. Runtime caches and ephemeral VM state are rebuildable. Backup must coordinate SQLite consistency and persistent volume data, record versions/checksums, protect keys and test restore on clean host. Do not assume VM snapshots portable. External DB/storage requires separate backup policy. Upgrade uses versioned migrations and documented recovery; CLI doctor/start/stop/status/backup/restore as appropriate. No claims of one-command migration until verified.
