@@ -1,0 +1,24 @@
+# Requirements
+
+## Functional
+
+FR-01 Projects and typed deployments (static, SSR, API).
+FR-02 Source/prebuilt artifact upload with checksum, size and format validation; Git optional.
+FR-03 Isolated reproducible build with bounded CPU/RAM/disk/time and captured logs.
+FR-04 Unique preview URL on wildcard platform domain; previews can expire or be explicitly deleted.
+FR-05 Publish approved release without rebuilding; stable production URL; rollback to retained release.
+FR-06 Custom domain ownership verification, unique assignment, TLS and removal.
+FR-07 REST/MCP expose project/deploy/status/log/publish/rollback/delete/domain operations with scoped authorization.
+FR-08 Durable asynchronous jobs, cancellation, idempotency and crash reconciliation.
+FR-09 Dynamic workloads use hardware isolation; readiness-gated routing and resource quotas.
+FR-10 Native Linux and OCI distribution; doctor, upgrade, consistent backup/restore.
+FR-11 Astro dashboard consumes same authorized API; no privileged bypass.
+FR-12 Optional database/storage provisioning and scale-to-zero only after core validation.
+
+## Nonfunctional
+
+No tenant code on host; no per-static-site VM; deny cross-tenant data access; private management endpoints; auditable mutations; bounded resource use; deterministic deployment behavior; recoverable failures; documented backup consistency and restore tests. Measure cold starts, RAM, CPU, throughput and build duration; do not promise unmeasured capacities.
+
+## Scope
+
+Astro SSG/SSR and Elysia; TypeScript control plane. Bun preferred but undecided; Node/tsup fallback. Caddy, SQLite/Drizzle, filesystem and BoxLite candidate. Single node. No Next/Nest, Coolify/Dokploy, Kubernetes or general-purpose BaaS in first release.
