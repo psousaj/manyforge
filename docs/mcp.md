@@ -1,0 +1,3 @@
+# MCP interface (proposal)
+
+Tools: create_project, upload_source (bounded reference/upload flow), deploy_preview, get_deployment, get_job, get_logs, publish, rollback, add_domain, verify_domain, remove_domain, delete_preview, delete_project. Reuse REST/domain services and authorization; no alternate privileged execution path. Return structured IDs, URLs, status and errors. Scope destructive actions and protect live releases. Never accept arbitrary shell commands or host paths. Large artifacts should use bounded upload API rather than embedding binary in MCP messages. SDK and dashboard use same contracts.
