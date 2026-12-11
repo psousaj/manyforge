@@ -1,0 +1,3 @@
+# REST API (proposal)
+
+Versioned /v1 resources: projects, deployments, artifacts, jobs, domains and audit events. Create project; upload source/artifact (streaming or signed bounded upload); create deployment; get status/logs; publish; rollback; delete preview; add/verify/remove domain. Async mutations return job ID and status URL. Idempotency-Key for retryable mutations, typed error codes, pagination, correlation IDs and scoped tokens. Separate public site traffic from management API; no unauthenticated management or direct Caddy access. Use OpenAPI generated from Elysia contracts once runtime selected. Exact schemas and status codes require implementation ADR/spec.
