@@ -21,4 +21,4 @@ No tenant code on host; no per-static-site VM; deny cross-tenant data access; pr
 
 ## Scope
 
-Astro SSG/SSR and Elysia; TypeScript control plane. Bun preferred but undecided; Node/tsup fallback. Caddy, SQLite/Drizzle, filesystem and BoxLite candidate. Single node. No Next/Nest, Coolify/Dokploy, Kubernetes or general-purpose BaaS in first release.
+Astro SSG/SSR and Elysia; TypeScript control plane. Bun + native BoxLite SDK + compiled executable selected; M0 acceptance tests required. Caddy, SQLite/Drizzle and filesystem. Single node. No Next/Nest, Coolify/Dokploy, Kubernetes or general-purpose BaaS in first release.
