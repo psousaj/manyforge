@@ -1,0 +1,5 @@
+# Deployment lifecycle
+
+Proposed states: received -> validating -> queued -> building (source only) -> ready -> preview available. Failure/cancellation are explicit terminal job outcomes; retry creates an attempt with logs. Production is a project/service pointer to a ready immutable release, not a mutable build state.
+
+Upload checksums and manifests; allocate job with idempotency key; run source build in disposable sandbox; validate output and atomically persist artifact. Route preview using unique deployment ID and configurable expiry. For dynamic workload, require health before exposing upstream. Publish switches production pointer to the exact approved artifact (no rebuild); failed route update reconciles to previous safe state. Rollback selects retained release. Deletion removes preview route and runtime; cannot delete active production release without explicit replacement/unpublish. Reference-count retained artifacts, protect active jobs and make cleanup retryable. Persist intent before external mutations; reconcile after restart. Log correlation IDs and audit transitions.
