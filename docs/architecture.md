@@ -2,7 +2,7 @@
 
 ## Boundaries
 
-Agents -> authenticated REST/MCP -> TypeScript control plane -> job scheduler -> artifact store / sandbox runtime / gateway adapter. Public traffic -> Caddy -> static release directory or private dynamic endpoint. SQLite + Drizzle owns desired state and job metadata. Caddy admin API and runtime management are private. Dashboard: Astro. API: Elysia. Bun preferred pending M0; Node.js plus tsup is an alternative. BoxLite is a candidate, not a proven dependency; Firecracker is a possible alternative. Cloudflare is optional.
+Agents -> authenticated REST/MCP -> TypeScript control plane -> job scheduler -> artifact store / sandbox runtime / gateway adapter. Public traffic -> Caddy -> static release directory or private dynamic endpoint. SQLite + Drizzle owns desired state and job metadata. Caddy admin API and runtime management are private. Dashboard: Astro. API: Elysia. Bun + native BoxLite SDK + compiled executable is the accepted target. Integration, isolation and distribution remain unvalidated; alternatives require a new ADR. Cloudflare is optional.
 
 ## Workloads
 
@@ -12,7 +12,7 @@ Agents -> authenticated REST/MCP -> TypeScript control plane -> job scheduler ->
 
 ## Runtime boundary
 
-Typed adapter: create/start/stop/destroy, exec with argv, copyIn/copyOut, exposePort, stats, inspect/list. Explicit capabilities and typed failures; no silent fallback to host execution. Separate build and runtime identities, bounded resources, private networks, reconciliation after crashes. SDK native bindings, CLI or private REST are candidates, measured in M0.
+Typed adapter: create/start/stop/destroy, exec with argv, copyIn/copyOut, exposePort, stats, inspect/list. Explicit capabilities and typed failures; no silent fallback to host execution. Separate build and runtime identities, bounded resources, private networks, reconciliation after crashes. Use native SDK bindings; validate lifecycle and compiled packaging in M0.
 
 ## State and storage
 
