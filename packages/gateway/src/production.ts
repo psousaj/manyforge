@@ -2,7 +2,8 @@
  * Production-serving core: `{projectSiteLabel}.<siteBaseDomain>` -> the project's live release.
  *
  * Trust model and assumptions (shared serving code is in `serve.ts`):
- * - Public by design: no authentication and no cookies are read or set. Customer exposure still
+ * - Public by design: artifact serving reads and sets no cookies. (`/api/auth/*` is the exception:
+ *   it is reserved for ManyForge Auth, see `auth-route.ts`.) Customer exposure still
  *   needs separate owner approval (ADR 0007); this handler is not a listener.
  * - The host label is the project id in its canonical `prj_<uuid>` form with `_` swapped for `-`
  *   (see `projectSiteLabel`). There is no separate slug system; a project with any other id
@@ -22,6 +23,7 @@
  */
 import type { ArtifactStore } from "@manyforge/artifacts";
 import type { ReleaseStore } from "@manyforge/storage";
+import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
 import { assertSiteDomainSeparate, normalizeBaseDomain, parseSiteHost } from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
 import { bare, createDescriptorCache, serveArtifactPath, type ServePolicy } from "./serve";
@@ -43,9 +45,19 @@ export type ProductionGatewayOptions = {
    * refused when `previewBaseDomain` is `example.com`).
    */
   readonly previewBaseDomain?: string;
+  /**
+   * ManyForge Auth. Without it `/api/auth/*` is an empty 404 (never an artifact file). With it,
+   * the site's project is answered whether or not a release is published.
+   */
+  readonly auth?: AuthRoutes;
+  /** Canonical IP literals of reverse proxies whose `X-Forwarded-For` may be believed. */
+  readonly trustedProxies?: ReadonlySet<string>;
 };
 
-export type ProductionGateway = { readonly fetch: (request: Request) => Promise<Response> };
+export type ProductionGateway = {
+  /** `peer` identifies the connection (Bun's `server`); it only feeds the auth client address. */
+  readonly fetch: (request: Request, peer?: PeerInfo) => Promise<Response>;
+};
 
 const PRODUCTION_POLICY: ServePolicy = {
   immutableCacheControl: "public, max-age=31536000, immutable",
@@ -61,10 +73,20 @@ export function createProductionGateway(options: ProductionGatewayOptions): Prod
   const { releases, artifacts } = options;
   const { load } = createDescriptorCache(artifacts);
 
-  async function handle(request: Request): Promise<Response> {
+  const trustedProxies = options.trustedProxies ?? new Set<string>();
+
+  async function handle(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const target = splitRequestTarget(request.url);
     const projectId = target && parseSiteHost(target.authority, siteBaseDomain);
     if (!target || !projectId) return bare(404);
+
+    // Reserved before the release lookup and artifact resolution: an artifact file never answers it.
+    const authPath = classifyAuthPath(target.rawPath);
+    if (authPath !== "none") {
+      if (authPath === "invalid") return bare(400);
+      if (options.auth === undefined) return bare(404);
+      return forwardAuth({ auth: options.auth, projectId, request, target, surface: "site", peer, trustedProxies });
+    }
     if (request.method !== "GET" && request.method !== "HEAD") return bare(405, { Allow: "GET, HEAD" });
 
     const release = releases.current(projectId); // read per request, never cached
@@ -78,9 +100,9 @@ export function createProductionGateway(options: ProductionGatewayOptions): Prod
   }
 
   return {
-    fetch: async (request) => {
+    fetch: async (request, peer) => {
       try {
-        return await handle(request);
+        return await handle(request, peer);
       } catch {
         return bare(500); // never leak internals or paths
       }

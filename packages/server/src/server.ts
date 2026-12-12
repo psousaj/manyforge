@@ -15,10 +15,27 @@
 import { chmod, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DEFAULT_ARTIFACT_LIMITS, openArtifactStore, type ArtifactLimits, type ArtifactStore } from "@manyforge/artifacts";
-import { createPreviewGateway, createProductionGateway, parsePreviewHost, parseSiteHost } from "@manyforge/gateway";
+import {
+  AuthCapacityError,
+  AuthInstanceManager,
+  AuthProvisioner,
+  createAuthCrypto,
+  verifyConnectionCapacity,
+} from "@manyforge/auth-service";
+import {
+  canonicalIp,
+  createPreviewGateway,
+  createProductionGateway,
+  parsePreviewHost,
+  parseSiteHost,
+  projectSiteLabel,
+  type AuthRoutes,
+  type PeerInfo,
+} from "@manyforge/gateway";
 import {
   DeploymentStore,
   openStorage,
+  ProjectAuthStore,
   PreviewStore,
   ReleaseStore,
   TokenStore,
@@ -44,10 +61,15 @@ export type CreateServerOptions = TuningOptions & {
   readonly config: Pick<ServerConfig, "mode" | "managementHost" | "previewBaseDomain" | "siteBaseDomain" | "previewSecret">;
   readonly storage: Storage;
   readonly artifacts: ArtifactStore;
+  /** ManyForge Auth, mounted at `/api/auth` on site and preview hosts. Without it those paths are 404. */
+  readonly auth?: AuthRoutes;
+  /** IP literals of reverse proxies whose `X-Forwarded-For` may be believed (see docs/auth.md). */
+  readonly trustedProxies?: readonly string[];
 };
 
 export type Server = {
-  readonly fetch: (request: Request) => Promise<Response>;
+  /** `peer` is Bun's `server` (for the connection's address); it is only used for auth client IPs. */
+  readonly fetch: (request: Request, peer?: PeerInfo) => Promise<Response>;
   readonly tokens: TokenStore;
   /** Largest request body any route accepts; use as the transport-level cap. */
   readonly maxRequestBodyBytes: number;
@@ -66,6 +88,17 @@ export function createServer(options: CreateServerOptions): Server {
   const previews = new PreviewStore(storage.db, { clock });
   const releases = new ReleaseStore(storage.db, { clock });
 
+  const trustedProxies = new Set<string>();
+  for (const proxy of options.trustedProxies ?? []) {
+    const canonical = canonicalIp(proxy);
+    if (canonical === undefined) throw new TypeError("trustedProxies must be IP literals");
+    trustedProxies.add(canonical);
+  }
+  const authOptions = {
+    ...(options.auth !== undefined ? { auth: options.auth } : {}),
+    trustedProxies,
+  };
+
   // Constructing the gateways applies the domain-separation guards (throws on any overlap).
   const previewGateway = createPreviewGateway({
     baseDomain: config.previewBaseDomain,
@@ -74,6 +107,7 @@ export function createServer(options: CreateServerOptions): Server {
     artifacts,
     managementHost: config.managementHost,
     now: clock,
+    ...authOptions,
   });
   const productionGateway = createProductionGateway({
     siteBaseDomain: config.siteBaseDomain,
@@ -81,6 +115,7 @@ export function createServer(options: CreateServerOptions): Server {
     artifacts,
     managementHost: config.managementHost,
     previewBaseDomain: config.previewBaseDomain,
+    ...authOptions,
   });
   const app = createManagementApp({
     mode: config.mode,
@@ -103,23 +138,23 @@ export function createServer(options: CreateServerOptions): Server {
 
   const managementHost = config.managementHost.toLowerCase();
 
-  async function route(request: Request): Promise<Response> {
+  async function route(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const authority = /^https?:\/\/([^/?#]*)/.exec(request.url)?.[1]?.toLowerCase();
     if (authority === undefined) return empty(404);
     if (authority === managementHost || (authority.startsWith(`${managementHost}:`) && /^[0-9]{1,5}$/.test(authority.slice(managementHost.length + 1)))) {
       return app.handle(request);
     }
-    if (parsePreviewHost(authority, config.previewBaseDomain) !== undefined) return previewGateway.fetch(request);
-    if (parseSiteHost(authority, config.siteBaseDomain) !== undefined) return productionGateway.fetch(request);
+    if (parsePreviewHost(authority, config.previewBaseDomain) !== undefined) return previewGateway.fetch(request, peer);
+    if (parseSiteHost(authority, config.siteBaseDomain) !== undefined) return productionGateway.fetch(request, peer);
     return empty(404);
   }
 
   return {
     tokens,
     maxRequestBodyBytes: maxUploadBodyBytes(limits),
-    fetch: async (request) => {
+    fetch: async (request, peer) => {
       try {
-        return await route(request);
+        return await route(request, peer);
       } catch (error) {
         (options.onInternalError ?? ((e) => console.error("internal error:", e)))(error);
         return empty(500);
@@ -163,6 +198,79 @@ async function prepareDataRoot(dataRoot: string): Promise<string> {
   return storeRoot;
 }
 
+type AuthRuntime = {
+  readonly manager: AuthInstanceManager;
+  readonly reconcileInBackground: () => void;
+  readonly close: () => Promise<void>;
+};
+
+/**
+ * ManyForge Auth's platform side: the provisioner, the instance manager and a PostgreSQL capacity
+ * check. Refuses to start when `max_connections` cannot hold every instance's pool; an
+ * unreachable PostgreSQL is only a warning (static hosting must not depend on it, and each
+ * request then answers 503 until it is back).
+ */
+async function startAuth(
+  config: ServerConfig,
+  auth: NonNullable<ServerConfig["auth"]>,
+  storage: Storage,
+): Promise<AuthRuntime> {
+  try {
+    await verifyConnectionCapacity(auth.databaseUrl);
+  } catch (error) {
+    if (error instanceof AuthCapacityError) {
+      throw new Error(error.message);
+    }
+    console.error("manyforge-auth: PostgreSQL is not reachable at startup; auth requests answer 503 until it is");
+  }
+  if (auth.trustedProxies.length === 0) {
+    console.error(
+      "manyforge-auth: MANYFORGE_TRUSTED_PROXIES is not set; rate limits use the connecting address, which is a proxy's behind one (required before customer exposure)",
+    );
+  }
+  const crypto = createAuthCrypto({ masterKey: auth.authKey });
+  const store = new ProjectAuthStore(storage.db);
+  const provisioner = new AuthProvisioner({
+    config: auth,
+    store,
+    crypto,
+    onFailure: (report) =>
+      console.error(`manyforge-auth: provisioning failed (${report.reason}${report.code !== undefined ? ` ${report.code}` : ""})`),
+  });
+  let manager: AuthInstanceManager;
+  try {
+    manager = new AuthInstanceManager({
+      store,
+      provisioner,
+      crypto,
+      siteOrigin: (projectId) => {
+        const label = projectSiteLabel(projectId);
+        return label === undefined ? undefined : `https://${label}.${config.siteBaseDomain}`;
+      },
+    });
+  } catch (error) {
+    await provisioner.close();
+    throw error;
+  }
+  return {
+    manager,
+    reconcileInBackground: () => {
+      provisioner.reconcile().then(
+        (report) => {
+          if (report.attempted > 0) {
+            console.error(`manyforge-auth: reconciled ${report.attempted} project(s), ${report.failed.length} failed`);
+          }
+        },
+        () => console.error("manyforge-auth: reconcile failed"),
+      );
+    },
+    close: async () => {
+      await manager.close();
+      await provisioner.close();
+    },
+  };
+}
+
 /**
  * Opens the data root, builds the server and binds it. The admin token is bootstrapped only after
  * the socket is bound, so a failed bind never creates a credential. If the one-time print then
@@ -174,16 +282,29 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   const storeRoot = await prepareDataRoot(config.dataRoot);
   const storage = openStorage(join(config.dataRoot, "manyforge.db"));
   let listener: ReturnType<typeof Bun.serve> | undefined;
+  let authRuntime: AuthRuntime | undefined;
   try {
     const artifacts = await openArtifactStore({ root: storeRoot, limits });
-    const server = createServer({ ...options, config, storage, artifacts, limits });
+    if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage);
+    const server = createServer({
+      ...options,
+      config,
+      storage,
+      artifacts,
+      limits,
+      ...(authRuntime !== undefined
+        ? { auth: authRuntime.manager, trustedProxies: config.auth?.trustedProxies ?? [] }
+        : {}),
+    });
     listener = Bun.serve({
       hostname: config.listenAddress,
       port: config.listenPort,
       maxRequestBodySize: server.maxRequestBodyBytes,
       idleTimeout: 30,
+      // Bun passes its server as the second argument; it tells the gateways who is connected.
       fetch: server.fetch,
     });
+    authRuntime?.reconcileInBackground();
     const adminToken = server.tokens.createAdminTokenIfNone();
     if (adminToken !== undefined) {
       try {
@@ -204,15 +325,18 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     }
   } catch (error) {
     await listener?.stop(true);
+    await authRuntime?.close();
     storage.close();
     throw error;
   }
   const bound = listener;
+  const runtime = authRuntime;
   return {
     hostname: bound.hostname ?? config.listenAddress,
     port: bound.port ?? config.listenPort,
     stop: async () => {
       await bound.stop(true);
+      await runtime?.close();
       storage.close();
     },
   };

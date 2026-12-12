@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { isAbsolute, resolve } from "node:path";
+import { AUTH_ENV_NAMES, AuthConfigError, loadAuthConfig, type AuthConfig } from "@manyforge/auth-service";
 import { assertManagementHostSeparate, assertSiteDomainSeparate, normalizeBaseDomain } from "@manyforge/gateway";
 
 /** The only active mode this build implements (ADR 0007). Activation is an explicit opt-in. */
@@ -26,6 +27,8 @@ export type ServerConfig = {
   readonly previewSecret: Uint8Array;
   readonly listenAddress: string;
   readonly listenPort: number;
+  /** ManyForge Auth settings; absent when auth is not configured (its paths then answer 404). */
+  readonly auth?: AuthConfig;
 };
 
 export class ConfigError extends Error {
@@ -46,6 +49,8 @@ const KNOWN = new Set([
   "MANYFORGE_PREVIEW_SECRET",
   "MANYFORGE_LISTEN_ADDRESS",
   "MANYFORGE_LISTEN_PORT",
+  // Owned and validated by @manyforge/auth-service (`loadAuthConfig`).
+  ...AUTH_ENV_NAMES,
 ]);
 
 /**
@@ -138,6 +143,17 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     }
   }
 
+  let auth: AuthConfig | undefined;
+  try {
+    auth = loadAuthConfig(env);
+  } catch (error) {
+    if (!(error instanceof AuthConfigError)) throw error;
+    // Same rule as above: names only, never values (the auth messages already follow it).
+    for (const problem of error.problems) {
+      if (!problems.includes(problem)) problems.push(problem);
+    }
+  }
+
   if (
     problems.length > 0 ||
     dataRoot === undefined ||
@@ -158,5 +174,6 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     previewSecret,
     listenAddress,
     listenPort,
+    ...(auth !== undefined ? { auth } : {}),
   };
 }

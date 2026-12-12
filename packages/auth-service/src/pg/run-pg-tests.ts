@@ -8,10 +8,14 @@ import { join } from "node:path";
 import { Client } from "pg";
 
 const IMAGE = "postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9";
-/** Every `*.pgtest.ts` next to this file (they are not matched by `bun test`'s default discovery). */
-const TEST_FILES = [...new Bun.Glob("*.pgtest.ts").scanSync({ cwd: import.meta.dir })]
-  .sort()
-  .map((file) => join(import.meta.dir, file));
+/**
+ * Every `*.pgtest.ts` in the auth-service `pg/` directory and in the server's (they are not
+ * matched by `bun test`'s default discovery).
+ */
+const TEST_DIRECTORIES = [import.meta.dir, join(import.meta.dir, "../../../server/src/pg")];
+const TEST_FILES = TEST_DIRECTORIES.flatMap((cwd) =>
+  [...new Bun.Glob("*.pgtest.ts").scanSync({ cwd })].sort().map((file) => join(cwd, file)),
+);
 
 async function docker(
   args: string[],

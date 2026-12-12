@@ -1,5 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
+/** Name of the host-only cookie a preview token is exchanged for. */
+export const PREVIEW_COOKIE_NAME = "__Host-mf_preview";
+
 const PREVIEW_ID = /^[0-9a-f]{32}$/;
 // Canonical decimal expiry (no leading zeros) and a 43-character base64url MAC.
 const VALUE = /^(t1|c1)\.(0|[1-9][0-9]{0,14})\.([A-Za-z0-9_-]{43})$/;

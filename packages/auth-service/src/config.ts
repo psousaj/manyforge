@@ -66,7 +66,7 @@ function isUsableDatabaseUrl(value: string): boolean {
  * variables, never their values.
  *
  * This validates only the auth settings; the server's own config owns the rest of `MANYFORGE_*`
- * (wiring happens with the routes, see `AUTH_ENV_NAMES`).
+ * (the server's `loadConfig` calls this and lists `AUTH_ENV_NAMES` among its known settings).
  */
 export function loadAuthConfig(env: Readonly<Record<string, string | undefined>>): AuthConfig | undefined {
   const problems: string[] = [];

@@ -7,7 +7,7 @@ Planned and not implemented: jobs and logs, domains, audit events, deployment re
 ## Conventions
 
 - All management routes are served on the management host only (see [Process and routing](#process-and-routing)). Bodies are JSON (`Content-Type: application/json`, at most 16 KiB, unknown fields rejected) except the artifact upload. A `Content-Length` that is not a decimal number is `400 invalid_request`; a number above the cap is `413`.
-- `X-Forwarded-Host` and `X-Forwarded-Proto` are ignored: routing uses the request authority only, and every URL the API returns is built from the configured domains with `https://`.
+- `X-Forwarded-Host` and `X-Forwarded-Proto` are ignored: routing uses the request authority only, and every URL the API returns is built from the configured domains with `https://`. The forwarded headers feed exactly one thing: `X-Forwarded-For` selects the client address that ManyForge Auth rate limits on, and only when the connecting peer is in `MANYFORGE_TRUSTED_PROXIES` (see [ManyForge Auth](auth.md#routing)).
 - Authentication: `Authorization: Bearer <token>`. Responses carry `Cache-Control: no-store`.
 - Errors are `{"error": {"code", "message", "details"?}}` with fixed messages that never echo request data. Unknown routes are `404 not_found`.
 - Timestamps are ISO-8601 strings; digests are 64 lowercase hex characters (the artifact digest from the manifest, see [Deployment lifecycle](deployment-lifecycle.md#artifact-store)).
@@ -76,7 +76,8 @@ Admission limits default to 5,000 files, 256 MiB total, 64 MiB per file and 512 
 | --- | --- |
 | `<managementHost>` (exact, optional port) | management API |
 | `<32 hex>.preview.<previewBaseDomain>` | preview gateway (signed token, then host-only cookie) |
-| `prj-<uuid>.<siteBaseDomain>` | production gateway (public, unauthenticated) |
+| `prj-<uuid>.<siteBaseDomain>` | production gateway (public, unauthenticated artifact serving) |
+| `/api/auth` and `/api/auth/*` on a site or preview host | ManyForge Auth through the gateway when it is configured, otherwise an empty `404` (see [ManyForge Auth](auth.md#routing)). The gateway filters the response there: only `__Secure-mf_auth.*` cookies are passed on. |
 | anything else | empty `404` |
 
 Configuration comes only from environment variables and is validated strictly; unknown `MANYFORGE_*` names are rejected, error messages name variables and never echo values.
@@ -91,5 +92,6 @@ Configuration comes only from environment variables and is validated strictly; u
 | `MANYFORGE_PREVIEW_SECRET` | Required. Hex, at least 32 bytes (64 characters), for preview tokens and cookies. |
 | `MANYFORGE_LISTEN_PORT` | Required, 1 to 65535. |
 | `MANYFORGE_LISTEN_ADDRESS` | Optional IP literal. Defaults to `127.0.0.1`; it is never a wildcard unless the operator sets one. |
+| `MANYFORGE_AUTH_DATABASE_URL`, `MANYFORGE_AUTH_KEY`, `MANYFORGE_TRUSTED_PROXIES` | Optional, enable and configure ManyForge Auth; all-or-nothing, validated at startup. See [ManyForge Auth](auth.md#configuration). |
 
 Startup rejects overlapping domains with the existing gateway guards (management host equal to, under or above the preview domain; site base equal to, above or under the preview base or the management host). The URLs handed out are always `https://` with no port, because TLS is terminated outside this process (a reverse proxy, later Caddy); the preview cookie is `Secure`. **Domain separation is partial.** The startup guard compares the configured names only; it has no Public Suffix List, so it cannot tell whether two names share a registrable domain, and it adds no heuristic for that. As ADR 0007 requires, the operator must give previews a dedicated registrable domain (ideally one on the Public Suffix List) that is not shared with the management host or the sites, so tenant pages cannot set cookies on each other or on management. The guard only refuses the overlaps it can see by name (equal, ancestor or descendant). The process opens the SQLite database, applies migrations, binds the socket and only then bootstraps the admin token.

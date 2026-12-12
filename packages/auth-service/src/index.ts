@@ -5,3 +5,5 @@ export * from "./crypto";
 export * from "./names";
 export * from "./provisioner";
 export * from "./scram";
+export * from "./instance-manager";
+export * from "./rate-limit";

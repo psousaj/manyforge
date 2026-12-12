@@ -99,6 +99,37 @@ describe("loadConfig", () => {
   });
 });
 
+describe("loadConfig: ManyForge Auth", () => {
+  const AUTH_ENV = {
+    MANYFORGE_AUTH_DATABASE_URL: "postgres://admin:pw-that-must-not-leak@localhost:5432/postgres",
+    MANYFORGE_AUTH_KEY: "cd".repeat(32),
+    MANYFORGE_TRUSTED_PROXIES: "10.0.0.1, ::1",
+  };
+
+  test("auth stays off without its settings", () => {
+    expect(loadConfig(GOOD_ENV).auth).toBeUndefined();
+  });
+
+  test("the auth settings are known to the server config and produce an auth config", () => {
+    const auth = loadConfig({ ...GOOD_ENV, ...AUTH_ENV }).auth;
+    expect(auth?.trustedProxies).toEqual(["10.0.0.1", "::1"]);
+    expect(auth?.databaseUrl).toContain("localhost");
+    expect(JSON.stringify(auth)).not.toContain("pw-that-must-not-leak"); // non-enumerable
+    // Trusted proxies alone do not turn auth on.
+    expect(loadConfig({ ...GOOD_ENV, MANYFORGE_TRUSTED_PROXIES: "10.0.0.1" }).auth).toBeUndefined();
+  });
+
+  test("invalid auth settings fail startup without echoing values, next to the server's own problems", () => {
+    const found = problems({ ...GOOD_ENV, ...AUTH_ENV, MANYFORGE_AUTH_KEY: "short", MANYFORGE_TRUSTED_PROXIES: "not-an-ip", MANYFORGE_AUTH_TYPO: "1", MANYFORGE_LISTEN_PORT: "0" });
+    expect(found.join("\n")).toContain("MANYFORGE_AUTH_KEY");
+    expect(found.join("\n")).toContain("MANYFORGE_TRUSTED_PROXIES");
+    expect(found).toContain("MANYFORGE_AUTH_TYPO is not a known setting");
+    expect(found).toContain("MANYFORGE_LISTEN_PORT must be an integer from 1 to 65535");
+    expect(found.join("\n")).not.toContain("pw-that-must-not-leak");
+    expect(found.join("\n")).not.toContain("not-an-ip");
+  });
+});
+
 describe("createServer", () => {
   test("fails to construct when domains overlap, even without loadConfig", async () => {
     const env = await setup();

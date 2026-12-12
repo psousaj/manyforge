@@ -369,6 +369,35 @@ describe("forwarded headers", () => {
   });
 });
 
+describe("auth paths without ManyForge Auth", () => {
+  test("/api/auth/* is an empty 404 on site and preview hosts even when the artifact has files there", async () => {
+    const { id, token } = await createProject(env);
+    const files = { "index.html": "<h1>home</h1>", "api/auth/sign-in/email": "ARTIFACT", "api/auth/get-session": "ARTIFACT" };
+    const { digest } = await upload(id, token, files);
+    const p = await preview(id, token, digest);
+    const published = await api(env.server, `/v1/projects/${id}/publish`, token, "POST", { digest, expectedCurrentDigest: null });
+    expect(published.status).toBe(200);
+
+    for (const path of ["/api/auth/sign-in/email", "/api/auth/get-session", "/api/auth/mf/config", "/api/auth"]) {
+      for (const method of ["GET", "POST"]) {
+        const live = await call(env.server, siteHost(id), path, { method });
+        expect(live.status).toBe(404);
+        expect(live.text).toBe("");
+      }
+    }
+    const accessUrl = new URL(p.accessUrl);
+    const exchange = await call(env.server, accessUrl.host, `${accessUrl.pathname}${accessUrl.search}`);
+    const cookie = (exchange.headers.get("set-cookie") as string).split(";")[0] as string;
+    const viaPreview = await call(env.server, accessUrl.host, "/api/auth/get-session", { headers: { cookie } });
+    expect(viaPreview.status).toBe(404);
+    expect(viaPreview.text).toBe("");
+    // The rest of the site is unaffected.
+    expect((await call(env.server, siteHost(id), "/")).text).toBe("<h1>home</h1>");
+    // The management host has no such routes either.
+    expect((await call(env.server, MGMT, "/api/auth/get-session")).json.error.code).toBe("not_found");
+  });
+});
+
 describe("authentication and authorization", () => {
   const routes = (id: string, previewId = "0".repeat(32)): [string, string][] => [
     ["POST", "/v1/projects"],

@@ -20,7 +20,8 @@
  */
 import type { ArtifactStore } from "@manyforge/artifacts";
 import type { PreviewStore } from "@manyforge/storage";
-import { assertSecret, signAccess, verifyAccess } from "./access";
+import { assertSecret, PREVIEW_COOKIE_NAME, signAccess, verifyAccess } from "./access";
+import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
 import { assertManagementHostSeparate, normalizeBaseDomain, parsePreviewHost } from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
 import { bare, createDescriptorCache, serveArtifactPath, type ServePolicy } from "./serve";
@@ -28,7 +29,7 @@ import { bare, createDescriptorCache, serveArtifactPath, type ServePolicy } from
 export { CACHE_MAX_ARTIFACTS, CACHE_MAX_ENTRIES } from "./serve";
 
 export const TOKEN_PARAM = "mf_token";
-export const COOKIE_NAME = "__Host-mf_preview";
+export const COOKIE_NAME = PREVIEW_COOKIE_NAME;
 
 export type PreviewGatewayOptions = {
   /** e.g. `example.com`; previews are served at `<id>.preview.example.com`. */
@@ -44,9 +45,20 @@ export type PreviewGatewayOptions = {
   readonly managementHost?: string;
   /** Epoch-millisecond clock for token and cookie expiry; defaults to `Date.now`. */
   readonly now?: () => number;
+  /**
+   * ManyForge Auth. Without it `/api/auth/*` is an empty 404 (and still never answered by an
+   * artifact file). With it, a preview may use its project's auth, but only with a valid preview
+   * cookie; the token exchange is not offered on these paths.
+   */
+  readonly auth?: AuthRoutes;
+  /** Canonical IP literals of reverse proxies whose `X-Forwarded-For` may be believed. */
+  readonly trustedProxies?: ReadonlySet<string>;
 };
 
-export type PreviewGateway = { readonly fetch: (request: Request) => Promise<Response> };
+export type PreviewGateway = {
+  /** `peer` identifies the connection (Bun's `server`); it only feeds the auth client address. */
+  readonly fetch: (request: Request, peer?: PeerInfo) => Promise<Response>;
+};
 
 const PREVIEW_POLICY: ServePolicy = {
   immutableCacheControl: "private, max-age=31536000, immutable",
@@ -72,10 +84,38 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
   const now = options.now ?? Date.now;
   const { load } = createDescriptorCache(artifacts);
 
-  async function handle(request: Request): Promise<Response> {
+  const trustedProxies = options.trustedProxies ?? new Set<string>();
+
+  function cookieAuthorizes(request: Request, previewId: string, nowMs: number): boolean {
+    return cookieValues(request.headers.get("cookie"), COOKIE_NAME).some(
+      (value) => verifyAccess("cookie", secret, previewId, value, nowMs) !== undefined,
+    );
+  }
+
+  async function handle(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const target = splitRequestTarget(request.url);
     const previewId = target && parsePreviewHost(target.authority, baseDomain);
     if (!target || !previewId) return bare(404);
+
+    // Reserved before anything else, so no artifact file can ever answer it.
+    const authPath = classifyAuthPath(target.rawPath);
+    if (authPath !== "none") {
+      // Only a valid preview cookie opens it (no token exchange here), and everything else, an
+      // unknown or expired preview included, is the usual empty 404.
+      if (options.auth === undefined || !cookieAuthorizes(request, previewId, now())) return bare(404);
+      const preview = previews.resolve(previewId);
+      if (!preview) return bare(404);
+      if (authPath === "invalid") return bare(400);
+      return forwardAuth({
+        auth: options.auth,
+        projectId: preview.projectId,
+        request,
+        target,
+        surface: "preview",
+        peer,
+        trustedProxies,
+      });
+    }
     if (request.method !== "GET" && request.method !== "HEAD") return bare(405, { Allow: "GET, HEAD" });
 
     const nowMs = now();
@@ -84,9 +124,7 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
     const tokenValue = tokens.length === 1 ? (tokens[0] as string).slice(TOKEN_PARAM.length + 1) : undefined;
     const tokenExpiry =
       tokenValue === undefined ? undefined : verifyAccess("token", secret, previewId, tokenValue, nowMs);
-    const cookieOk = cookieValues(request.headers.get("cookie"), COOKIE_NAME).some(
-      (value) => verifyAccess("cookie", secret, previewId, value, nowMs) !== undefined,
-    );
+    const cookieOk = cookieAuthorizes(request, previewId, nowMs);
     if (tokenExpiry === undefined && !cookieOk) return bare(404);
 
     const preview = previews.resolve(previewId);
@@ -117,9 +155,9 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
   }
 
   return {
-    fetch: async (request) => {
+    fetch: async (request, peer) => {
       try {
-        return await handle(request);
+        return await handle(request, peer);
       } catch {
         return bare(500); // never leak internals or paths
       }
