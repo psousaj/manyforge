@@ -1,0 +1,12 @@
+{
+  "name": "@manyforge/storage",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@manyforge/domain": "workspace:*",
+    "drizzle-orm": "0.45.4"
+  }
+}

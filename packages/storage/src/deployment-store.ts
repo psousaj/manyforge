@@ -1,0 +1,336 @@
+import { and, asc, eq } from "drizzle-orm";
+import {
+  receiveDeployment,
+  transitionDeployment,
+  type DeploymentEvent,
+  type DeploymentInputKind,
+  type DeploymentPreparation,
+  type DeploymentTransition,
+  type TransitionError,
+} from "@manyforge/domain";
+import type { StorageDb } from "./database";
+import { deploymentTransitions, deployments, projects } from "./schema";
+
+const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+
+/**
+ * Keys are bounded in Unicode code points, matching SQLite's length() for text.
+ * NUL is rejected because SQLite would truncate there, and unpaired surrogates
+ * because they cannot be encoded to UTF-8 and would collapse distinct keys.
+ */
+function isValidIdempotencyKey(key: string): boolean {
+  // Code points never exceed UTF-16 units, and units never exceed 2x code points.
+  if (key.length < 1 || key.length > MAX_IDEMPOTENCY_KEY_LENGTH * 2) return false;
+  if (key.includes("\0") || !key.isWellFormed()) return false;
+  let codePoints = 0;
+  for (const _ of key) codePoints++;
+  return codePoints <= MAX_IDEMPOTENCY_KEY_LENGTH;
+}
+
+export type StoredDeployment = {
+  readonly projectId: string;
+  readonly idempotencyKey: string;
+  /** Equals the number of persisted transitions; the optimistic concurrency token. */
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly deployment: DeploymentPreparation;
+};
+
+export type CreateProjectResult = { readonly id: string; readonly createdAt: string };
+
+export type CreateDeploymentInput = {
+  readonly projectId: string;
+  readonly idempotencyKey: string;
+  readonly kind: DeploymentInputKind;
+  readonly at: string;
+};
+
+export type CreateDeploymentResult =
+  | { readonly ok: true; readonly created: boolean; readonly stored: StoredDeployment }
+  | {
+      readonly ok: false;
+      readonly error:
+        | { readonly code: "project_not_found"; readonly projectId: string }
+        | { readonly code: "invalid_idempotency_key" }
+        | {
+            readonly code: "idempotency_conflict";
+            readonly existingDeploymentId: string;
+            readonly existingKind: DeploymentInputKind;
+          };
+    };
+
+export type ApplyEventInput = {
+  readonly deploymentId: string;
+  readonly expectedRevision: number;
+  readonly event: DeploymentEvent;
+};
+
+export type ApplyEventResult =
+  | { readonly ok: true; readonly stored: StoredDeployment }
+  | {
+      readonly ok: false;
+      readonly error:
+        | { readonly code: "deployment_not_found"; readonly deploymentId: string }
+        | {
+            readonly code: "stale_revision";
+            readonly expectedRevision: number;
+            readonly actualRevision: number;
+          }
+        | { readonly code: "invalid_transition"; readonly transition: TransitionError };
+    };
+
+export type DeploymentStoreOptions = {
+  /** Identifier source; defaults to prefixed random UUIDs. Injectable for tests. */
+  readonly generateId?: (prefix: "prj" | "dep") => string;
+};
+
+type DeploymentRow = typeof deployments.$inferSelect;
+type TransitionRow = typeof deploymentTransitions.$inferSelect;
+
+export class StorageIntegrityError extends Error {
+  override readonly name = "StorageIntegrityError";
+}
+
+function defaultGenerateId(prefix: "prj" | "dep"): string {
+  return `${prefix}_${crypto.randomUUID()}`;
+}
+
+function toDomain(row: DeploymentRow, history: readonly TransitionRow[]): DeploymentPreparation {
+  if (history.length !== row.revision) {
+    throw new StorageIntegrityError(
+      `deployment ${row.id} revision ${row.revision} does not match ${history.length} transitions`,
+    );
+  }
+  const base = {
+    id: row.id,
+    kind: row.kind,
+    history: Object.freeze(
+      history.map((h): DeploymentTransition =>
+        Object.freeze({ from: h.fromStatus, to: h.toStatus, event: h.event, at: h.at }),
+      ),
+    ),
+  };
+  if (row.status === "failed") {
+    if (row.during === null || row.failureReason === null) {
+      throw new StorageIntegrityError(`deployment ${row.id} is failed without context`);
+    }
+    return Object.freeze({
+      ...base,
+      status: "failed" as const,
+      during: row.during,
+      reason: row.failureReason,
+    });
+  }
+  if (row.status === "cancelled") {
+    if (row.during === null) {
+      throw new StorageIntegrityError(`deployment ${row.id} is cancelled without context`);
+    }
+    return Object.freeze({ ...base, status: "cancelled" as const, during: row.during });
+  }
+  return Object.freeze({ ...base, status: row.status });
+}
+
+export class DeploymentStore {
+  readonly #db: StorageDb;
+  readonly #generateId: (prefix: "prj" | "dep") => string;
+
+  constructor(db: StorageDb, options: DeploymentStoreOptions = {}) {
+    this.#db = db;
+    this.#generateId = options.generateId ?? defaultGenerateId;
+  }
+
+  createProject(input: { readonly at: string }): CreateProjectResult {
+    const row = { id: this.#generateId("prj"), createdAt: input.at };
+    this.#db.insert(projects).values(row).run();
+    return row;
+  }
+
+  /**
+   * Idempotent per (project, key). Replaying a key with the same input returns
+   * the existing deployment in its current state; a different input is rejected.
+   */
+  createDeployment(input: CreateDeploymentInput): CreateDeploymentResult {
+    if (!isValidIdempotencyKey(input.idempotencyKey)) {
+      return { ok: false, error: { code: "invalid_idempotency_key" } };
+    }
+    return this.#db.transaction(
+      (tx): CreateDeploymentResult => {
+        const project = tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(eq(projects.id, input.projectId))
+          .get();
+        if (!project) {
+          return { ok: false, error: { code: "project_not_found", projectId: input.projectId } };
+        }
+
+        const existing = tx
+          .select()
+          .from(deployments)
+          .where(
+            and(
+              eq(deployments.projectId, input.projectId),
+              eq(deployments.idempotencyKey, input.idempotencyKey),
+            ),
+          )
+          .get();
+        if (existing) {
+          if (existing.kind !== input.kind) {
+            return {
+              ok: false,
+              error: {
+                code: "idempotency_conflict",
+                existingDeploymentId: existing.id,
+                existingKind: existing.kind,
+              },
+            };
+          }
+          return { ok: true, created: false, stored: this.#load(tx, existing) };
+        }
+
+        const initial = receiveDeployment({
+          id: this.#generateId("dep"),
+          kind: input.kind,
+        });
+        tx.insert(deployments)
+          .values({
+            id: initial.id,
+            projectId: input.projectId,
+            idempotencyKey: input.idempotencyKey,
+            kind: initial.kind,
+            status: initial.status,
+            revision: 0,
+            createdAt: input.at,
+            updatedAt: input.at,
+          })
+          .run();
+        return {
+          ok: true,
+          created: true,
+          stored: {
+            projectId: input.projectId,
+            idempotencyKey: input.idempotencyKey,
+            revision: 0,
+            createdAt: input.at,
+            updatedAt: input.at,
+            deployment: initial,
+          },
+        };
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  get(deploymentId: string): StoredDeployment | undefined {
+    // One read transaction so the deployment row and its audit rows come from
+    // the same snapshot even if another connection commits in between.
+    return this.#db.transaction(
+      (tx) => {
+        const row = tx.select().from(deployments).where(eq(deployments.id, deploymentId)).get();
+        return row ? this.#load(tx, row) : undefined;
+      },
+      { behavior: "deferred" },
+    );
+  }
+
+  /**
+   * Validates the event with the domain state machine, then persists the new
+   * state and the audit row atomically, guarded by the expected revision.
+   * Nothing is written for stale or invalid requests.
+   */
+  applyEvent(input: ApplyEventInput): ApplyEventResult {
+    return this.#db.transaction(
+      (tx): ApplyEventResult => {
+        const row = tx
+          .select()
+          .from(deployments)
+          .where(eq(deployments.id, input.deploymentId))
+          .get();
+        if (!row) {
+          return {
+            ok: false,
+            error: { code: "deployment_not_found", deploymentId: input.deploymentId },
+          };
+        }
+        if (row.revision !== input.expectedRevision) {
+          return {
+            ok: false,
+            error: {
+              code: "stale_revision",
+              expectedRevision: input.expectedRevision,
+              actualRevision: row.revision,
+            },
+          };
+        }
+
+        const current = this.#load(tx, row);
+        const result = transitionDeployment(current.deployment, input.event);
+        if (!result.ok) {
+          return { ok: false, error: { code: "invalid_transition", transition: result.error } };
+        }
+
+        const next = result.deployment;
+        const entry = next.history[next.history.length - 1];
+        if (!entry) throw new StorageIntegrityError("transition produced no history entry");
+        const revision = row.revision + 1;
+
+        const update = tx
+          .update(deployments)
+          .set({
+            status: next.status,
+            during: next.status === "failed" || next.status === "cancelled" ? next.during : null,
+            failureReason: next.status === "failed" ? next.reason : null,
+            revision,
+            updatedAt: input.event.at,
+          })
+          .where(and(eq(deployments.id, row.id), eq(deployments.revision, input.expectedRevision)))
+          .returning({ id: deployments.id })
+          .all();
+        if (update.length !== 1) {
+          throw new StorageIntegrityError(`revision guard matched ${update.length} rows`);
+        }
+        tx.insert(deploymentTransitions)
+          .values({
+            deploymentId: row.id,
+            seq: revision,
+            fromStatus: entry.from,
+            toStatus: entry.to,
+            event: entry.event,
+            at: entry.at,
+          })
+          .run();
+
+        return {
+          ok: true,
+          stored: {
+            projectId: row.projectId,
+            idempotencyKey: row.idempotencyKey,
+            revision,
+            createdAt: row.createdAt,
+            updatedAt: input.event.at,
+            deployment: next,
+          },
+        };
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  #load(db: StorageDb, row: DeploymentRow): StoredDeployment {
+    const history = db
+      .select()
+      .from(deploymentTransitions)
+      .where(eq(deploymentTransitions.deploymentId, row.id))
+      .orderBy(asc(deploymentTransitions.seq))
+      .all();
+    return {
+      projectId: row.projectId,
+      idempotencyKey: row.idempotencyKey,
+      revision: row.revision,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      deployment: toDomain(row, history),
+    };
+  }
+}

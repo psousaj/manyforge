@@ -18,9 +18,27 @@ TypeScript control plane, Elysia API, Astro dashboard, SQLite/Drizzle metadata, 
 
 ## Project status
 
-Planning and technical validation. No production implementation yet.
+Technical validation continues and the M0 gate remains open. The first foundation packages are implemented:
+
+- `packages/domain`: immutable deployment-preparation state machine for source and artifact input kinds, with explicit failure and cancellation outcomes.
+- `packages/storage`: local SQLite metadata through Bun SQLite and Drizzle, checksummed migrations, append-only transition audit rows and revision-guarded writes.
+
+Job execution, artifact upload, preview routing, publish/rollback/delete, the REST/MCP API, dashboard, runtime isolation and gateway integration are not implemented. No API, runtime or environment acceptance is provided by this foundation.
+
+## Local development
+
+Bun 1.4.5 is pinned as the package manager. From the repository root:
+
+```sh
+bun install
+bun run typecheck
+bun run test
+```
+
+The root package defines only the `typecheck` and `test` scripts; `test` runs the domain and storage package suites.
 
 - [Architecture](docs/architecture.md)
+- [Deployment lifecycle](docs/deployment-lifecycle.md)
 - [Requirements](docs/requirements.md)
 - [Threat model](docs/threat-model.md)
 - [Roadmap](ROADMAP.md)

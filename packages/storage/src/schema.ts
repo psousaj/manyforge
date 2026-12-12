@@ -1,0 +1,81 @@
+import { integer, sqliteTable, text, unique, primaryKey } from "drizzle-orm/sqlite-core";
+import type {
+  DeploymentEventType,
+  DeploymentInputKind,
+  DeploymentStatus,
+  PreparationStage,
+} from "@manyforge/domain";
+
+/**
+ * Drizzle mapping of the tables created by the explicit SQL migrations. The
+ * migrations are the source of truth; the enum tuples below are checked against
+ * the domain unions at compile time so the two cannot drift silently.
+ */
+export const DEPLOYMENT_KINDS = ["source", "artifact"] as const;
+export const DEPLOYMENT_STATUSES = [
+  "received",
+  "validating",
+  "queued",
+  "building",
+  "ready",
+  "preview_available",
+  "failed",
+  "cancelled",
+] as const;
+export const PREPARATION_STAGES = ["received", "validating", "queued", "building"] as const;
+export const DEPLOYMENT_EVENT_TYPES = [
+  "validation_started",
+  "validation_passed",
+  "build_started",
+  "build_succeeded",
+  "artifact_accepted",
+  "preview_available",
+  "failed",
+  "cancelled",
+] as const;
+
+type Exact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
+const _kinds: Exact<(typeof DEPLOYMENT_KINDS)[number], DeploymentInputKind> = true;
+const _statuses: Exact<(typeof DEPLOYMENT_STATUSES)[number], DeploymentStatus> = true;
+const _stages: Exact<(typeof PREPARATION_STAGES)[number], PreparationStage> = true;
+const _events: Exact<(typeof DEPLOYMENT_EVENT_TYPES)[number], DeploymentEventType> = true;
+void [_kinds, _statuses, _stages, _events];
+
+export const projects = sqliteTable("projects", {
+  id: text("id").primaryKey(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const deployments = sqliteTable(
+  "deployments",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
+    idempotencyKey: text("idempotency_key").notNull(),
+    kind: text("kind", { enum: DEPLOYMENT_KINDS }).notNull(),
+    status: text("status", { enum: DEPLOYMENT_STATUSES }).notNull(),
+    during: text("during", { enum: PREPARATION_STAGES }),
+    failureReason: text("failure_reason"),
+    revision: integer("revision").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [unique().on(t.projectId, t.idempotencyKey)],
+);
+
+export const deploymentTransitions = sqliteTable(
+  "deployment_transitions",
+  {
+    deploymentId: text("deployment_id")
+      .notNull()
+      .references(() => deployments.id, { onDelete: "restrict" }),
+    seq: integer("seq").notNull(),
+    fromStatus: text("from_status", { enum: DEPLOYMENT_STATUSES }).notNull(),
+    toStatus: text("to_status", { enum: DEPLOYMENT_STATUSES }).notNull(),
+    event: text("event", { enum: DEPLOYMENT_EVENT_TYPES }).notNull(),
+    at: text("at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.deploymentId, t.seq] })],
+);
