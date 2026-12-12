@@ -12,6 +12,9 @@
     "packages/domain": {
       "name": "@manyforge/domain",
     },
+    "packages/sandbox": {
+      "name": "@manyforge/sandbox",
+    },
     "packages/storage": {
       "name": "@manyforge/storage",
       "dependencies": {
@@ -22,6 +25,8 @@
   },
   "packages": {
     "@manyforge/domain": ["@manyforge/domain@workspace:packages/domain"],
+
+    "@manyforge/sandbox": ["@manyforge/sandbox@workspace:packages/sandbox"],
 
     "@manyforge/storage": ["@manyforge/storage@workspace:packages/storage"],
 
