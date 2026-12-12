@@ -80,6 +80,73 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0001_preparation_jobs",
+    sql: `
+CREATE TABLE preparation_jobs (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  deployment_id TEXT NOT NULL UNIQUE REFERENCES deployments (id) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('queued', 'leased', 'succeeded', 'failed', 'cancelled')),
+  enqueued_at INTEGER NOT NULL CHECK (enqueued_at >= 0),
+  attempts INTEGER NOT NULL CHECK (attempts >= 0),
+  lease_token TEXT CHECK (
+    lease_token IS NULL
+    OR (
+      instr(lease_token, char(0)) = 0
+      AND length(lease_token) BETWEEN 1 AND 128
+      AND substr(lease_token, 1, length('mf1.' || seq || '.' || attempts || '.'))
+        = 'mf1.' || seq || '.' || attempts || '.'
+      AND length(lease_token) - length('mf1.' || seq || '.' || attempts || '.') BETWEEN 1 AND 64
+      AND substr(lease_token, length('mf1.' || seq || '.' || attempts || '.') + 1)
+        NOT GLOB '*[^A-Za-z0-9_-]*'
+    )
+  ),
+  leased_at INTEGER CHECK (leased_at IS NULL OR leased_at >= 0),
+  lease_expires_at INTEGER,
+  finished_at INTEGER CHECK (finished_at IS NULL OR finished_at >= 0),
+  failure_reason TEXT CHECK (
+    failure_reason IS NULL
+    OR (length(failure_reason) BETWEEN 1 AND 1000 AND instr(failure_reason, char(0)) = 0)
+  ),
+  cancelled_while_leased INTEGER NOT NULL DEFAULT 0 CHECK (cancelled_while_leased IN (0, 1)),
+  CHECK (
+    (
+      state = 'leased'
+      AND lease_token IS NOT NULL
+      AND leased_at IS NOT NULL
+      AND lease_expires_at IS NOT NULL
+      AND lease_expires_at > leased_at
+      AND lease_expires_at - leased_at <= 86400000
+    )
+    OR (
+      state <> 'leased'
+      AND lease_token IS NULL
+      AND leased_at IS NULL
+      AND lease_expires_at IS NULL
+    )
+  ),
+  CHECK ((state IN ('succeeded', 'failed', 'cancelled')) = (finished_at IS NOT NULL)),
+  CHECK ((state = 'failed') = (failure_reason IS NOT NULL)),
+  CHECK (cancelled_while_leased = 0 OR state = 'cancelled'),
+  CHECK (state IN ('queued', 'cancelled') OR attempts >= 1)
+) STRICT;
+
+CREATE INDEX preparation_jobs_ready ON preparation_jobs (seq) WHERE state = 'queued';
+CREATE INDEX preparation_jobs_lease_expiry ON preparation_jobs (lease_expires_at) WHERE state = 'leased';
+
+CREATE TRIGGER preparation_jobs_guard_update
+BEFORE UPDATE ON preparation_jobs
+WHEN OLD.state IN ('succeeded', 'failed', 'cancelled')
+  OR (OLD.state = 'queued' AND NEW.state NOT IN ('queued', 'leased', 'cancelled'))
+  OR NEW.seq <> OLD.seq
+  OR NEW.deployment_id <> OLD.deployment_id
+  OR NEW.enqueued_at <> OLD.enqueued_at
+  OR NEW.attempts < OLD.attempts
+BEGIN
+  SELECT RAISE(ABORT, 'preparation_jobs: invalid job update');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

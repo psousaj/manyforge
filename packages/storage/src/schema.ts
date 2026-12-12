@@ -79,3 +79,23 @@ export const deploymentTransitions = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.deploymentId, t.seq] })],
 );
+
+export const JOB_STATES = ["queued", "leased", "succeeded", "failed", "cancelled"] as const;
+
+/** One preparation job per deployment; `seq` is the FIFO order. Times are epoch milliseconds. */
+export const preparationJobs = sqliteTable("preparation_jobs", {
+  seq: integer("seq").primaryKey({ autoIncrement: true }),
+  deploymentId: text("deployment_id")
+    .notNull()
+    .unique()
+    .references(() => deployments.id, { onDelete: "restrict" }),
+  state: text("state", { enum: JOB_STATES }).notNull(),
+  enqueuedAt: integer("enqueued_at").notNull(),
+  attempts: integer("attempts").notNull(),
+  leaseToken: text("lease_token"),
+  leasedAt: integer("leased_at"),
+  leaseExpiresAt: integer("lease_expires_at"),
+  finishedAt: integer("finished_at"),
+  failureReason: text("failure_reason"),
+  cancelledWhileLeased: integer("cancelled_while_leased").notNull(),
+});

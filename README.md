@@ -21,9 +21,9 @@ TypeScript control plane, Elysia API, Astro dashboard, SQLite/Drizzle metadata, 
 Technical validation continues and the M0 gate remains open. The first foundation packages are implemented:
 
 - `packages/domain`: immutable deployment-preparation state machine for source and artifact input kinds, with explicit failure and cancellation outcomes.
-- `packages/storage`: local SQLite metadata through Bun SQLite and Drizzle, checksummed migrations, append-only transition audit rows and revision-guarded writes.
+- `packages/storage`: local SQLite metadata through Bun SQLite and Drizzle, checksummed migrations, append-only transition audit rows, revision-guarded writes and a durable preparation-job queue with FIFO claims, time-bounded lease tokens, renewal, cancellation and expired-lease recovery.
 
-Job execution, artifact upload, preview routing, publish/rollback/delete, the REST/MCP API, dashboard, runtime isolation and gateway integration are not implemented. No API, runtime or environment acceptance is provided by this foundation.
+Job execution by a runner, artifact upload, preview routing, publish/rollback/delete, the REST/MCP API, dashboard, runtime isolation and gateway integration are not implemented. No API, runtime or environment acceptance is provided by this foundation.
 
 ## Local development
 
