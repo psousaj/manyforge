@@ -7,19 +7,36 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { Client } from "pg";
 
-const IMAGE = "postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9";
 /**
- * Every `*.pgtest.ts` in the `pg/` directories of auth-service, server and auth-client (they are
- * not matched by `bun test`'s default discovery).
+ * The approved official `postgres` images, pinned by digest, by major version. ManyForge supports
+ * PostgreSQL 16 (the minimum) and 17; `MANYFORGE_TEST_PG_MAJOR=16|17` selects one, 17 by default. The
+ * server's real version is checked after it starts, so a wrong digest cannot pass as the other major.
+ */
+const IMAGES: Readonly<Record<string, string>> = {
+  "17": "postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9",
+  "16": "postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+};
+const MAJOR = process.env.MANYFORGE_TEST_PG_MAJOR ?? "17";
+const IMAGE = IMAGES[MAJOR];
+if (IMAGE === undefined) {
+  console.error(`MANYFORGE_TEST_PG_MAJOR must be one of ${Object.keys(IMAGES).join(", ")}`);
+  process.exit(2);
+}
+/**
+ * Every `*.pgtest.ts` in the `pg/` directories of auth-service, data-service, server and
+ * auth-client (they are not matched by `bun test`'s default discovery).
  */
 const TEST_DIRECTORIES = [
   import.meta.dir,
+  join(import.meta.dir, "../../../data-service/src/pg"),
   join(import.meta.dir, "../../../server/src/pg"),
   join(import.meta.dir, "../../../auth-client/src/pg"),
 ];
+/** Optional path substrings (`bun run test:pg data-service`) to run a subset; no arguments runs every file. */
+const FILTERS = process.argv.slice(2);
 const TEST_FILES = TEST_DIRECTORIES.flatMap((cwd) =>
   [...new Bun.Glob("*.pgtest.ts").scanSync({ cwd })].sort().map((file) => join(cwd, file)),
-);
+).filter((file) => FILTERS.length === 0 || FILTERS.some((filter) => file.includes(filter)));
 
 async function docker(
   args: string[],
@@ -108,6 +125,12 @@ try {
   const setup = new Client({ connectionString: superUrl });
   await setup.connect();
   try {
+    const { rows } = await setup.query<{ version_num: number; version: string }>(
+      "SELECT current_setting('server_version_num')::int AS version_num, current_setting('server_version') AS version",
+    );
+    const actual = Math.floor((rows[0]?.version_num ?? 0) / 10000);
+    if (String(actual) !== MAJOR) throw new Error(`image for PostgreSQL ${MAJOR} runs server ${rows[0]?.version ?? "unknown"}`);
+    console.error(`test:pg server: PostgreSQL ${rows[0]?.version} (major ${MAJOR}, ${IMAGE})`);
     await setup.query(`CREATE ROLE mf_admin LOGIN NOSUPERUSER CREATEDB CREATEROLE NOBYPASSRLS PASSWORD '${adminPassword}'`);
     // The maintenance database for the admin role; only its own connections matter here.
     await setup.query("GRANT CONNECT ON DATABASE postgres TO mf_admin");

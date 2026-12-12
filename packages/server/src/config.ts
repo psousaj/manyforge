@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import { isAbsolute, resolve } from "node:path";
 import { AUTH_ENV_NAMES, AuthConfigError, loadAuthConfig, type AuthConfig } from "@manyforge/auth-service";
+import { DATA_ENV_NAMES, readDataEnabled } from "@manyforge/data-service";
 import { assertManagementHostSeparate, assertSiteDomainSeparate, normalizeBaseDomain } from "@manyforge/gateway";
 
 /** The only active mode this build implements (ADR 0007). Activation is an explicit opt-in. */
@@ -29,6 +30,11 @@ export type ServerConfig = {
   readonly listenPort: number;
   /** ManyForge Auth settings; absent when auth is not configured (its paths then answer 404). */
   readonly auth?: AuthConfig;
+  /**
+   * ManyForge Data is on (`MANYFORGE_DATA_ENABLED=1`). Present only together with `auth`, because data
+   * identity comes from auth, and it raises the PostgreSQL connection requirement.
+   */
+  readonly dataEnabled?: true;
 };
 
 export class ConfigError extends Error {
@@ -51,6 +57,8 @@ const KNOWN = new Set([
   "MANYFORGE_LISTEN_PORT",
   // Owned and validated by @manyforge/auth-service (`loadAuthConfig`).
   ...AUTH_ENV_NAMES,
+  // Owned and validated by @manyforge/data-service (`readDataEnabled`).
+  ...DATA_ENV_NAMES,
 ]);
 
 /**
@@ -154,6 +162,14 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     }
   }
 
+  const data = readDataEnabled(env);
+  for (const problem of data.problems) problems.push(problem);
+  if (data.enabled && auth === undefined) {
+    problems.push(
+      "MANYFORGE_DATA_ENABLED requires ManyForge Auth (MANYFORGE_AUTH_DATABASE_URL and MANYFORGE_AUTH_KEY)",
+    );
+  }
+
   if (
     problems.length > 0 ||
     dataRoot === undefined ||
@@ -175,5 +191,6 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     listenAddress,
     listenPort,
     ...(auth !== undefined ? { auth } : {}),
+    ...(data.enabled ? { dataEnabled: true as const } : {}),
   };
 }

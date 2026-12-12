@@ -1,14 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { getMigrations } from "better-auth/db/migration";
 import { PostgresDialect } from "kysely";
-import { Client, Pool, escapeIdentifier, type ClientConfig, type PoolClient } from "pg";
+import { Client, Pool, escapeIdentifier, type PoolClient } from "pg";
 import type { ProjectAuthRow, ProjectAuthStore } from "@manyforge/storage";
+import { checkAdminRole, errorCode, withDatabase } from "./admin-preflight";
 import { AUTH_SCHEMA, schemaOptions } from "./auth-options";
 import { ROLE_PASSWORD_COLUMN, SECRET_COLUMN } from "./columns";
 import type { AuthConfig } from "./config";
 import type { AuthCrypto } from "./crypto";
 import { InvalidProjectIdError, deriveProjectNames, quoteIdentifier, type ProjectNames } from "./names";
 import { SCRAM_VERIFIER_SHAPE, scramSha256Verifier } from "./scram";
+import { acquireTrusted, assertTrustedSession, openTrustedClient, trustedConnectionString } from "./trusted-connection";
 
 export { ROLE_PASSWORD_COLUMN, SECRET_COLUMN } from "./columns";
 
@@ -17,7 +19,6 @@ export { ROLE_PASSWORD_COLUMN, SECRET_COLUMN } from "./columns";
  * tables). `reconcile()` re-drives every project provisioned with an older version.
  */
 export const AUTH_SCHEMA_VERSION = 1;
-const MIN_POSTGRES_VERSION_NUM = 160000;
 const CONNECTION_LIMIT = 3;
 const OPERATION_TIMEOUT_MS = 120_000;
 /** How long one run waits for another run on the same project (separate from statement_timeout). */
@@ -95,18 +96,6 @@ export type AuthProvisionerOptions = {
   readonly lockWaitMs?: number;
 };
 
-function errorCode(error: unknown): string | undefined {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === "string" ? code : undefined;
-}
-
-/** Same URL, different database. */
-function withDatabase(databaseUrl: string, database: string): string {
-  const url = new URL(databaseUrl);
-  url.pathname = `/${encodeURIComponent(database)}`;
-  return url.toString();
-}
-
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** The lock-holding session. Marked broken when its state can no longer be trusted. */
@@ -147,7 +136,8 @@ export class AuthProvisioner {
     this.#schemaVersion = options.schemaVersion ?? AUTH_SCHEMA_VERSION;
     this.#lockWaitMs = options.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS;
     this.#pool = new Pool({
-      connectionString: this.#databaseUrl,
+      // The search path is pinned (and verified per connection) before anything else runs.
+      connectionString: trustedConnectionString(this.#databaseUrl),
       max: 4,
       connectionTimeoutMillis: 10_000,
       statement_timeout: OPERATION_TIMEOUT_MS,
@@ -170,7 +160,7 @@ export class AuthProvisioner {
   async preflight(): Promise<ProvisionError | undefined> {
     let client: PoolClient;
     try {
-      client = await this.#pool.connect();
+      client = await acquireTrusted(this.#pool, false);
     } catch {
       return { code: "provisioning_failed", reason: "postgres_unreachable" };
     }
@@ -184,42 +174,8 @@ export class AuthProvisioner {
   }
 
   async #preflight(client: Pick<Client, "query">): Promise<ProvisionError | undefined> {
-    const { rows } = await client.query<{
-      rolsuper: boolean;
-      rolbypassrls: boolean;
-      rolcreatedb: boolean;
-      rolcreaterole: boolean;
-      version_num: number;
-      same_user: boolean;
-      in_unsafe_role: boolean;
-      in_host_role: boolean;
-    }>(
-      `SELECT r.rolsuper, r.rolbypassrls, r.rolcreatedb, r.rolcreaterole,
-              current_setting('server_version_num')::int AS version_num,
-              (session_user = current_user) AS same_user,
-              EXISTS (SELECT 1 FROM pg_roles o
-                       WHERE o.oid <> r.oid AND (o.rolsuper OR o.rolbypassrls)
-                         AND pg_has_role(r.oid, o.oid, 'MEMBER')) AS in_unsafe_role,
-              (pg_has_role(r.oid, 'pg_execute_server_program', 'MEMBER')
-               OR pg_has_role(r.oid, 'pg_read_server_files', 'MEMBER')
-               OR pg_has_role(r.oid, 'pg_write_server_files', 'MEMBER')) AS in_host_role
-         FROM pg_roles r WHERE r.rolname = current_user`,
-    );
-    const role = rows[0];
-    if (
-      !role ||
-      role.rolsuper ||
-      role.rolbypassrls ||
-      !role.rolcreatedb ||
-      !role.rolcreaterole ||
-      !role.same_user ||
-      role.in_unsafe_role ||
-      role.in_host_role
-    ) {
-      return { code: "admin_role_unsafe" };
-    }
-    if (role.version_num < MIN_POSTGRES_VERSION_NUM) return { code: "postgres_unsupported" };
-    return undefined;
+    const failure = await checkAdminRole(client);
+    return failure === undefined ? undefined : { code: failure };
   }
 
   /**
@@ -324,7 +280,7 @@ export class AuthProvisioner {
     let locked = false;
     try {
       try {
-        session = { client: await this.#pool.connect(), broken: false };
+        session = { client: await acquireTrusted(this.#pool, true), broken: false };
       } catch (error) {
         throw new StageError("postgres_unreachable", errorCode(error));
       }
@@ -358,7 +314,10 @@ export class AuthProvisioner {
       if (session !== undefined) {
         if (locked) {
           try {
-            await session.client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [lockKey]);
+            await session.client.query(
+              "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1::pg_catalog.text, 0::pg_catalog.int8))",
+              [lockKey],
+            );
           } catch {
             session.broken = true; // closing the connection releases the session lock
           }
@@ -375,7 +334,7 @@ export class AuthProvisioner {
       let acquired: boolean;
       try {
         const { rows } = await session.client.query<{ ok: boolean }>(
-          "SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok",
+          "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1::pg_catalog.text, 0::pg_catalog.int8)) AS ok",
           [key],
         );
         acquired = rows[0]?.ok === true;
@@ -430,14 +389,14 @@ export class AuthProvisioner {
       // A role that already existed must carry nothing but what we put there, before we touch it.
       const { rows: dirty } = await admin.query<{ rolname: string }>(
         `SELECT r.rolname
-           FROM pg_roles r
+           FROM pg_catalog.pg_roles r
           WHERE r.rolname IN ($1, $2)
             AND (r.rolvaliduntil IS NOT NULL
                  OR r.rolconfig IS NOT NULL
-                 OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
+                 OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)
                  OR EXISTS (SELECT 1
-                              FROM pg_db_role_setting s
-                              LEFT JOIN pg_database d ON d.oid = s.setdatabase
+                              FROM pg_catalog.pg_db_role_setting s
+                              LEFT JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase
                              WHERE s.setrole = r.oid
                                AND (d.datname IS DISTINCT FROM $3
                                     OR s.setconfig IS DISTINCT FROM ARRAY['search_path=${AUTH_SCHEMA}']::text[])))`,
@@ -458,14 +417,14 @@ export class AuthProvisioner {
         `SELECT rolname,
                 (NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls
                  AND rolcanlogin = (rolname = $2) AND rolconnlimit = (CASE WHEN rolname = $2 THEN $3::int ELSE -1 END)) AS ok
-           FROM pg_roles WHERE rolname IN ($1, $2)`,
+           FROM pg_catalog.pg_roles WHERE rolname IN ($1, $2)`,
         [names.ownerRole, names.runtimeRole, CONNECTION_LIMIT],
       );
       if (rows.length !== 2 || rows.some((role) => !role.ok)) throw new Error("role attributes are not as required");
     });
 
     const adminName = await this.#stage("database_failed", async () => {
-      const { rows } = await admin.query<{ name: string }>("SELECT current_user AS name");
+      const { rows } = await admin.query<{ name: string }>("SELECT current_user::pg_catalog.text AS name");
       return (rows[0] as { name: string }).name;
     });
 
@@ -477,7 +436,7 @@ export class AuthProvisioner {
         if (errorCode(error) !== "42P04") throw error; // duplicate_database: already created
       }
       const { rows } = await admin.query<{ owner: string }>(
-        "SELECT pg_get_userbyid(datdba) AS owner FROM pg_database WHERE datname = $1",
+        "SELECT pg_catalog.pg_get_userbyid(datdba)::pg_catalog.text AS owner FROM pg_catalog.pg_database WHERE datname = $1",
         [names.database],
       );
       if (rows[0]?.owner !== names.ownerRole) throw new Error("database has an unexpected owner");
@@ -500,35 +459,37 @@ export class AuthProvisioner {
       // Nobody but the owner, the runtime role and the admin may hold any privilege on it.
       const { rows } = await admin.query(
         `SELECT 1
-           FROM pg_database d, aclexplode(d.datacl) a
+           FROM pg_catalog.pg_database d, pg_catalog.aclexplode(d.datacl) a
           WHERE d.datname = $1
-            AND a.grantee <> ALL (SELECT oid FROM pg_roles WHERE rolname = ANY($2::text[]))`,
+            AND a.grantee <> ALL (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = ANY($2::text[]))`,
         [names.database, [names.ownerRole, names.runtimeRole, adminName]],
       );
       if (rows.length > 0) throw new StageError("preexisting_state_unsafe");
     });
 
-    const asOwner = (): ClientConfig => ({
-      connectionString: withDatabase(this.#databaseUrl, names.database),
-      options: `-c role=${names.ownerRole}`,
-      connectionTimeoutMillis: 10_000,
-      statement_timeout: OPERATION_TIMEOUT_MS,
-      application_name: "manyforge-auth-provisioner",
+    // Owner-role sessions: `SET ROLE` at startup, trusted search path after any URL options, verified before use.
+    const asOwner = () => ({
+      database: names.database,
+      role: names.ownerRole,
+      config: {
+        connectionTimeoutMillis: 10_000,
+        statement_timeout: OPERATION_TIMEOUT_MS,
+        application_name: "manyforge-auth-provisioner",
+      },
     });
+    const ownerClient = () => openTrustedClient(this.#databaseUrl, asOwner());
 
     await this.#stage("schema_failed", async () => {
-      const client = new Client(asOwner());
-      client.on("error", () => {});
-      await client.connect();
+      const client = await ownerClient();
       try {
         await client.query("REVOKE ALL ON SCHEMA public FROM PUBLIC");
         await client.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(AUTH_SCHEMA)} AUTHORIZATION ${own}`);
         await client.query(`REVOKE ALL ON SCHEMA ${quoteIdentifier(AUTH_SCHEMA)} FROM PUBLIC`);
         const { rows } = await client.query(
           `SELECT 1
-             FROM pg_namespace n, aclexplode(n.nspacl) a
+             FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
             WHERE n.nspname = $1
-              AND a.grantee <> ALL (SELECT oid FROM pg_roles WHERE rolname = ANY($2::text[]))`,
+              AND a.grantee <> ALL (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = ANY($2::text[]))`,
           [AUTH_SCHEMA, [names.ownerRole, names.runtimeRole, adminName]],
         );
         if (rows.length > 0) throw new StageError("preexisting_state_unsafe");
@@ -538,9 +499,16 @@ export class AuthProvisioner {
     });
 
     await this.#stage("migration_failed", async () => {
-      const pool = new Pool({ ...asOwner(), max: 1 });
+      const pool = new Pool({
+        connectionString: trustedConnectionString(this.#databaseUrl, { database: names.database, role: names.ownerRole }),
+        ...asOwner().config,
+        max: 1,
+      });
       pool.on("error", () => {});
       try {
+        // The one connection (max 1) Better Auth's migrations will reuse: pinned and verified first.
+        const probe = await acquireTrusted(pool, false);
+        probe.release();
         const plan = await getMigrations(schemaOptions(new PostgresDialect({ pool })));
         if (plan.schemaProblems.length > 0) throw new Error("existing schema conflicts with Better Auth");
         await plan.runMigrations();
@@ -550,9 +518,7 @@ export class AuthProvisioner {
     });
 
     await this.#stage("grants_failed", async () => {
-      const client = new Client(asOwner());
-      client.on("error", () => {});
-      await client.connect();
+      const client = await ownerClient();
       const schema = quoteIdentifier(AUTH_SCHEMA);
       try {
         await client.query("BEGIN");

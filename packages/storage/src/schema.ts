@@ -196,3 +196,30 @@ export const projectAuthProviders = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.projectId, t.provider] })],
 );
+
+/**
+ * Per-project ManyForge Data state (ADR 0009). The database and the five role names derive only
+ * from the canonical project id (enforced by CHECK). `*_enc` columns hold versioned AES-256-GCM
+ * envelopes. Times are epoch milliseconds.
+ */
+export const projectData = sqliteTable("project_data", {
+  projectId: text("project_id")
+    .primaryKey()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  enabled: integer("enabled", { mode: "boolean" }).notNull(),
+  state: text("state", { enum: PROJECT_AUTH_STATES }).notNull(),
+  failureReason: text("failure_reason"),
+  dbName: text("db_name").notNull(),
+  ownerRole: text("owner_role").notNull(),
+  appRole: text("app_role").notNull(),
+  anonRole: text("anon_role").notNull(),
+  userRole: text("user_role").notNull(),
+  runtimeRole: text("runtime_role").notNull(),
+  appPasswordEnc: text("app_password_enc").notNull(),
+  rtPasswordEnc: text("rt_password_enc").notNull(),
+  keyVersion: integer("key_version").notNull(),
+  schemaVersion: integer("schema_version").notNull(),
+  configVersion: integer("config_version").notNull(),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});

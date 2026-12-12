@@ -130,6 +130,43 @@ describe("loadConfig: ManyForge Auth", () => {
   });
 });
 
+describe("loadConfig: ManyForge Data", () => {
+  const AUTH_ENV = {
+    MANYFORGE_AUTH_DATABASE_URL: "postgres://admin:pw-that-must-not-leak@localhost:5432/postgres",
+    MANYFORGE_AUTH_KEY: "cd".repeat(32),
+  };
+
+  test("data stays off unless MANYFORGE_DATA_ENABLED=1, and 0 is an explicit off", () => {
+    expect(loadConfig({ ...GOOD_ENV, ...AUTH_ENV }).dataEnabled).toBeUndefined();
+    expect(loadConfig({ ...GOOD_ENV, ...AUTH_ENV, MANYFORGE_DATA_ENABLED: "0" }).dataEnabled).toBeUndefined();
+    expect(loadConfig({ ...GOOD_ENV }).dataEnabled).toBeUndefined();
+    expect(loadConfig({ ...GOOD_ENV, MANYFORGE_DATA_ENABLED: "0" }).dataEnabled).toBeUndefined();
+    expect(loadConfig({ ...GOOD_ENV, ...AUTH_ENV, MANYFORGE_DATA_ENABLED: "1" }).dataEnabled).toBe(true);
+  });
+
+  test("data requires the auth configuration", () => {
+    const found = problems({ ...GOOD_ENV, MANYFORGE_DATA_ENABLED: "1" });
+    expect(found.some((p) => p.startsWith("MANYFORGE_DATA_ENABLED requires ManyForge Auth"))).toBe(true);
+    // Half an auth configuration is still an auth error, and data adds its own.
+    const half = problems({ ...GOOD_ENV, MANYFORGE_AUTH_KEY: "cd".repeat(32), MANYFORGE_DATA_ENABLED: "1" });
+    expect(half).toContain("MANYFORGE_AUTH_DATABASE_URL is required");
+  });
+
+  test("only 1 and 0 are accepted, and unknown MANYFORGE_DATA_* names are rejected without echoing values", () => {
+    for (const bad of ["true", "yes", "", " 1", "2"]) {
+      const found = problems({ ...GOOD_ENV, ...AUTH_ENV, MANYFORGE_DATA_ENABLED: bad });
+      expect(found.some((p) => p.startsWith("MANYFORGE_DATA_ENABLED must be"))).toBe(true);
+      if (bad !== "") expect(found.join("\n")).not.toContain(`"${bad}"`);
+    }
+    expect(problems({ ...GOOD_ENV, ...AUTH_ENV, MANYFORGE_DATA_ENABLE: "1" })).toContain(
+      "MANYFORGE_DATA_ENABLE is not a known setting",
+    );
+    expect(problems({ ...GOOD_ENV, ...AUTH_ENV, MANYFORGE_DATA_DATABASE_URL: "postgres://x" })).toContain(
+      "MANYFORGE_DATA_DATABASE_URL is not a known setting",
+    );
+  });
+});
+
 describe("createServer", () => {
   test("fails to construct when domains overlap, even without loadConfig", async () => {
     const env = await setup();

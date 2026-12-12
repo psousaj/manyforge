@@ -1,5 +1,5 @@
 # ADR 0009 — ManyForge Data v1
-Status: Accepted (owner decisions in the current conversation). Implements the Data half of ADR 0008. Implementation pending.
+Status: Accepted (owner decisions in the current conversation). Implements the Data half of ADR 0008. Implementation: Block 1 (per-project provisioning, see [docs/data.md](../data.md)) is done; the query endpoint, migrations and client are pending.
 
 ## Decision
 - **Separate database per project:** `mfd_<h>`, distinct from the auth database `mfa_<h>`. Agent migration SQL can therefore never reach Better Auth's users, password hashes or sessions; Postgres has no cross-database access without `dblink`/`postgres_fdw`, which are unavailable.

@@ -1,0 +1,16 @@
+{
+  "name": "@manyforge/data-service",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@manyforge/auth-service": "workspace:*",
+    "@manyforge/storage": "workspace:*",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
+  }
+}

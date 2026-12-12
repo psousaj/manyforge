@@ -1,6 +1,6 @@
 import { betterAuth } from "better-auth";
 import { PostgresDialect } from "kysely";
-import { Client, Pool } from "pg";
+import { Pool } from "pg";
 import type { ProjectAuthRow, ProjectAuthStore } from "@manyforge/storage";
 import {
   assertSafeBetterAuthEnvironment,
@@ -13,6 +13,7 @@ import { providerSecretColumn } from "./columns";
 import type { AuthCrypto } from "./crypto";
 import type { AuthProvisioner } from "./provisioner";
 import { clientBucketKey, ProcessRateLimiter, TokenBuckets } from "./rate-limit";
+import { openTrustedClient } from "./trusted-connection";
 
 /** Most Better Auth instances (and therefore pools) alive at once. */
 export const MAX_INSTANCES = 24;
@@ -542,14 +543,12 @@ export async function verifyConnectionCapacity(
   databaseUrl: string,
   requiredAvailable = MIN_AVAILABLE_CONNECTIONS,
 ): Promise<ConnectionCapacity> {
-  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000, statement_timeout: 5_000 });
-  client.on("error", () => {});
-  await client.connect();
+  const client = await openTrustedClient(databaseUrl, { config: { connectionTimeoutMillis: 5_000, statement_timeout: 5_000 } });
   try {
     const { rows } = await client.query<{ max: string; superuser_reserved: string; reserved: string }>(
-      `SELECT current_setting('max_connections') AS max,
-              current_setting('superuser_reserved_connections') AS superuser_reserved,
-              coalesce(current_setting('reserved_connections', true), '0') AS reserved`,
+      `SELECT pg_catalog.current_setting('max_connections') AS max,
+              pg_catalog.current_setting('superuser_reserved_connections') AS superuser_reserved,
+              coalesce(pg_catalog.current_setting('reserved_connections', true), '0') AS reserved`,
     );
     const row = rows[0];
     const maxConnections = Number(row?.max);

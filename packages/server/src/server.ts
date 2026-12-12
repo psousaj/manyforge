@@ -23,6 +23,11 @@ import {
   verifyConnectionCapacity,
 } from "@manyforge/auth-service";
 import {
+  DataCapacityError,
+  DataProvisioner,
+  verifyDataConnectionCapacity,
+} from "@manyforge/data-service";
+import {
   canonicalIp,
   createPreviewGateway,
   createProductionGateway,
@@ -36,6 +41,7 @@ import {
   DeploymentStore,
   openStorage,
   ProjectAuthStore,
+  ProjectDataStore,
   PreviewStore,
   ReleaseStore,
   TokenStore,
@@ -220,9 +226,11 @@ async function startAuth(
   storage: Storage,
 ): Promise<AuthRuntime> {
   try {
-    await verifyConnectionCapacity(auth.databaseUrl);
+    // With Data on, one check covers both: auth's requirement plus what data adds.
+    if (config.dataEnabled === true) await verifyDataConnectionCapacity(auth.databaseUrl);
+    else await verifyConnectionCapacity(auth.databaseUrl);
   } catch (error) {
-    if (error instanceof AuthCapacityError) {
+    if (error instanceof AuthCapacityError || error instanceof DataCapacityError) {
       throw new Error(error.message);
     }
     console.error("manyforge-auth: PostgreSQL is not reachable at startup; auth requests answer 503 until it is");
@@ -276,6 +284,42 @@ async function startAuth(
   };
 }
 
+type DataRuntime = {
+  readonly provisioner: DataProvisioner;
+  readonly reconcileInBackground: () => void;
+  readonly close: () => Promise<void>;
+};
+
+/**
+ * ManyForge Data's platform side for now: the provisioner and a background reconcile. There are no
+ * routes yet (Block 2). The connection-capacity check already ran in `startAuth`, with the larger
+ * requirement, because Data needs auth and shares its admin URL.
+ */
+function startData(auth: NonNullable<ServerConfig["auth"]>, storage: Storage): DataRuntime {
+  const provisioner = new DataProvisioner({
+    config: auth,
+    store: new ProjectDataStore(storage.db),
+    authStore: new ProjectAuthStore(storage.db),
+    crypto: createAuthCrypto({ masterKey: auth.authKey }),
+    onFailure: (report) =>
+      console.error(`manyforge-data: provisioning failed (${report.reason}${report.code !== undefined ? ` ${report.code}` : ""})`),
+  });
+  return {
+    provisioner,
+    reconcileInBackground: () => {
+      provisioner.reconcile().then(
+        (report) => {
+          if (report.attempted > 0) {
+            console.error(`manyforge-data: reconciled ${report.attempted} project(s), ${report.failed.length} failed`);
+          }
+        },
+        () => console.error("manyforge-data: reconcile failed"),
+      );
+    },
+    close: () => provisioner.close(),
+  };
+}
+
 /**
  * Opens the data root, builds the server and binds it. The admin token is bootstrapped only after
  * the socket is bound, so a failed bind never creates a credential. If the one-time print then
@@ -288,9 +332,11 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   const storage = openStorage(join(config.dataRoot, "manyforge.db"));
   let listener: ReturnType<typeof Bun.serve> | undefined;
   let authRuntime: AuthRuntime | undefined;
+  let dataRuntime: DataRuntime | undefined;
   try {
     const artifacts = await openArtifactStore({ root: storeRoot, limits });
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage);
+    if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
     const server = createServer({
       ...options,
       config,
@@ -310,6 +356,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       fetch: server.fetch,
     });
     authRuntime?.reconcileInBackground();
+    dataRuntime?.reconcileInBackground();
     const adminToken = server.tokens.createAdminTokenIfNone();
     if (adminToken !== undefined) {
       try {
@@ -330,17 +377,20 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     }
   } catch (error) {
     await listener?.stop(true);
+    await dataRuntime?.close();
     await authRuntime?.close();
     storage.close();
     throw error;
   }
   const bound = listener;
   const runtime = authRuntime;
+  const data = dataRuntime;
   return {
     hostname: bound.hostname ?? config.listenAddress,
     port: bound.port ?? config.listenPort,
     stop: async () => {
       await bound.stop(true);
+      await data?.close();
       await runtime?.close();
       storage.close();
     },

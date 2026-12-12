@@ -640,3 +640,57 @@ describe("database template", () => {
 function crypto_uuid(): string {
   return globalThis.crypto.randomUUID();
 }
+
+describe("shared hardening (the same preflight and trusted sessions as ManyForge Data)", () => {
+  test("CREATE on the maintenance database's public schema for PUBLIC or another role refuses provisioning and changes nothing", async () => {
+    const other = `mf_stranger_${randomBytes(4).toString("hex")}`;
+    await asSuperuser((c) => c.query(`CREATE ROLE ${other} NOLOGIN`));
+    for (const [grant, revoke] of [
+      ["GRANT CREATE ON SCHEMA public TO PUBLIC", "REVOKE CREATE ON SCHEMA public FROM PUBLIC"],
+      [`GRANT CREATE ON SCHEMA public TO ${other}`, `REVOKE CREATE ON SCHEMA public FROM ${other}`],
+    ] as const) {
+      const projectId = newProject();
+      await asSuperuser((c) => c.query(grant));
+      try {
+        expect(await provisioner().ensureProvisioned(projectId)).toEqual({ ok: false, error: { code: "admin_role_unsafe" } });
+        expect(store.get(projectId)).toBeUndefined();
+        const names = deriveProjectNames(projectId);
+        expect(await asSuperuser(async (c) => (await c.query("SELECT 1 FROM pg_database WHERE datname = $1", [names.database])).rowCount)).toBe(0);
+      } finally {
+        await asSuperuser((c) => c.query(revoke));
+      }
+      expect(await provisioner().ensureProvisioned(projectId)).toMatchObject({ ok: true });
+    }
+  });
+
+  test("an admin whose own login defaults (search_path, createrole_self_grant) and URL options are not the trusted ones provisions normally", async () => {
+    const password = randomBytes(16).toString("hex");
+    const name = `mf_aadm_${randomBytes(4).toString("hex")}`;
+    await asSuperuser(async (c) => {
+      await c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE PASSWORD '${password}'`);
+      await c.query(`ALTER ROLE ${name} SET search_path = public, pg_temp, pg_catalog`);
+      await c.query(`ALTER ROLE ${name} SET createrole_self_grant = 'inherit,set'`);
+    });
+    const url = new URL(ADMIN_URL as string);
+    url.username = name;
+    url.password = password;
+    url.searchParams.set("options", "-c search_path=public");
+    const projectId = newProject();
+    const result = await provisioner(url.toString()).ensureProvisioned(projectId);
+    expect(result).toMatchObject({ ok: true, alreadyReady: false });
+    const names = deriveProjectNames(projectId);
+    // Better Auth's migrations ran with the trusted path and still built their tables in schema auth.
+    const tables = await asSuperuser((c) =>
+      withClient(urlFor(SUPERUSER_URL as string, names.database), async (db) => {
+        void c;
+        return (await db.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'auth' ORDER BY 1")).rows.map((r) => r.table_name);
+      }),
+    );
+    expect(tables).toEqual(expect.arrayContaining(["user", "session", "account", "verification"]));
+    // The admin did not inherit (or gain SET on) the owner role it created.
+    const own = await asSuperuser(async (c) =>
+      (await c.query("SELECT a.inherit_option, a.set_option FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE g.rolname = $1 AND m.rolname = $2", [names.ownerRole, name])).rows,
+    );
+    expect(own.some((r) => r.inherit_option)).toBe(false);
+  });
+});

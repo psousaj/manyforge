@@ -1,3 +1,4 @@
+export * from "./admin-preflight";
 export * from "./auth-options";
 export * from "./columns";
 export * from "./config";
@@ -7,3 +8,4 @@ export * from "./provisioner";
 export * from "./scram";
 export * from "./instance-manager";
 export * from "./rate-limit";
+export * from "./trusted-connection";
