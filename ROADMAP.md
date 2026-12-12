@@ -80,3 +80,7 @@ Planning estimates from active kickoff, assuming AI-assisted development and 3â€
 | v0.5.0 | Days 45â€“60 | Optional backend services, demand-driven |
 
 First functional demo target: approximately one week. First safely hosted paying customer target: approximately one month, contingent on passing the production gates. M3 minimal REST/MCP is pulled forward into the static vertical slice; dashboard polish can follow. M0 remains mandatory. Main schedule risks are compiled native SDK packaging, Docker/KVM and network isolation; scale-to-zero is explicitly deferred. See AGENTS.md for execution rules and release gates.
+
+### Narrowed static artifact-only MVP (ADR 0007)
+
+The owner has approved an optional first deliverable that does not need KVM: accept pre-compiled Astro static artifacts only, validate and serve previews, publish the exact immutable digest, and roll back. Source builds, Astro SSR, Elysia and host execution are excluded in this mode. This is a narrowed first deliverable. It is not #8, not M0 success, and not the full v0.1.0 gate. Customer exposure is not approved. M0 remains mandatory before BoxLite, runtime, source builds or dynamic hosting. Details and validation are in [ADR 0007](docs/adr/0007-static-artifact-only-mode.md).
