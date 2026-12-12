@@ -12,6 +12,19 @@
     "packages/artifacts": {
       "name": "@manyforge/artifacts",
     },
+    "packages/auth-client": {
+      "name": "@manyforge/auth",
+      "dependencies": {
+        "better-auth": "1.7.30",
+      },
+      "devDependencies": {
+        "@manyforge/artifacts": "workspace:*",
+        "@manyforge/auth-service": "workspace:*",
+        "@manyforge/gateway": "workspace:*",
+        "@manyforge/server": "workspace:*",
+        "@manyforge/storage": "workspace:*",
+      },
+    },
     "packages/auth-service": {
       "name": "@manyforge/auth-service",
       "dependencies": {
@@ -105,6 +118,8 @@
     "@hono/node-server": ["@hono/node-server@2.1.11", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog=="],
 
     "@manyforge/artifacts": ["@manyforge/artifacts@workspace:packages/artifacts"],
+
+    "@manyforge/auth": ["@manyforge/auth@workspace:packages/auth-client"],
 
     "@manyforge/auth-service": ["@manyforge/auth-service@workspace:packages/auth-service"],
 

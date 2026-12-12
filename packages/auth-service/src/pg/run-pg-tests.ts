@@ -9,10 +9,14 @@ import { Client } from "pg";
 
 const IMAGE = "postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9";
 /**
- * Every `*.pgtest.ts` in the auth-service `pg/` directory and in the server's (they are not
- * matched by `bun test`'s default discovery).
+ * Every `*.pgtest.ts` in the `pg/` directories of auth-service, server and auth-client (they are
+ * not matched by `bun test`'s default discovery).
  */
-const TEST_DIRECTORIES = [import.meta.dir, join(import.meta.dir, "../../../server/src/pg")];
+const TEST_DIRECTORIES = [
+  import.meta.dir,
+  join(import.meta.dir, "../../../server/src/pg"),
+  join(import.meta.dir, "../../../auth-client/src/pg"),
+];
 const TEST_FILES = TEST_DIRECTORIES.flatMap((cwd) =>
   [...new Bun.Glob("*.pgtest.ts").scanSync({ cwd })].sort().map((file) => join(cwd, file)),
 );

@@ -1,6 +1,6 @@
 # ManyForge Auth: storage, keys, provisioning and routing
 
-Implements [ADR 0008](adr/0008-project-auth-and-data-baas.md) (package `@manyforge/auth-service`, the gateway's `auth-route.ts` and the server wiring): per-project storage and provisioning, the instance manager that runs one Better Auth per active project, and the routing of `/api/auth/*` on site and preview hosts. There is no management API (enable, providers) and no client SDK yet, so a project is only provisioned by calling the provisioner directly. Nothing here is exposed to customers.
+Implements [ADR 0008](adr/0008-project-auth-and-data-baas.md) (package `@manyforge/auth-service`, the gateway's `auth-route.ts` and the server wiring): per-project storage and provisioning, the instance manager that runs one Better Auth per active project, and the routing of `/api/auth/*` on site and preview hosts. The management API, SDK and MCP tools that enable auth and set providers are described in [Management API and agent workflow](#management-api-and-agent-workflow); there is no browser client SDK yet. Nothing here is exposed to customers.
 
 ## Configuration
 
@@ -41,7 +41,7 @@ Objects that already exist under a project's names are accepted only if they car
 
 The flow is idempotent. Each run takes an in-process lock and a PostgreSQL advisory lock (polled with `pg_try_advisory_lock`, so the wait has its own bound of 60 s, separate from the statement timeout; a timeout answers `lock_timeout` and does not touch the row). It re-reads the row under the lock, honours `enabled`, then converges every step: roles, password, database, privileges, schema, Better Auth migrations, grants, `search_path`. A connection whose rollback or unlock fails is destroyed rather than returned to the pool.
 
-Status writes are compare-and-set: `provisioning` -> `ready` or `failed`, `failed` -> `provisioning` before a retry, and `ready` -> `ready` for an upgrade; a stale writer cannot overwrite a newer state. On success the row is `ready` at the current `AUTH_SCHEMA_VERSION`. On error a `provisioning` row becomes `failed` with a fixed reason code (for example `database_failed`), never an error message. **A failed upgrade of a previously `ready` row does not flip it**: it stays `ready` and usable at its last-known-good version, and the failure is reported to the caller (and `onFailure`) and retried by the next `reconcile()`. `reconcile()` re-drives every enabled row that is `provisioning`, `failed` or provisioned by an older schema version, and is meant to run at startup. Disabling auth sets `enabled = 0` and drops nothing; the provisioner never drops a database, schema or role. The credential getters return nothing unless the project is enabled and `ready`.
+Status writes are compare-and-set: `provisioning` -> `ready` or `failed`, `failed` -> `provisioning` before a retry, and `ready` -> `ready` for an upgrade; a stale writer cannot overwrite a newer state. On success the row is `ready` at the current `AUTH_SCHEMA_VERSION`. On error a `provisioning` row becomes `failed` with a fixed reason code (for example `database_failed`), never an error message. **A failed upgrade of a previously `ready` row does not flip it**: it stays `ready` and usable at its last-known-good version, and the failure is reported to the caller (and `onFailure`) and retried by the next `reconcile()`. `reconcile()` re-drives every enabled row that is `provisioning`, `failed` or provisioned by an older schema version, and is meant to run at startup. Disabling auth sets `enabled = 0` (and bumps `config_version`, see below) and drops nothing; the provisioner never drops a database, schema or role. The credential getters return nothing unless the project is enabled and `ready`.
 
 Control-plane state lives in SQLite migration `0005_project_auth` (`project_auth`, `project_auth_providers`), accessed through `ProjectAuthStore`. `project_auth` rows are never deleted, their identity never changes and their version counters (`schema_version`, `config_version`, `secret_version`, `key_version`) never decrease; provider rows can be removed to unlink a provider. `CHECK` constraints enforce the name derivation and the encrypted-envelope shape. `updated_at` is only constrained to be at least `created_at`; the store additionally keeps it from moving backwards.
 
@@ -51,6 +51,35 @@ Control-plane state lives in SQLite migration `0005_project_auth` (`project_auth
 - `PUBLIC` keeps `CONNECT` on the maintenance database (`postgres`) and `template1` unless you revoke it. A runtime role can connect there but sees no tenant data. Revoking `CONNECT` on those databases from `PUBLIC` is recommended hardening.
 - Per-project connection and request quotas are required before customer exposure (ADR 0008).
 - The platform PostgreSQL needs its own backup, restore and upgrade policy: see issue #17.
+
+## Management API and agent workflow
+
+Auth is switched on and configured per project through the [REST API](api.md#manyforge-auth-configuration), the SDK and the MCP tools (`get_auth_config`, `set_auth_enabled`, `set_auth_provider`, `remove_auth_provider`; see [MCP and SDK](mcp.md)). The routes authorize like every project route (a project token reaches only its own project; foreign, unknown and non-canonical ids are the same `404`), are not blocked by `MANYFORGE_MODE=disabled`, answer `503 auth_unavailable` on a server without `MANYFORGE_AUTH_*`, and take strict JSON.
+
+- **Enable** runs `ensureProvisioned` synchronously (deadline 30 s, then `504 auth_provisioning_timeout`; the run continues and a repeat call joins it). A failure is `502 auth_provisioning_failed` with the fixed reason code only. The call is idempotent and safe under concurrency: the provisioner is single-flight per project in the process and takes the PostgreSQL advisory lock across processes. A row that was disabled is first set to enabled (the provisioner refuses disabled rows) and then converged, so **re-enabling returns to the same database, secrets and users**. If the run answers `auth_disabled` but the row is enabled again by then, the route drives it once more before reporting `409 auth_conflict`.
+- **Disable** serialises with a first enable: while a project has no row and an enable run is in flight (the provisioner creates the row only after its async preflight), the disable waits for that run (bounded by the same deadline, else `504`), because setting the flag on a missing row would do nothing and the run would then create the row enabled. With a row present the flag is flipped at once, and the provisioner re-reads it under its lock and refuses disabled rows. It sets `enabled = 0`, drops nothing and bumps `config_version`; the manager's next freshness check (and an explicit `retire` the API issues right away) ends the instance and its pool, and `/api/auth/*` answers an empty `404`. It never creates a row for a project that never had auth. `ProjectAuthStore.setEnabled` bumps `config_version` only when the flag really changes.
+- **Providers** need auth enabled (`409 auth_not_enabled`). The client secret is write-only (never in a response, error or log), bounded (512 characters), sealed with the provider-specific AAD and stored as an `mfe1.` envelope; setting or removing a provider bumps `config_version` so the running instance is rebuilt (the old pool ends before the new one connects) and `GET /api/auth/mf/config` lists the provider on the site host only. The secret does pass through the agent's context and the model provider on its way in (MCP and SDK both document this); use credentials created for this project only.
+
+An agent workflow, with the MCP tools (the SDK and REST calls are one-to-one):
+
+```text
+1. create_project                                   -> projectId, siteUrl
+2. set_auth_enabled {project_id, enabled: true}     -> state "ready"; authUrl, callbackUrls
+3. (optional) register callbackUrls.google with Google Cloud, then
+   set_auth_provider {project_id, provider: "google", client_id, client_secret}
+                                                    -> providers: [{id: "google", enabled: true, clientId}]
+4. deploy_preview / publish as usual; the site's browser code calls
+   authUrl (same origin, /api/auth/sign-up/email, /sign-in/email, /get-session, ...)
+5. Later: remove_auth_provider (sign-in with it stops), or set_auth_enabled {enabled: false}
+   (all sign-in stops; nothing is deleted, enabling again restores it)
+```
+
+```ts
+const forge = createClient({ baseUrl, token });
+await forge.setAuthEnabled(projectId, true);
+const { callbackUrls } = await forge.getAuth(projectId);
+await forge.setAuthProvider(projectId, "github", { clientId, clientSecret });
+```
 
 ## Key management
 
@@ -128,4 +157,100 @@ The client address is the connection's peer unless `MANYFORGE_TRUSTED_PROXIES` n
 - `bun run test` includes the unit tests (config, crypto, SCRAM, names, store and migration constraints) and prints that the PostgreSQL tests were skipped.
 - `bun run test:pg` starts a disposable PostgreSQL 17 container pinned by digest with a random superuser password, creates a non-superuser `mf_admin` (`CREATEDB CREATEROLE`), runs every `*.pgtest.ts` in `packages/auth-service/src/pg/` and `packages/server/src/pg/` (found by glob) and always removes the container, including on failure or interrupt. The server password is passed through the environment, never on a command line, and the container has a random name chosen before it starts. It needs Docker and the local `postgres@sha256:97fb5337…` image.
 
+The management API is covered twice. `packages/server/src/auth-api.test.ts` (default suite, no PostgreSQL) uses the real store and encryption with a provisioner double (`fakeAuthAdmin`, which mirrors the real one's single-flight, async window before the row exists, fresh re-read, and `failed` recording; it can hold a run open to interleave enable and disable) for access control and the non-oracle `404`, strict bodies, `503 auth_unavailable`, idempotent and failing enables, the deadline, provider validation and the AAD of the stored envelope, and that no response or console output contains the secret; the SDK and MCP suites add their schemas and secret-free outputs. `packages/server/src/pg/auth-api.pgtest.ts` goes through `server.fetch` with the real provisioner, manager and Better Auth: enable then sign-up on the site host, disable (empty `404`, instance and pool retired, checked in `pg_stat_activity`, nothing dropped) and re-enable converging to the same database and users, concurrent and repeated enables leaving one database and one pair of roles, a disable sent while the first enable is still inside its (delayed) preflight, which must end disabled with nothing serving `/api/auth`, a `502` whose body holds no host or credential, a cross-project token that changes and provisions nothing, a provider set through the API showing up in `/mf/config` on the site only and driving a real social sign-in redirect, and the provider secret absent from every response, log, console write and from the SQLite file bytes (only the `mfe1.` envelope is there).
+
 The routing tests (`packages/server/src/pg/auth-routing.pgtest.ts`) go through `server.fetch` with real Better Auth and real databases: host-only cookies, isolation between two projects (including the same email in both), preview gating and the preview cookie never reaching the auth service, origin rejection, rate limits that survive eviction, spoofed `X-Forwarded-For`, config-version rebuilds and eviction (checked in `pg_stat_activity`), `503 auth_busy` under a held lock, a check that the runtime options need no migration, forced PostgreSQL errors (a revoked grant, a statement timeout) that must give a generic `500` with nothing on the console, per-client limits, the `NODE_ENV` matrix and the connection-capacity check. `compiled.pgtest.ts` builds the server entry with `bun build --compile`, starts the binary against the container, performs a real sign-up, exercises the error paths (including a `500`), and requires that its stderr holds only `manyforge...` lines and none of the project's secrets. The gateway's own rules (path reservation, header and cookie stripping, body cap, method filter, `Set-Cookie` allowlist, trusted-proxy selection, preview gate, auth-off `404`) are unit tests in `packages/gateway/src/auth-route.test.ts` and run in `bun run test`.
+
+## Browser client (`@manyforge/auth`)
+
+`packages/auth-client` is the browser side of the routing above: a thin wrapper over Better Auth's vanilla client (`better-auth/client`, pinned to the same 1.7.30 as the server). It has no `baseURL`, so every request is `/api/auth/...` on the page's own origin, with `credentials: "same-origin"` unless you pass otherwise. It is browser-safe (no Node imports) and a test bundles it with `target: "browser"` and checks that no server module (`pg`, `kysely`, Better Auth's server, database or plugin code) is in the output. The package is private for now: it is a workspace package and has not been published to npm.
+
+```ts
+import { createAuth } from "@manyforge/auth";
+
+const auth = createAuth(); // options: { credentials?, fetch? }, both for tests and unusual runtimes
+await auth.signUp({ email, password, name });
+await auth.signIn({ email, password });
+await auth.signInWith("github", { callbackURL: "/account" }); // navigates the browser to the provider
+await auth.signOut();
+const { data: session } = await auth.getSession(); // null when nobody is signed in
+const stop = auth.onSessionChange((session) => render(session)); // call stop() to unsubscribe
+const { data: config } = await auth.getConfig(); // { enabled, emailPassword, providers: ["github"] }
+```
+
+Every method resolves to `{ data, error }` and none rejects: exactly one is non-null, and `error` is `{ code, status }`. `status` is the HTTP status, or `0` when there was no response. `getSession()` is `{ data: null, error: null }` when signed out; the session token is an HttpOnly cookie and is never returned.
+
+| `error.code` | Meaning |
+| --- | --- |
+| `invalid_credentials` | wrong email or password (also an unknown email: the server does not distinguish) |
+| `email_taken` | sign-up with a registered email (ADR 0008: sign-up reveals this until email verification exists) |
+| `invalid_email`, `weak_password` | `INVALID_EMAIL`; password shorter than 8 or longer than 128 |
+| `invalid_request` | malformed or invalid input, including a bad address (Better Auth reports it as a validation error), a bad callback URL, or an unknown provider name |
+| `provider_unavailable` | the provider is not enabled for the project (`getConfig().providers` lists what is) |
+| `forbidden_origin` | the request's `Origin` was rejected (cross-site) |
+| `unauthorized` | no valid session for an operation that needs one |
+| `rate_limited` | HTTP 429 ([Rate limits](#rate-limits)) |
+| `unavailable` | auth is not enabled for this site (empty `404`), or the service is busy or down (`502`/`503`/`504`) |
+| `server_error` | any other `5xx` |
+| `network` | no response, or a response that was not in the expected shape |
+| `unknown` | a Better Auth code this client does not know; the raw code is never passed through |
+
+`onSessionChange` calls back when the session this client observes differs from the last one it observed, the first observation included. It does not call back on subscription (use `getSession()` for the current value), and it also follows Better Auth's own refetches on focus and from other tabs while at least one callback is registered. `signUp` and `signIn` re-read the session after they succeed, so a listener sees the new session without another call.
+
+### Using it from an Astro site
+
+Astro bundles npm imports in an `<script>` tag of a `.astro` file, so no extra build step is needed. Until the package is published, depend on it from this workspace (`"@manyforge/auth": "workspace:*"`).
+
+```astro
+---
+// src/pages/login.astro
+---
+<form id="login">
+  <input name="email" type="email" required />
+  <input name="password" type="password" required minlength="8" />
+  <button>Sign in</button>
+  <p id="message" role="alert"></p>
+</form>
+<button id="github" hidden>Continue with GitHub</button>
+<p id="who"></p>
+
+<script>
+  import { createAuth } from "@manyforge/auth";
+
+  const auth = createAuth();
+  const form = document.querySelector<HTMLFormElement>("#login")!;
+  const message = document.querySelector("#message")!;
+  const who = document.querySelector("#who")!;
+  const github = document.querySelector<HTMLButtonElement>("#github")!;
+
+  const MESSAGES: Record<string, string> = {
+    invalid_credentials: "Wrong email or password.",
+    rate_limited: "Too many attempts. Try again in a moment.",
+  };
+
+  auth.onSessionChange((session) => {
+    who.textContent = session ? `Signed in as ${session.user.email}` : "Signed out";
+  });
+  auth.getSession(); // reports the current state once
+
+  // Show the social button only if the project enabled GitHub.
+  auth.getConfig().then(({ data }) => {
+    github.hidden = !data?.providers.includes("github");
+  });
+  github.addEventListener("click", () => auth.signInWith("github", { callbackURL: "/account" }));
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const { email, password } = Object.fromEntries(new FormData(form)) as { email: string; password: string };
+    const { error } = await auth.signIn({ email, password });
+    message.textContent = error ? (MESSAGES[error.code] ?? "Could not sign in.") : "";
+  });
+</script>
+```
+
+The same module works from an island of any framework Astro supports; import `createAuth` once and share the instance, because each instance has its own session state and listeners. Social sign-in works on the site host only, not on preview hosts ([Routing](#routing)), and the callback URL is the one `get_auth_config` returns as `callbackUrls`.
+
+### Client tests
+
+- `bun run test` runs the unit tests (`errors.test.ts`, `client.test.ts`) and `browser-build.test.ts`, which builds the entry for the browser and fails on any server module, Node import or package outside Better Auth's client and its dependencies; a negative control bundles Better Auth's server entry and requires the check to flag it.
+- `bun run test:pg` also runs `packages/auth-client/src/pg/client.pgtest.ts` against the real in-process server (`server.fetch`) on a disposable PostgreSQL: a `fetch` shim acts as a browser page on a site host (relative URLs, a cookie jar, `Origin` on non-GET requests) and covers sign-up, session, sign-out, typed errors (wrong password, duplicate email, rate limit, disabled auth), `getConfig` with and without a provider, `signInWith`, and `onSessionChange`.

@@ -1,0 +1,19 @@
+{
+  "name": "@manyforge/auth",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "better-auth": "1.7.30"
+  },
+  "devDependencies": {
+    "@manyforge/auth-service": "workspace:*",
+    "@manyforge/server": "workspace:*",
+    "@manyforge/storage": "workspace:*",
+    "@manyforge/artifacts": "workspace:*",
+    "@manyforge/gateway": "workspace:*"
+  }
+}
