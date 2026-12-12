@@ -1,0 +1,305 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmod, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openStorage, TokenStore } from "@manyforge/storage";
+import { ConfigError, loadConfig, startServer, type ServerConfig } from "./index";
+import { createServer } from "./server";
+import { setup, MGMT, PREVIEW_BASE, SECRET, SITE_BASE } from "./test-support";
+import { ARTIFACT_UPLOAD_CONTENT_TYPE, encodeArtifactUpload } from "./upload-format";
+
+const GOOD_ENV = {
+  MANYFORGE_MODE: "static-artifact-only",
+  MANYFORGE_DATA_ROOT: "/var/lib/manyforge",
+  MANYFORGE_MANAGEMENT_HOST: "manage.forge.example",
+  MANYFORGE_PREVIEW_BASE_DOMAIN: "forge-previews.example",
+  MANYFORGE_SITE_BASE_DOMAIN: "forge-sites.example",
+  MANYFORGE_PREVIEW_SECRET: "ab".repeat(32),
+  MANYFORGE_LISTEN_PORT: "8080",
+};
+
+function problems(env: Record<string, string | undefined>): readonly string[] {
+  try {
+    loadConfig(env);
+  } catch (error) {
+    expect(error).toBeInstanceOf(ConfigError);
+    return (error as ConfigError).problems;
+  }
+  throw new Error("expected loadConfig to throw");
+}
+
+describe("loadConfig", () => {
+  test("accepts a complete configuration and defaults only the bind address to loopback", () => {
+    const config = loadConfig(GOOD_ENV);
+    expect(config).toMatchObject({
+      mode: "static-artifact-only",
+      dataRoot: "/var/lib/manyforge",
+      managementHost: "manage.forge.example",
+      previewBaseDomain: "forge-previews.example",
+      siteBaseDomain: "forge-sites.example",
+      listenAddress: "127.0.0.1",
+      listenPort: 8080,
+    });
+    expect(config.previewSecret).toHaveLength(32);
+    expect(loadConfig({ ...GOOD_ENV, MANYFORGE_LISTEN_ADDRESS: "::1" }).listenAddress).toBe("::1");
+  });
+
+  test("every required setting has no default", () => {
+    for (const name of Object.keys(GOOD_ENV)) {
+      const env: Record<string, string | undefined> = { ...GOOD_ENV };
+      delete env[name];
+      expect(problems(env)).toContain(`${name} is required`);
+      expect(problems({ ...env, [name]: "" })).toContain(`${name} is required`);
+    }
+    expect(problems({}).length).toBeGreaterThanOrEqual(Object.keys(GOOD_ENV).length);
+  });
+
+  test("rejects bad values without echoing them", () => {
+    const secret = "short-secret-value-that-must-not-leak";
+    const found = problems({
+      ...GOOD_ENV,
+      MANYFORGE_MODE: "source-builds",
+      MANYFORGE_DATA_ROOT: "relative/dir",
+      MANYFORGE_MANAGEMENT_HOST: "10.0.0.1",
+      MANYFORGE_PREVIEW_BASE_DOMAIN: "https://x.example",
+      MANYFORGE_SITE_BASE_DOMAIN: "Bad_Domain",
+      MANYFORGE_PREVIEW_SECRET: secret,
+      MANYFORGE_LISTEN_ADDRESS: "0.0.0.0.0",
+      MANYFORGE_LISTEN_PORT: "0",
+      MANYFORGE_TYPO: "1",
+    });
+    expect(found.length).toBeGreaterThanOrEqual(9);
+    expect(found.join("\n")).not.toContain(secret);
+    expect(found).toContain("MANYFORGE_TYPO is not a known setting");
+    for (const port of ["65536", "80x", "-1", " 80", "1e3"]) {
+      expect(problems({ ...GOOD_ENV, MANYFORGE_LISTEN_PORT: port })).toContain(
+        "MANYFORGE_LISTEN_PORT must be an integer from 1 to 65535",
+      );
+    }
+    for (const bad of ["ab".repeat(31), `${"ab".repeat(32)}a`, "zz".repeat(32)]) {
+      expect(problems({ ...GOOD_ENV, MANYFORGE_PREVIEW_SECRET: bad }).some((p) => p.includes("PREVIEW_SECRET"))).toBe(true);
+    }
+    expect(problems({ ...GOOD_ENV, MANYFORGE_DATA_ROOT: "/var/../lib/x" }).some((p) => p.includes("DATA_ROOT"))).toBe(true);
+  });
+
+  test("rejects overlapping domains using the gateway guards", () => {
+    const overlaps: Record<string, string>[] = [
+      { MANYFORGE_MANAGEMENT_HOST: "api.forge-previews.example" },
+      { MANYFORGE_MANAGEMENT_HOST: "forge-previews.example" },
+      { MANYFORGE_SITE_BASE_DOMAIN: "sites.forge-previews.example" },
+      { MANYFORGE_SITE_BASE_DOMAIN: "forge-previews.example" },
+      { MANYFORGE_SITE_BASE_DOMAIN: "forge.example" },
+      { MANYFORGE_SITE_BASE_DOMAIN: "x.manage.forge.example" },
+      { MANYFORGE_MANAGEMENT_HOST: "a.forge-sites.example" },
+    ];
+    for (const override of overlaps) {
+      const found = problems({ ...GOOD_ENV, ...override });
+      expect(found.some((p) => p.includes("overlap"))).toBe(true);
+    }
+  });
+});
+
+describe("createServer", () => {
+  test("fails to construct when domains overlap, even without loadConfig", async () => {
+    const env = await setup();
+    try {
+      const base = { storage: env.storage, artifacts: undefined as never };
+      const config = { mode: "static-artifact-only" as const, managementHost: MGMT, previewBaseDomain: PREVIEW_BASE, siteBaseDomain: SITE_BASE, previewSecret: SECRET };
+      expect(() => createServer({ ...base, config: { ...config, managementHost: `api.${PREVIEW_BASE}` } })).toThrow(TypeError);
+      expect(() => createServer({ ...base, config: { ...config, siteBaseDomain: `sites.${PREVIEW_BASE}` } })).toThrow(TypeError);
+      expect(() => createServer({ ...base, config: { ...config, siteBaseDomain: MGMT } })).toThrow(TypeError);
+      expect(() => createServer({ ...base, config: { ...config, previewSecret: new Uint8Array(8) } })).toThrow(TypeError);
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
+describe("startServer", () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+  });
+  async function root(mode = 0o700): Promise<string> {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-start-")));
+    await chmod(dir, mode);
+    dirs.push(dir);
+    return dir;
+  }
+  const configFor = (dataRoot: string): ServerConfig => ({
+    ...loadConfig(GOOD_ENV),
+    dataRoot,
+    previewSecret: SECRET,
+    listenPort: 0,
+  });
+
+  test("refuses a data root that is missing or open to group/others", async () => {
+    await expect(startServer(configFor(join(await root(), "missing")))).rejects.toThrow(/existing directory/);
+    await expect(startServer(configFor(await root(0o750)))).rejects.toThrow(/0700/);
+    await expect(startServer(configFor(await root(0o707)))).rejects.toThrow(/0700/);
+  });
+
+  test("real Bun.serve smoke: bootstrap token once, full journey over HTTP on loopback", async () => {
+    const dataRoot = await root();
+    const printed: string[] = [];
+    const running = await startServer(configFor(dataRoot), { print: (text) => printed.push(text) });
+    try {
+      expect(running.hostname).toBe("127.0.0.1");
+      expect(running.port).toBeGreaterThan(0);
+      const origin = `http://127.0.0.1:${running.port}`;
+      const via = (host: string, path: string, init: RequestInit = {}) =>
+        fetch(`${origin}${path}`, { ...init, redirect: "manual", headers: { ...(init.headers as object), host } });
+
+      // The admin token is printed exactly once, and only its hash is on disk.
+      expect(printed).toHaveLength(1);
+      const adminToken = /mfk_[A-Za-z0-9_-]{43}/.exec(printed[0] as string)?.[0] as string;
+      expect(adminToken).toBeDefined();
+      expect((await readdir(dataRoot)).sort()).toContain("manyforge.db");
+      expect((await readdir(join(dataRoot, "store"))).sort()).toEqual([".staging", "artifacts"]);
+
+      // Routing by Host over a real socket.
+      expect((await via("unknown.example", "/")).status).toBe(404);
+      expect((await via(MGMT, "/v1/projects", { method: "POST" })).status).toBe(401);
+      const created = await via(MGMT, "/v1/projects", { method: "POST", headers: { authorization: `Bearer ${adminToken}` } });
+      expect(created.status).toBe(201);
+      const project = (await created.json()) as { id: string; token: string; siteUrl: string };
+
+      // Streamed upload through the real HTTP server, including a ~3 MB file in chunks.
+      const big = new Uint8Array(3_000_000).map((_, i) => i % 251);
+      const encoded = encodeArtifactUpload({ "index.html": "<h1>over http</h1>", "big.bin": big });
+      const up = await via(MGMT, `/v1/projects/${project.id}/artifacts`, {
+        method: "POST",
+        body: encoded.body,
+        headers: {
+          authorization: `Bearer ${project.token}`,
+          "content-type": ARTIFACT_UPLOAD_CONTENT_TYPE,
+        },
+      });
+      expect(up.status).toBe(201);
+      expect(((await up.json()) as { digest: string }).digest).toBe(encoded.digest);
+
+      const auth = { authorization: `Bearer ${project.token}`, "content-type": "application/json" };
+      const pv = await via(MGMT, `/v1/projects/${project.id}/previews`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ digest: encoded.digest, ttlSeconds: 60 }),
+      });
+      expect(pv.status).toBe(201);
+      const previewBody = (await pv.json()) as { accessUrl: string };
+      const access = new URL(previewBody.accessUrl);
+      const exchange = await via(access.host, `${access.pathname}${access.search}`);
+      expect(exchange.status).toBe(303);
+      const cookie = (exchange.headers.get("set-cookie") as string).split(";")[0] as string;
+      const page = await via(access.host, "/", { headers: { cookie } });
+      expect(await page.text()).toBe("<h1>over http</h1>");
+
+      const pub = await via(MGMT, `/v1/projects/${project.id}/publish`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ digest: encoded.digest, expectedCurrentDigest: null }),
+      });
+      expect(pub.status).toBe(200);
+      const siteHost = new URL(project.siteUrl).host;
+      const live = await via(siteHost, "/big.bin");
+      expect(new Uint8Array(await live.arrayBuffer())).toEqual(big);
+    } finally {
+      await running.stop();
+    }
+
+    // A restart keeps state and does not print a second admin token.
+    const reprinted: string[] = [];
+    const again = await startServer(configFor(dataRoot), { print: (text) => reprinted.push(text) });
+    await again.stop();
+    expect(reprinted).toEqual([]);
+  });
+
+  test("the transport cap refuses an oversize declared body over real HTTP", async () => {
+    const limits = { maxEntries: 10, maxTotalBytes: 1_000_000, maxFileBytes: 1_000_000, maxPathBytes: 100 };
+    const running = await startServer(configFor(await root()), { limits, print: () => undefined });
+    try {
+      // The listener answers 413 and may close the socket while the client is still writing, so a
+      // reset is the same refusal seen from the other side; neither is an accepted upload.
+      const outcome = await fetch(`http://127.0.0.1:${running.port}/v1/projects/prj_x/artifacts`, {
+        method: "POST",
+        body: new Uint8Array(2_000_000),
+        headers: { host: MGMT, "content-type": ARTIFACT_UPLOAD_CONTENT_TYPE, authorization: "Bearer nope" },
+      }).then(
+        (response) => response.status,
+        (error: { code?: string }) => error.code,
+      );
+      expect(outcome === 413 || outcome === "ECONNRESET").toBe(true);
+    } finally {
+      await running.stop();
+    }
+  });
+
+  test("a failed token print revokes the token it just created, then rethrows", async () => {
+    const dataRoot = await root();
+    const failure = new Error("stdout is closed");
+    await expect(
+      startServer(configFor(dataRoot), {
+        print: () => {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+
+    // The token exists but is revoked, so it cannot authenticate and does not block bootstrap.
+    const storage = openStorage(join(dataRoot, "manyforge.db"));
+    try {
+      const rows = storage.sqlite
+        .query<{ scope: string; revoked: number }, []>("SELECT scope, revoked_at IS NOT NULL AS revoked FROM api_tokens")
+        .all();
+      expect(rows).toEqual([{ scope: "admin", revoked: 1 }]);
+      expect(new TokenStore(storage.db).hasAdmin()).toBe(false);
+    } finally {
+      storage.close();
+    }
+    const printed: string[] = [];
+    const retry = await startServer(configFor(dataRoot), { print: (text) => printed.push(text) });
+    try {
+      expect(printed).toHaveLength(1);
+      // The listener from the failed start was released: this one could bind and answers.
+      const response = await fetch(`http://127.0.0.1:${retry.port}/`, { headers: { host: "unknown.example" } });
+      expect(response.status).toBe(404);
+    } finally {
+      await retry.stop();
+    }
+  });
+
+  test("disabled mode starts, serves nothing new and is a valid explicit mode", async () => {
+    expect(loadConfig({ ...GOOD_ENV, MANYFORGE_MODE: "disabled" }).mode).toBe("disabled");
+    expect(problems({ ...GOOD_ENV, MANYFORGE_MODE: "off" }).some((p) => p.includes("MANYFORGE_MODE"))).toBe(true);
+    const running = await startServer(
+      { ...configFor(await root()), mode: "disabled" },
+      { print: () => undefined },
+    );
+    try {
+      const reply = await fetch(`http://127.0.0.1:${running.port}/v1/projects`, {
+        method: "POST",
+        headers: { host: MGMT },
+      });
+      expect(reply.status).toBe(401);
+    } finally {
+      await running.stop();
+    }
+  });
+
+  test("a failed bind creates no admin token", async () => {
+    const first = await startServer(configFor(await root()), { print: () => undefined });
+    try {
+      const printed: string[] = [];
+      const dataRoot = await root();
+      await expect(
+        startServer({ ...configFor(dataRoot), listenPort: first.port }, { print: (text) => printed.push(text) }),
+      ).rejects.toThrow();
+      expect(printed).toEqual([]);
+      // The database was opened but holds no credential.
+      const retry = await startServer(configFor(dataRoot), { print: (text) => printed.push(text) });
+      await retry.stop();
+      expect(printed).toHaveLength(1);
+    } finally {
+      await first.stop();
+    }
+  });
+});

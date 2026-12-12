@@ -139,3 +139,14 @@ export const previews = sqliteTable("previews", {
   expiresAt: integer("expires_at").notNull(),
   deletedAt: integer("deleted_at"),
 });
+
+export const TOKEN_SCOPES = ["admin", "project"] as const;
+
+/** SHA-256 of a bearer secret -> scope. The plaintext secret is never stored. Times are epoch milliseconds. */
+export const apiTokens = sqliteTable("api_tokens", {
+  tokenHash: text("token_hash").primaryKey(),
+  scope: text("scope", { enum: TOKEN_SCOPES }).notNull(),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "restrict" }),
+  createdAt: integer("created_at").notNull(),
+  revokedAt: integer("revoked_at"),
+});

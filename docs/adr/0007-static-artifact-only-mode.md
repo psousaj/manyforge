@@ -1,5 +1,5 @@
 # ADR 0007 — Static artifact-only MVP mode (no-KVM opt-in)
-Status: Accepted as a narrowed first deliverable (operator selection "MVP estático (Recommended)" in the current conversation). Implementation pending. This does not close M0, #8, or the full v0.1.0 gate.
+Status: Accepted as a narrowed first deliverable (operator selection "MVP estático (Recommended)" in the current conversation). Implemented as described; customer exposure not approved. This does not close M0, #8, or the full v0.1.0 gate.
 
 ## Context
 The original v0.1.0 gate requires isolated Astro SSG builds from source (#8), which depends on M0 (#1–#4) and BoxLite on a KVM-capable host. The M0 evidence so far does not include real-KVM lifecycle proof (see [M0 #1 validation](../validation/m0-issue-1.md)). The owner wants a sellable static vertical slice that can proceed without KVM.

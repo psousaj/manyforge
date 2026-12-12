@@ -66,6 +66,14 @@ describe("creation and idempotency", () => {
     expect(store.get("nope")).toBeUndefined();
   });
 
+  test("projectExists reports only real projects", () => {
+    const { store } = setup();
+    const project = store.createProject({ at });
+    expect(store.projectExists(project.id)).toBe(true);
+    expect(store.projectExists("prj_missing")).toBe(false);
+    expect(store.projectExists("")).toBe(false);
+  });
+
   test("rejects an unknown project", () => {
     const { store } = setup();
     expect(store.createDeployment({ projectId: "prj_x", idempotencyKey: "k", kind: "source", at })).toEqual({

@@ -311,6 +311,48 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0004_api_tokens",
+    sql: `
+CREATE TABLE api_tokens (
+  token_hash TEXT PRIMARY KEY NOT NULL CHECK (length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*'),
+  scope TEXT NOT NULL CHECK (scope IN ('admin', 'project')),
+  project_id TEXT REFERENCES projects (id) ON DELETE RESTRICT,
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  revoked_at INTEGER CHECK (revoked_at IS NULL OR revoked_at >= created_at),
+  CHECK (
+    (scope = 'admin' AND project_id IS NULL)
+    OR (scope = 'project' AND project_id IS NOT NULL)
+  )
+) STRICT;
+
+CREATE INDEX api_tokens_project ON api_tokens (project_id);
+
+CREATE TRIGGER api_tokens_no_replace
+BEFORE INSERT ON api_tokens
+WHEN EXISTS (SELECT 1 FROM api_tokens WHERE token_hash = NEW.token_hash)
+BEGIN
+  SELECT RAISE(ABORT, 'api_tokens rows are never replaced');
+END;
+
+CREATE TRIGGER api_tokens_no_delete
+BEFORE DELETE ON api_tokens
+BEGIN
+  SELECT RAISE(ABORT, 'api_tokens rows are never deleted');
+END;
+
+CREATE TRIGGER api_tokens_guard_update
+BEFORE UPDATE ON api_tokens
+WHEN OLD.revoked_at IS NOT NULL
+  OR NEW.token_hash <> OLD.token_hash
+  OR NEW.scope <> OLD.scope
+  OR NEW.project_id IS NOT OLD.project_id
+  OR NEW.created_at <> OLD.created_at
+BEGIN
+  SELECT RAISE(ABORT, 'api_tokens: only revocation may be recorded');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

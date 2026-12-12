@@ -146,6 +146,14 @@ export class DeploymentStore {
     return row;
   }
 
+  /** True when the project row exists. Malformed ids are simply absent. */
+  projectExists(projectId: string): boolean {
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return false;
+    return (
+      this.#db.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get() !== undefined
+    );
+  }
+
   /**
    * Idempotent per (project, key). Replaying a key with the same input returns
    * the existing deployment in its current state; a different input is rejected.

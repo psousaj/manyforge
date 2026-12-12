@@ -121,6 +121,20 @@ export class PreviewStore {
 
   /** Idempotent. Returns true only when this call deleted a live preview. */
   delete(previewId: string): boolean {
+    return this.#delete(previewId, undefined);
+  }
+
+  /**
+   * Like `delete`, but matches only a preview of `projectId` and ignores expiry: an expired preview
+   * that was never deleted still counts as approval of its digest for `ReleaseStore.publish`, so it
+   * must stay revocable. Another project's, unknown and already deleted previews return false.
+   */
+  deleteForProject(projectId: string, previewId: string): boolean {
+    if (typeof projectId !== "string" || !PROJECT_ID.test(projectId)) return false;
+    return this.#delete(previewId, projectId);
+  }
+
+  #delete(previewId: string, projectId: string | undefined): boolean {
     if (typeof previewId !== "string" || !PREVIEW_ID.test(previewId)) return false;
     return this.#db.transaction(
       (tx) => {
@@ -128,7 +142,13 @@ export class PreviewStore {
           .update(previews)
           // Never before creation, even if the clock stepped backwards (a CHECK enforces it).
           .set({ deletedAt: sql`max(${previews.createdAt}, ${this.#now()})` })
-          .where(and(eq(previews.idHash, hashPreviewId(previewId)), isNull(previews.deletedAt)))
+          .where(
+            and(
+              eq(previews.idHash, hashPreviewId(previewId)),
+              isNull(previews.deletedAt),
+              projectId === undefined ? undefined : eq(previews.projectId, projectId),
+            ),
+          )
           .returning({ idHash: previews.idHash })
           .all();
         return deleted.length > 0;

@@ -67,6 +67,27 @@ describe("PreviewStore", () => {
     expect(store.resolve(created.previewId)).toBeUndefined();
   });
 
+  test("deleteForProject matches the project, ignores expiry and is idempotent", () => {
+    const { storage, store, project, advance } = setup();
+    const other = new DeploymentStore(storage.db).createProject({ at: "2026-01-01T00:00:00.000Z" });
+    const live = mustCreate(store, project.id);
+    expect(store.deleteForProject(other.id, live.previewId)).toBe(false);
+    expect(store.resolve(live.previewId)).toBeDefined();
+    expect(store.deleteForProject("bad id!", live.previewId)).toBe(false);
+    expect(store.deleteForProject(project.id, "nope")).toBe(false);
+
+    const expiring = mustCreate(store, project.id, 1000);
+    advance(5000);
+    expect(store.resolve(expiring.previewId)).toBeUndefined();
+    expect(store.deleteForProject(other.id, expiring.previewId)).toBe(false);
+    expect(store.deleteForProject(project.id, expiring.previewId)).toBe(true);
+    expect(store.deleteForProject(project.id, expiring.previewId)).toBe(false);
+    const row = storage.sqlite
+      .query<{ deleted_at: number | null }, [string]>("SELECT deleted_at FROM previews WHERE id_hash = ?")
+      .get(hashPreviewId(expiring.previewId));
+    expect(row?.deleted_at).toBe(1_005_000);
+  });
+
   test("requires an existing project and a bounded explicit ttl", () => {
     const { store, project } = setup();
     expect(store.create({ projectId: "prj_missing", digest: DIGEST, ttlMs: 60_000 })).toEqual({

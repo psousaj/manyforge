@@ -1,6 +1,6 @@
 # Deployment lifecycle
 
-`packages/domain` implements the deployment-preparation state machine and `packages/storage` persists its state, plus a durable preparation job per deployment, in local SQLite. The foundation covers preparation, durable job records, the production pointer with release history, and request-handling cores for previews and production sites; job execution by a runner, listeners, public exposure, deletion and garbage collection are not implemented. This page records the implemented foundation; the remaining lifecycle is planned in [Requirements](requirements.md) and [Roadmap](../ROADMAP.md).
+`packages/domain` implements the deployment-preparation state machine and `packages/storage` persists its state, plus a durable preparation job per deployment, in local SQLite. The foundation covers preparation, durable job records, the production pointer with release history, and request-handling cores for previews and production sites; job execution by a runner, public exposure, deletion and garbage collection are not implemented. `packages/server` adds the management REST API and one loopback-by-default listener over these cores ([REST API](api.md)). This page records the implemented foundation; the remaining lifecycle is planned in [Requirements](requirements.md) and [Roadmap](../ROADMAP.md).
 
 ## Preparation state machine
 
@@ -39,9 +39,10 @@ Migrations are explicit ordered SQL with SHA-256 checksums recorded in `schema_m
 - `deployments`: `id`, `project_id` (foreign key to `projects`, restricted delete), `idempotency_key`, `kind` (`source` or `artifact`), `status`, `during`, `failure_reason`, `revision`, `created_at`, `updated_at`; unique `(project_id, idempotency_key)`.
 - `deployment_transitions`: `deployment_id`, `seq` (1-based), `from_status`, `to_status`, `event`, `at`; primary key `(deployment_id, seq)`; triggers reject `INSERT OR REPLACE`, `UPDATE` and `DELETE`.
 - `preparation_jobs`: `seq` (autoincrement, FIFO order), `deployment_id` (unique, foreign key to `deployments`, restricted delete), `state` (`queued`, `leased`, `succeeded`, `failed` or `cancelled`), `enqueued_at`, `attempts`, `lease_token` (`mf1.<seq>.<attempts>.<nonce>`), `leased_at`, `lease_expires_at`, `finished_at`, `failure_reason`, `cancelled_while_leased`; checks mirror the lease, terminal, token and bound invariants below, partial indexes order queued rows and index lease expiry, and an update trigger rejects terminal rewrites and changes to job identity or decreasing `attempts`.
-- `previews` (migration 0002): `id_hash` (SHA-256 of the opaque preview id; the id itself is never stored), `project_id` (foreign key to `projects`, restricted delete), `digest`, `created_at`, `expires_at` (epoch ms; lifetime 1 s to 7 days enforced by `CHECK`), `deleted_at` (never before `created_at`). Triggers permit only recording a deletion once and reject `INSERT OR REPLACE` and `DELETE`, so a preview id can never be re-pointed, extended or erased. `PreviewStore.create` requires an explicit `ttlMs` and returns the random 128-bit id once; `resolve` returns the target only for a known, unexpired, undeleted preview; `delete` is idempotent. It does not check that the artifact exists.
+- `previews` (migration 0002): `id_hash` (SHA-256 of the opaque preview id; the id itself is never stored), `project_id` (foreign key to `projects`, restricted delete), `digest`, `created_at`, `expires_at` (epoch ms; lifetime 1 s to 7 days enforced by `CHECK`), `deleted_at` (never before `created_at`). Triggers permit only recording a deletion once and reject `INSERT OR REPLACE` and `DELETE`, so a preview id can never be re-pointed, extended or erased. `PreviewStore.create` requires an explicit `ttlMs` and returns the random 128-bit id once; `resolve` returns the target only for a known, unexpired, undeleted preview; `delete` is idempotent; `deleteForProject(projectId, previewId)` additionally matches the project and ignores expiry, so an expired preview that still approves its digest for `publish` can be revoked. It does not check that the artifact exists.
 - `release_history` (migration 0003): `project_id` (foreign key to `projects`, restricted delete), `seq` (per-project, 1-based), `digest`, `action` (`publish` or `rollback`), `at` (epoch ms), `previous_digest`; primary key `(project_id, seq)`. Triggers reject `UPDATE`, `DELETE` and `INSERT OR REPLACE`, and require every new row to continue the project's chain: `seq` is the next number, `previous_digest` equals the previous row's digest (null for the first), and a `rollback` row names a digest already in that project's history. `CHECK`s reject a no-op row (`previous_digest = digest`) and a `rollback` with no previous digest.
 - `production_pointers` (migration 0003): one row per project: `project_id` (primary key, foreign key to `projects`), `digest`, `history_seq`, `updated_at`. The pointer is derived from the history: `AFTER INSERT` triggers on `release_history` create or move it in the same statement, so it always equals the project's latest history row and the store never writes it. A composite foreign key `(project_id, history_seq, digest)` into `release_history` ties it to a real row, and triggers reject deletion, `INSERT OR REPLACE`, and any direct insert or update unless `history_seq` is the project's current `max(seq)` and moves forward.
+- `api_tokens` (migration 0004): `token_hash` (SHA-256 of the bearer secret; the secret itself is never stored), `scope` (`admin` or `project`), `project_id` (foreign key to `projects`, restricted delete; required for `project` scope and null for `admin`, enforced by `CHECK`), `created_at`, `revoked_at`. Triggers reject `DELETE` and `INSERT OR REPLACE` and permit only a single revocation update. `TokenStore` creates an admin token only when no live admin exists (one immediate transaction), issues project tokens, and `authenticate` returns the scope of a live token. The REST layer is described in [REST API](api.md).
 - `schema_migrations`: `id`, `checksum`.
 
 `during` is set only for `failed` and `cancelled` deployments, recording the preparation stage in which they stopped; `failure_reason` is set only for `failed`. `revision` equals the number of persisted transitions and is the optimistic-concurrency token. `applyEvent` validates the event with the domain state machine and writes the deployment row and transition row in one immediate transaction; stale revisions and invalid transitions write nothing.
@@ -64,7 +65,7 @@ Malformed arguments (bad duration, token or reason) and an invalid clock reading
 
 ## Artifact store
 
-`packages/artifacts` provides `openArtifactStore({ root, limits })`, a filesystem store for verified static artifacts. It is implemented in the working tree and is not yet wired to HTTP, the job runner, previews or Caddy; nothing is deployed or served by it.
+`packages/artifacts` provides `openArtifactStore({ root, limits })`, a filesystem store for verified static artifacts. The management REST API streams uploads into it and the gateways serve from it ([REST API](api.md)); it is not wired to a job runner or Caddy.
 
 - `root` is an operator-owned, private directory. It must be an existing real directory (not a symlink, with no symlinked ancestors), owned by the current user and not group- or world-writable. Relative, unnormalized, symlinked or file roots are rejected. The store does not defend against another local writer inside `root`.
 - Layout: `.staging/<uuid>/` for in-progress commits; `artifacts/<projectId>/<digest>/manifest.json` for internal metadata; `artifacts/<projectId>/<digest>/serve/<paths>` as the only subtree intended for serving. Directories are created `0700` and files `0600`.
@@ -107,7 +108,7 @@ The operator approved this target for previews:
 - This approval makes no public-availability claim. Customer exposure still requires separate owner approval under [ADR 0007](adr/0007-static-artifact-only-mode.md).
 - `/projects/{projectId}` is management and dashboard navigation only. It is not a preview address.
 
-`packages/gateway` implements the request handler only: `createPreviewGateway({ baseDomain, secret, previews, artifacts, now? })` returns `{ fetch(Request): Promise<Response> }`. There is no listener, TLS or Caddy configuration, and nothing creates previews from the REST API or publish flow yet.
+`packages/gateway` implements the request handler only: `createPreviewGateway({ baseDomain, secret, previews, artifacts, now? })` returns `{ fetch(Request): Promise<Response> }`. The handler itself has no listener, TLS or Caddy configuration; `packages/server` mounts it and its REST API creates previews and mints the access tokens.
 
 - Host: exactly one 32-hex label under `.preview.<baseDomain>`, case-insensitive, port stripped; anything else (extra labels, trailing dot, userinfo, other domains) is an empty 404.
 - Method: only GET and HEAD; anything else is 405 with `Allow`.
@@ -121,7 +122,7 @@ Known limits: no range requests; the check between `lstat` and the read is not a
 
 ## Production serving core
 
-`createProductionGateway({ siteBaseDomain, releases, artifacts, managementHost?, previewBaseDomain? })` (pass `previewBaseDomain` and `managementHost` to turn on the separation checks; nothing derives them) returns `{ fetch(Request): Promise<Response> }`. There is no listener, TLS or Caddy configuration. Customer exposure remains unapproved under [ADR 0007](adr/0007-static-artifact-only-mode.md).
+`createProductionGateway({ siteBaseDomain, releases, artifacts, managementHost?, previewBaseDomain? })` (pass `previewBaseDomain` and `managementHost` to turn on the separation checks; nothing derives them) returns `{ fetch(Request): Promise<Response> }`. The handler has no listener, TLS or Caddy configuration (`packages/server` mounts it). Customer exposure remains unapproved under [ADR 0007](adr/0007-static-artifact-only-mode.md).
 
 - Host: exactly one label under `<siteBaseDomain>`, case-insensitive, port stripped. The label is the project id with `_` replaced by `-` (`prj_<uuid>` is served at `prj-<uuid>.<siteBaseDomain>`); the map is one-to-one and only the canonical `prj_<lowercase uuid>` id form is served, so there is no separate slug system. The project id is therefore public; it grants nothing. Friendly names and custom domains need a later decision.
 - Public: no authentication, and no cookie is read or set. Other methods than GET and HEAD are 405. Unknown hosts, unknown projects and projects without a release are an empty 404.
@@ -148,11 +149,11 @@ The lifecycle and job records above are the implemented foundation; the remainin
 The following lifecycle operations remain unimplemented:
 
 - A worker that claims and executes queued jobs, any retry or attempt-limit policy, and isolated source builds.
-- Upload endpoints (REST/MCP) feeding the artifact store, and source upload with its validation.
+- MCP, and source upload with its validation. (A REST upload of compiled artifacts, previews, publish and rollback exist in `packages/server`, see [REST API](api.md).)
 - Crash recovery and cleanup of `.staging/` residue, and directory-level fsync.
-- A public listener, TLS and Caddy routing for previews and production sites, and any API that creates previews, mints access tokens, publishes or rolls back.
+- TLS and Caddy routing for previews and production sites. (`packages/server` binds one plain-HTTP listener, loopback by default, that routes management, preview and site hosts; customer exposure is unapproved.)
 - Unpublish, deletion, artifact retention enforcement and garbage collection (only `ReleaseStore.isProtected` is provided for them to call).
 - Caddy routing, runtime health checks and reconciliation.
-- REST/MCP API and dashboard.
+- MCP, dashboard, job/log/domain/audit REST resources, token revocation endpoints and per-project storage quotas.
 
 The domain state machine ends at `preview_available`; releases are modelled only in storage (`ReleaseStore`), not as deployment states.

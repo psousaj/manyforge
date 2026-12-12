@@ -5,7 +5,7 @@
   "workspaces": ["packages/*"],
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "bun test packages/domain packages/storage packages/sandbox packages/artifacts packages/gateway"
+    "test": "bun test packages/domain packages/storage packages/sandbox packages/artifacts packages/gateway packages/server"
   },
   "devDependencies": {
     "bun-types": "1.4.5",
