@@ -150,3 +150,49 @@ export const apiTokens = sqliteTable("api_tokens", {
   createdAt: integer("created_at").notNull(),
   revokedAt: integer("revoked_at"),
 });
+
+export const PROJECT_AUTH_STATES = ["provisioning", "ready", "failed"] as const;
+export const AUTH_PROVIDERS = ["google", "github"] as const;
+export type AuthProvider = (typeof AUTH_PROVIDERS)[number];
+
+/**
+ * Per-project ManyForge Auth state (ADR 0008). The three names derive only from the canonical
+ * project id (enforced by CHECK). `*_enc` columns hold versioned AES-256-GCM envelopes; the
+ * control plane never stores those secrets in clear. Times are epoch milliseconds.
+ */
+export const projectAuth = sqliteTable("project_auth", {
+  projectId: text("project_id")
+    .primaryKey()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  enabled: integer("enabled", { mode: "boolean" }).notNull(),
+  state: text("state", { enum: PROJECT_AUTH_STATES }).notNull(),
+  failureReason: text("failure_reason"),
+  dbName: text("db_name").notNull(),
+  ownerRole: text("owner_role").notNull(),
+  runtimeRole: text("runtime_role").notNull(),
+  rolePasswordEnc: text("role_password_enc").notNull(),
+  secretEnc: text("secret_enc").notNull(),
+  secretVersion: integer("secret_version").notNull(),
+  keyVersion: integer("key_version").notNull(),
+  schemaVersion: integer("schema_version").notNull(),
+  configVersion: integer("config_version").notNull(),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/** Optional social providers for a project. The client secret is stored only encrypted; rows may be removed to unlink a provider. */
+export const projectAuthProviders = sqliteTable(
+  "project_auth_providers",
+  {
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projectAuth.projectId, { onDelete: "restrict" }),
+    provider: text("provider", { enum: AUTH_PROVIDERS }).notNull(),
+    clientId: text("client_id").notNull(),
+    clientSecretEnc: text("client_secret_enc").notNull(),
+    keyVersion: integer("key_version").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.provider] })],
+);

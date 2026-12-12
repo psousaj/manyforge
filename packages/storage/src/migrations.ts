@@ -353,6 +353,86 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0005_project_auth",
+    sql: `
+CREATE TABLE project_auth (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  state TEXT NOT NULL CHECK (state IN ('provisioning', 'ready', 'failed')),
+  failure_reason TEXT CHECK (
+    failure_reason IS NULL
+    OR (length(failure_reason) BETWEEN 1 AND 100 AND failure_reason NOT GLOB '*[^a-z0-9_]*')
+  ),
+  db_name TEXT NOT NULL,
+  owner_role TEXT NOT NULL,
+  runtime_role TEXT NOT NULL,
+  role_password_enc TEXT NOT NULL CHECK (length(role_password_enc) BETWEEN 8 AND 2048 AND substr(role_password_enc, 1, 5) = 'mfe1.'),
+  secret_enc TEXT NOT NULL CHECK (length(secret_enc) BETWEEN 8 AND 2048 AND substr(secret_enc, 1, 5) = 'mfe1.'),
+  secret_version INTEGER NOT NULL CHECK (secret_version >= 1),
+  key_version INTEGER NOT NULL CHECK (key_version >= 1),
+  schema_version INTEGER NOT NULL CHECK (schema_version >= 0),
+  config_version INTEGER NOT NULL CHECK (config_version >= 1),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= created_at),
+  CHECK ((state = 'failed') = (failure_reason IS NOT NULL)),
+  CHECK (state <> 'ready' OR schema_version >= 1),
+  -- updated_at is only guaranteed not to precede created_at (the store also keeps it monotonic).
+  -- Names derive only from the canonical project id: prj_<8>-<4>-<4>-<4>-<12 lowercase hex>.
+  CHECK (
+    length(project_id) = 40
+    AND project_id GLOB 'prj_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+  ),
+  CHECK (db_name = 'mfa_' || replace(substr(project_id, 5), '-', '')),
+  CHECK (owner_role = db_name || '_own'),
+  CHECK (runtime_role = db_name || '_rt')
+) STRICT;
+
+-- Disabling never drops data: project_auth rows are never deleted, identity never moves, and
+-- the version counters never decrease. (project_auth_providers rows may be removed: that is how
+-- an agent unlinks a provider.)
+CREATE TRIGGER project_auth_no_replace
+BEFORE INSERT ON project_auth
+WHEN EXISTS (SELECT 1 FROM project_auth WHERE project_id = NEW.project_id)
+BEGIN
+  SELECT RAISE(ABORT, 'project_auth rows are never replaced');
+END;
+
+CREATE TRIGGER project_auth_no_delete
+BEFORE DELETE ON project_auth
+BEGIN
+  SELECT RAISE(ABORT, 'project_auth rows are never deleted');
+END;
+
+CREATE TRIGGER project_auth_guard_update
+BEFORE UPDATE ON project_auth
+WHEN NEW.project_id <> OLD.project_id
+  OR NEW.db_name <> OLD.db_name
+  OR NEW.owner_role <> OLD.owner_role
+  OR NEW.runtime_role <> OLD.runtime_role
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.schema_version < OLD.schema_version
+  OR NEW.config_version < OLD.config_version
+  OR NEW.secret_version < OLD.secret_version
+  OR NEW.key_version < OLD.key_version
+BEGIN
+  SELECT RAISE(ABORT, 'project_auth: identity is immutable and versions never decrease');
+END;
+
+CREATE TABLE project_auth_providers (
+  project_id TEXT NOT NULL REFERENCES project_auth (project_id) ON DELETE RESTRICT,
+  provider TEXT NOT NULL CHECK (provider IN ('google', 'github')),
+  client_id TEXT NOT NULL CHECK (length(client_id) BETWEEN 1 AND 512 AND instr(client_id, char(0)) = 0),
+  client_secret_enc TEXT NOT NULL CHECK (
+    length(client_secret_enc) BETWEEN 8 AND 4096 AND substr(client_secret_enc, 1, 5) = 'mfe1.'
+  ),
+  key_version INTEGER NOT NULL CHECK (key_version >= 1),
+  enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+  PRIMARY KEY (project_id, provider)
+) STRICT;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

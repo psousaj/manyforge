@@ -1,0 +1,17 @@
+{
+  "name": "@manyforge/auth-service",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@manyforge/storage": "workspace:*",
+    "better-auth": "1.7.30",
+    "kysely": "0.29.9",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
+  }
+}

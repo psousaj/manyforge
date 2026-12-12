@@ -1,0 +1,123 @@
+import { isIP } from "node:net";
+import { MIN_KEY_BYTES } from "./crypto";
+
+export const AUTH_ENV_NAMES = ["MANYFORGE_AUTH_DATABASE_URL", "MANYFORGE_AUTH_KEY", "MANYFORGE_TRUSTED_PROXIES"] as const;
+const KNOWN: ReadonlySet<string> = new Set(AUTH_ENV_NAMES);
+const MAX_PROXIES = 64;
+
+export type AuthConfig = {
+  /**
+   * PostgreSQL URL of the platform admin role (CREATEDB + CREATEROLE, neither superuser nor
+   * BYPASSRLS; verified when provisioning). Its database is only the maintenance database.
+   * Non-enumerable so logging or serializing the config cannot leak the password.
+   */
+  readonly databaseUrl: string;
+  /** Master key for secrets stored in the control plane, at least 32 bytes. Non-enumerable. */
+  readonly authKey: Uint8Array;
+  /** IP literals of reverse proxies whose forwarded client address may be trusted. */
+  readonly trustedProxies: readonly string[];
+};
+
+export class AuthConfigError extends Error {
+  override readonly name = "AuthConfigError";
+  readonly problems: readonly string[];
+  constructor(problems: readonly string[]) {
+    super(`invalid auth configuration:\n- ${problems.join("\n- ")}`);
+    this.problems = problems;
+  }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return host === "localhost" || host === "::1" || (isIP(host) === 4 && host.startsWith("127."));
+}
+
+function isUsableDatabaseUrl(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") return false;
+  if (url.hostname === "" || url.username === "" || url.password === "") return false;
+  if (url.hash !== "") return false;
+  let database: string;
+  try {
+    database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  } catch {
+    return false; // malformed percent-encoding
+  }
+  if (database === "" || database.includes("/")) return false;
+  // Only sslmode is understood; any other parameter could silently change connection behaviour.
+  for (const [key, val] of url.searchParams) {
+    if (key !== "sslmode" || !["disable", "require", "verify-ca", "verify-full"].includes(val)) return false;
+  }
+  // Credentials and tenant secrets cross this link: off the local machine it must be verified TLS.
+  if (!isLoopbackHost(url.hostname) && url.searchParams.get("sslmode") !== "verify-full") return false;
+  return true;
+}
+
+/**
+ * Strict, all-or-nothing auth configuration. Returns `undefined` when neither
+ * `MANYFORGE_AUTH_DATABASE_URL` nor `MANYFORGE_AUTH_KEY` is set (ManyForge Auth stays off); when
+ * either is set both must be valid. `MANYFORGE_TRUSTED_PROXIES` is optional and always validated.
+ * Unknown `MANYFORGE_AUTH_*` names are rejected so a typo cannot silently fall back. Messages name
+ * variables, never their values.
+ *
+ * This validates only the auth settings; the server's own config owns the rest of `MANYFORGE_*`
+ * (wiring happens with the routes, see `AUTH_ENV_NAMES`).
+ */
+export function loadAuthConfig(env: Readonly<Record<string, string | undefined>>): AuthConfig | undefined {
+  const problems: string[] = [];
+
+  for (const name of Object.keys(env)) {
+    if (name.startsWith("MANYFORGE_AUTH_") && !KNOWN.has(name)) problems.push(`${name} is not a known setting`);
+  }
+
+  const url = env.MANYFORGE_AUTH_DATABASE_URL;
+  const keyHex = env.MANYFORGE_AUTH_KEY;
+  const enabled = url !== undefined || keyHex !== undefined;
+
+  let databaseUrl: string | undefined;
+  let authKey: Uint8Array | undefined;
+  if (enabled) {
+    if (url === undefined || url === "") problems.push("MANYFORGE_AUTH_DATABASE_URL is required");
+    else if (!isUsableDatabaseUrl(url)) {
+      problems.push(
+        "MANYFORGE_AUTH_DATABASE_URL must be a postgres:// URL with user, password, host and database (only the sslmode parameter is allowed; a non-loopback host requires sslmode=verify-full)",
+      );
+    } else databaseUrl = url;
+
+    if (keyHex === undefined || keyHex === "") problems.push("MANYFORGE_AUTH_KEY is required");
+    else if (
+      !/^[0-9a-fA-F]+$/.test(keyHex) ||
+      keyHex.length % 2 !== 0 ||
+      keyHex.length < MIN_KEY_BYTES * 2 ||
+      keyHex.length > 1024
+    ) {
+      problems.push(`MANYFORGE_AUTH_KEY must be hex-encoded, at least ${MIN_KEY_BYTES} bytes (${MIN_KEY_BYTES * 2} hex characters)`);
+    } else authKey = new Uint8Array(Buffer.from(keyHex, "hex"));
+  }
+
+  const trustedProxies: string[] = [];
+  const proxies = env.MANYFORGE_TRUSTED_PROXIES;
+  if (proxies !== undefined) {
+    const items = proxies.split(",").map((item) => item.trim());
+    if (items.some((item) => item === "" || isIP(item) === 0) || items.length > MAX_PROXIES) {
+      problems.push(
+        `MANYFORGE_TRUSTED_PROXIES must be a comma-separated list of 1-${MAX_PROXIES} IPv4 or IPv6 literals`,
+      );
+    } else {
+      for (const item of items) if (!trustedProxies.includes(item)) trustedProxies.push(item);
+    }
+  }
+
+  if (problems.length > 0) throw new AuthConfigError(problems);
+  if (!enabled || databaseUrl === undefined || authKey === undefined) return undefined;
+
+  const config = { trustedProxies: Object.freeze(trustedProxies) } as { trustedProxies: readonly string[] };
+  Object.defineProperty(config, "databaseUrl", { value: databaseUrl, enumerable: false });
+  Object.defineProperty(config, "authKey", { value: authKey, enumerable: false });
+  return Object.freeze(config) as AuthConfig;
+}
