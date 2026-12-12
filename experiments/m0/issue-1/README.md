@@ -65,7 +65,17 @@ persisted until the later Bun open or why that open failed. The workflow now rec
 (numeric `stat` inode/mode/uid/gid/ctime and `getfacl -n`) after a successful KVM preflight and before the source
 run, and again after a source failure; on failure it also runs a Python open-only diagnostic through the same
 launcher (no ioctl, no VM) with a trap that preserves the original exit. These steps add no ACL and make no host
-change. A fourth dispatch has not been made. The current revision probes KVM inside the same launcher (outside is
+change. A fourth dispatch ([run 49006381056](https://github.com/psousaj/manyforge/actions/runs/49006381056),
+job 150734849231, hosted `ubuntu-22.04`, HEAD `6f9ad08`, 8 s) ran them. The inside Python probe passed
+(API 12, `KVM_CREATE_VM`) right after the ACL was applied, but the first numeric `getfacl -n` after the
+preflight showed no entry for uid 1001, and the three `/dev/kvm` snapshots were identical (inode 368,
+mode `660`, uid 0, gid 109). The source Bun `open(/dev/kvm)` failed `EACCES` and exited 2; the after-Bun
+Python open-only diagnostic also failed `EACCES` (errno 13). The compiled step was skipped; no SDK boot or
+lifecycle ran. So the named ACL was not retained into the source step, and the failure is not isolated to
+Bun. The run does not establish who removed the entry or by what mechanism. No further unchanged retries
+are planned; the next step needs a dedicated disposable Linux KVM runner with persistent per-user
+permissions, or an explicit, reviewed, narrowly scoped runner-policy decision. No privilege or architecture
+change was made. The current revision probes KVM inside the same launcher (outside is
 diagnostic) and retries only an `EACCES`/`EPERM` open after a scoped runner-user ACL; other failures fail closed.
 Ubuntu 22.04 is a supported hosted label but is queued for deprecation (`actions/runner-images` issue #14254), not a
 product target.
@@ -189,7 +199,8 @@ The workflow now records read-only `/dev/kvm` snapshots (numeric `stat` inode/mo
 after a successful KVM preflight and before the source run, and again after a source failure. On a source failure
 it also runs a Python open-only diagnostic through the same launcher (`after-bun`); that diagnostic issues no ioctl
 and creates no VM, and a trap preserves the original exit status. These steps add no ACL and make no host change. A
-fourth dispatch has not been made.
+fourth dispatch was made (run 49006381056; see the summary above). Its ACL and snapshot results are recorded
+in the evidence report, not repeated here.
 
 Empirical unknowns:
 
@@ -198,7 +209,7 @@ Empirical unknowns:
   created but the source lifecycle's `open(/dev/kvm)` failed `EACCES` inside it. On the third run the outside
   probe also failed `EACCES`, the scoped ACL made the inside Python probe pass (API 12, `KVM_CREATE_VM`) even
   though the runner groups `[4, 100, 101, 126, 1001]` excluded the device GID `109`, yet the source `bun run
-  kvm` open still failed `EACCES`; why the ACL did not carry to that open is unknown. Host controls are
+  kvm` open still failed `EACCES`; why the ACL did not carry to that open is unknown. The fourth run (49006381056) saw the entry already absent at the first numeric `getfacl -n` after the preflight; who removed it and how is still unknown. Host controls are
   deliberately not edited and nothing falls back;
 * whether BoxLite 0.16.4's own jailer (it references bubblewrap/cgroup reaping, `jailer::reap_box`) and the
   libkrun shim work inside that nested unprivileged namespace, and whether `/dev/kvm` access (ACL) still works in
