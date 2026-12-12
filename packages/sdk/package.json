@@ -1,0 +1,15 @@
+{
+  "name": "@manyforge/sdk",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./test-support": "./src/test-support.ts"
+  },
+  "dependencies": {
+    "@manyforge/artifacts": "workspace:*"
+  },
+  "devDependencies": {
+    "@manyforge/server": "workspace:*"
+  }
+}

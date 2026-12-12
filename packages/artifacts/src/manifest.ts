@@ -65,6 +65,14 @@ export interface ArtifactLimits {
   readonly maxPathBytes: number;
 }
 
+/** Admission limits for uploaded artifacts (tighter than the store's persisted-format bounds). */
+export const DEFAULT_ARTIFACT_LIMITS: ArtifactLimits = Object.freeze({
+  maxEntries: 5_000,
+  maxTotalBytes: 256 * 1024 * 1024,
+  maxFileBytes: 64 * 1024 * 1024,
+  maxPathBytes: 512,
+});
+
 export interface ArtifactEntry {
   readonly path: string;
   readonly size: number;

@@ -96,7 +96,7 @@ Known limits:
 - `isProtected(projectId, digest)` is true for the digest the pointer holds (always) and for the `RELEASE_RETENTION_COUNT` (5) most recently published distinct digests besides it, ordered by last appearance in the history. A rollback inside the window changes the order, not the set; a new distinct publish pushes out the least recently selected digest. Previews are a separate reference that the store does not consider.
 - Garbage collection contract: retention is checked at move time, so a deletion step must take the same write lock. It must run `BEGIN IMMEDIATE` (as `publish` and `rollback` do), evaluate `isProtected` inside that transaction and refuse to delete a protected artifact. Deleting an artifact outside that lock can race a rollback that has already passed its retention check. No GC exists yet.
 - The store does not read the artifact store: callers must verify that the artifact exists before publishing. If the live digest's artifact is missing, the production gateway answers an empty 404.
-- Not provided: unpublish, project deletion, an HTTP/MCP surface and authorization.
+- Not provided by the store itself: unpublish, project deletion, an HTTP/MCP surface and authorization (the HTTP surface and authorization live in `packages/server`, see [REST API](api.md); the agent-side SDK and MCP server in [MCP and SDK](mcp.md)).
 
 ## Preview serving core
 
@@ -149,11 +149,11 @@ The lifecycle and job records above are the implemented foundation; the remainin
 The following lifecycle operations remain unimplemented:
 
 - A worker that claims and executes queued jobs, any retry or attempt-limit policy, and isolated source builds.
-- MCP, and source upload with its validation. (A REST upload of compiled artifacts, previews, publish and rollback exist in `packages/server`, see [REST API](api.md).)
+- Source upload with its validation. (A REST upload of compiled artifacts, previews, publish and rollback exist in `packages/server`, see [REST API](api.md); the agent-side SDK and the stdio MCP server that call it exist in `packages/sdk` and `packages/mcp`, see [MCP and SDK](mcp.md).)
 - Crash recovery and cleanup of `.staging/` residue, and directory-level fsync.
 - TLS and Caddy routing for previews and production sites. (`packages/server` binds one plain-HTTP listener, loopback by default, that routes management, preview and site hosts; customer exposure is unapproved.)
 - Unpublish, deletion, artifact retention enforcement and garbage collection (only `ReleaseStore.isProtected` is provided for them to call).
 - Caddy routing, runtime health checks and reconciliation.
-- MCP, dashboard, job/log/domain/audit REST resources, token revocation endpoints and per-project storage quotas.
+- Dashboard, MCP tools beyond the static flow (`get_deployment`, `get_job`, `get_logs`, domains, `delete_project`), job/log/domain/audit REST resources, token revocation endpoints and per-project storage quotas.
 
 The domain state machine ends at `preview_available`; releases are modelled only in storage (`ReleaseStore`), not as deployment states.

@@ -1,0 +1,294 @@
+/**
+ * The MCP tool surface. Every tool is a thin call into `@manyforge/sdk`, which only speaks the
+ * public REST API: there is no shell, no database, no filesystem access beyond reading the one
+ * directory the agent names for an upload, and no local path ever reaches the server.
+ */
+import { realpath } from "node:fs/promises";
+import { resolve, sep } from "node:path";
+import { ManyForgeApiError, ManyForgeClientError, type ManyForgeClient } from "@manyforge/sdk";
+import { resolveUploadRoot, UploadRootError } from "./config";
+import { z } from "zod";
+
+const PROJECT_ID = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "malformed project id").describe("Project id, for example prj_...");
+const DIGEST = z.string().regex(/^[0-9a-f]{64}$/, "must be 64 lowercase hex characters");
+const DIRECTORY = z
+  .string()
+  .min(1)
+  .max(4096)
+  .describe(
+    "Local directory on this machine holding the compiled static site (for example an Astro `dist/`). Only regular files are read; symlinks and special files are refused. The path itself is never sent to the server.",
+  );
+
+const timestamp = z.string();
+const releaseChange = {
+  projectId: z.string(),
+  digest: DIGEST,
+  seq: z.number().int(),
+  changed: z.boolean().describe("false when that digest was already live (an idempotent retry)"),
+  at: timestamp,
+  siteUrl: z.string().nullable(),
+};
+
+type Shape = Record<string, z.ZodType>;
+type StrictInput = z.ZodObject<Shape, z.core.$strict>;
+export type ToolDefinition<I extends StrictInput = StrictInput, O extends Shape = Shape> = {
+  readonly name: string;
+  readonly title: string;
+  readonly description: string;
+  /** Strict: unknown fields are rejected before the tool runs, so nothing unexpected is ever forwarded. */
+  readonly inputSchema: I;
+  readonly outputSchema: O;
+  readonly annotations: {
+    readonly readOnlyHint: boolean;
+    readonly destructiveHint: boolean;
+    readonly idempotentHint: boolean;
+    readonly openWorldHint: boolean;
+  };
+  readonly run: (input: z.infer<I>) => Promise<Record<string, unknown>>;
+};
+
+/** Identity helper that lets each tool's `run` infer its input type from its own input schema. */
+function defineTool<I extends StrictInput, O extends Shape>(definition: ToolDefinition<I, O>): ToolDefinition {
+  return definition as unknown as ToolDefinition;
+}
+
+export type ToolResult = {
+  [key: string]: unknown;
+  content: { type: "text"; text: string }[];
+  /** Present on success only: clients validate it against the tool's output schema. */
+  structuredContent?: Record<string, unknown>;
+  isError?: true;
+};
+
+/** A failure after part of a multi-step tool succeeded; `partial` is merged into the error output. */
+class PartialFailure extends Error {
+  readonly partial: Record<string, unknown>;
+  constructor(cause: unknown, partial: Record<string, unknown>) {
+    super("partial failure", { cause });
+    this.partial = partial;
+  }
+}
+
+function ok(structured: Record<string, unknown>): ToolResult {
+  return { content: [{ type: "text", text: JSON.stringify(structured) }], structuredContent: structured };
+}
+
+/**
+ * Maps any thrown value to a typed error result: `isError: true` and the JSON `{"error": {kind, code,
+ * message, status?, details?, ...}}` as text. It deliberately has no `structuredContent`, because MCP
+ * clients validate that field against the success output schema. Messages are the SDK's fixed ones;
+ * no tokens, no stacks.
+ */
+export function errorResult(error: unknown): ToolResult {
+  const partial = error instanceof PartialFailure ? error.partial : undefined;
+  const cause = error instanceof PartialFailure ? error.cause : error;
+  let body: Record<string, unknown>;
+  if (cause instanceof ManyForgeApiError) {
+    body = {
+      kind: "api",
+      code: cause.code,
+      status: cause.status,
+      message: cause.message,
+      ...(cause.details !== undefined ? { details: cause.details } : {}),
+      ...(cause.retryAfterSeconds !== undefined ? { retryAfterSeconds: cause.retryAfterSeconds } : {}),
+    };
+  } else if (cause instanceof UploadRootError) {
+    body = { kind: "config", code: cause.code, message: cause.message };
+  } else if (cause instanceof ManyForgeClientError) {
+    body = { kind: "client", code: cause.code, message: cause.message, ...(cause.reason !== undefined ? { reason: cause.reason } : {}) };
+  } else {
+    body = { kind: "internal", code: "internal_error", message: "the tool failed unexpectedly" };
+  }
+  const structured = { error: { ...body, ...(partial !== undefined ? { completed: partial } : {}) } };
+  return { content: [{ type: "text", text: JSON.stringify(structured) }], isError: true };
+}
+
+export type ToolsOptions = {
+  readonly client: ManyForgeClient;
+  /**
+   * Confines every `directory` argument: its real path must be inside this directory's real path.
+   * `null` lifts the confinement and must be an explicit decision (see `MANYFORGE_UPLOAD_ROOT_UNRESTRICTED`).
+   */
+  readonly uploadRoot: string | null;
+};
+
+export function createTools({ client, uploadRoot }: ToolsOptions): readonly ToolDefinition[] {
+  async function localDirectory(directory: string): Promise<string> {
+    if (uploadRoot === null) return directory;
+    const root = await resolveUploadRoot(uploadRoot); // a root that went bad is reported as a root error, not a directory error
+    let real: string;
+    try {
+      real = await realpath(resolve(directory));
+    } catch (error) {
+      const errno = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : "error";
+      throw new ManyForgeClientError("invalid_directory", `artifact directory is not readable (${errno})`);
+    }
+    if (real !== root && !real.startsWith(root.endsWith(sep) ? root : root + sep)) {
+      throw new ManyForgeClientError("invalid_directory", "directory is outside the upload root");
+    }
+    return real;
+  }
+
+  const uploadShape = {
+    projectId: z.string(),
+    digest: DIGEST.describe("Artifact digest; use it for previews and publishing"),
+    created: z.boolean().describe("false when the identical artifact already existed"),
+    fileCount: z.number().int(),
+    totalBytes: z.number().int(),
+  };
+
+  return [
+    defineTool({
+      name: "create_project",
+      title: "Create project",
+      description:
+        "Create a hosting project (requires an admin token). Returns the project id and its production site URL. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project.",
+      inputSchema: z.strictObject({ include_project_token: z.boolean().optional().describe("Return the one-time project token (a secret). Default false.") }),
+      outputSchema: {
+        projectId: z.string(),
+        siteUrl: z.string().nullable(),
+        createdAt: timestamp,
+        projectToken: z.string().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      run: async ({ include_project_token }) => {
+        const project = await client.createProject();
+        return {
+          projectId: project.id,
+          siteUrl: project.siteUrl,
+          createdAt: project.createdAt,
+          ...(include_project_token === true ? { projectToken: project.token } : {}),
+        };
+      },
+    }),
+    defineTool({
+      name: "upload_artifact",
+      title: "Upload artifact",
+      description:
+        "Upload a compiled static site from a local directory (for example an Astro dist/) as an immutable artifact. Reads regular files only, refuses symlinks and special files, bounds entry count and size before sending, and streams one file at a time. Returns the artifact digest. Does not make anything public.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, directory: DIRECTORY }),
+      outputSchema: uploadShape,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, directory }) => {
+        const uploaded = await client.uploadArtifactFromDirectory(project_id, await localDirectory(directory));
+        return { projectId: project_id, ...uploaded };
+      },
+    }),
+    defineTool({
+      name: "deploy_preview",
+      title: "Deploy preview",
+      description:
+        "Upload a compiled static site from a local directory and create a time-limited preview of it. Returns the digest, preview id, the preview URL and the access URL. The access URL carries a signed token: treat it as a credential until expiresAt and share it only with the customer who should review the site.",
+      inputSchema: z.strictObject({
+        project_id: PROJECT_ID,
+        directory: DIRECTORY,
+        ttl_seconds: z.number().int().min(1).max(604_800).optional().describe("Preview lifetime in seconds (default 3600, max 604800)"),
+      }),
+      outputSchema: {
+        ...uploadShape,
+        previewId: z.string().describe("Needed to delete the preview; only returned here"),
+        url: z.string(),
+        accessUrl: z.string().describe("Signed link; a credential until expiresAt"),
+        expiresAt: timestamp,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      run: async ({ project_id, directory, ttl_seconds }) => {
+        const uploaded = await client.uploadArtifactFromDirectory(project_id, await localDirectory(directory));
+        try {
+          const preview = await client.createPreview(project_id, uploaded.digest, ttl_seconds ?? 3600);
+          return { projectId: project_id, ...uploaded, previewId: preview.previewId, url: preview.url, accessUrl: preview.accessUrl, expiresAt: preview.expiresAt };
+        } catch (error) {
+          throw new PartialFailure(error, { uploadedArtifact: uploaded });
+        }
+      },
+    }),
+    defineTool({
+      name: "get_releases",
+      title: "Get releases",
+      description: "Read-only. Show the currently published release of a project and its release history, newest first.",
+      inputSchema: z.strictObject({
+        project_id: PROJECT_ID,
+        limit: z.number().int().min(1).max(500).optional().describe("History entries to return (default 50)"),
+        before_seq: z.number().int().min(1).optional().describe("Only history entries with a lower sequence number (paging)"),
+      }),
+      outputSchema: {
+        projectId: z.string(),
+        current: z.object({ digest: DIGEST, seq: z.number().int(), at: timestamp }).nullable(),
+        siteUrl: z.string().nullable(),
+        history: z.array(
+          z.object({
+            seq: z.number().int(),
+            digest: DIGEST,
+            action: z.enum(["publish", "rollback"]),
+            at: timestamp,
+            previousDigest: DIGEST.nullable(),
+          }),
+        ),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, limit, before_seq }) => {
+        const releases = await client.listReleases(project_id, {
+          ...(limit !== undefined ? { limit } : {}),
+          ...(before_seq !== undefined ? { beforeSeq: before_seq } : {}),
+        });
+        return { projectId: project_id, ...releases };
+      },
+    }),
+    defineTool({
+      name: "publish",
+      title: "Publish release",
+      description:
+        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (null for the first publish); a mismatch fails with stale_current instead of overwriting a newer release.",
+      inputSchema: z.strictObject({
+        project_id: PROJECT_ID,
+        digest: DIGEST,
+        expected_current_digest: DIGEST.nullable().describe("Digest live right now (see get_releases), or null if nothing is published yet"),
+      }),
+      outputSchema: releaseChange,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, digest, expected_current_digest }) => ({
+        projectId: project_id,
+        ...(await client.publish(project_id, digest, expected_current_digest)),
+      }),
+    }),
+    defineTool({
+      name: "rollback",
+      title: "Roll back release",
+      description:
+        "DESTRUCTIVE to the live site: immediately repoints production to a previously published digest, replacing what visitors see now. Only digests that were published before and are still retained can be restored. expected_current_digest must be the digest live now; a mismatch fails with stale_current.",
+      inputSchema: z.strictObject({
+        project_id: PROJECT_ID,
+        to_digest: DIGEST.describe("A previously published digest"),
+        expected_current_digest: DIGEST.nullable().describe("Digest live right now (see get_releases)"),
+      }),
+      outputSchema: releaseChange,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, to_digest, expected_current_digest }) => ({
+        projectId: project_id,
+        ...(await client.rollback(project_id, to_digest, expected_current_digest)),
+      }),
+    }),
+    defineTool({
+      name: "delete_preview",
+      title: "Delete preview",
+      description:
+        "DESTRUCTIVE and irreversible: deletes a preview, so its URL stops working and its approval of that digest is withdrawn (a digest with no remaining preview and no publication can no longer be published). Works on expired previews. Does not touch the live site.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, preview_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "malformed preview id") }),
+      outputSchema: { projectId: z.string(), previewId: z.string(), deleted: z.literal(true) },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      run: async ({ project_id, preview_id }) => {
+        await client.deletePreview(project_id, preview_id);
+        return { projectId: project_id, previewId: preview_id, deleted: true };
+      },
+    }),
+  ];
+}
+
+/** Runs a tool and always returns a structured result (never throws). */
+export async function runTool(tool: ToolDefinition, input: unknown): Promise<ToolResult> {
+  try {
+    return ok(await tool.run(input as never));
+  } catch (error) {
+    return errorResult(error);
+  }
+}

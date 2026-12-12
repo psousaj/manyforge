@@ -1,6 +1,6 @@
 # REST API
 
-Management API for the static artifact-only mode ([ADR 0007](adr/0007-static-artifact-only-mode.md)). It lives in `packages/server` (Elysia) and is versioned under `/v1`. It is the agent flow only: create project, upload a compiled artifact, preview, publish an exact digest, roll back. There is no dashboard, MCP, source build, SSR or dynamic route. Customer exposure remains unapproved.
+Management API for the static artifact-only mode ([ADR 0007](adr/0007-static-artifact-only-mode.md)). It lives in `packages/server` (Elysia) and is versioned under `/v1`. It is the agent flow only: create project, upload a compiled artifact, preview, publish an exact digest, roll back. There is no dashboard, source build, SSR or dynamic route. The agent-side SDK and MCP server ([MCP and SDK](mcp.md)) are clients of this API and have no other path. Customer exposure remains unapproved.
 
 Planned and not implemented: jobs and logs, domains, audit events, deployment records, pagination beyond release history, `Idempotency-Key`, correlation IDs, OpenAPI generation, project deletion and token revocation or rotation endpoints.
 
@@ -50,7 +50,7 @@ Content-Length: 4 + N + sum(file sizes)          (required)
 Body:           u32 big-endian N | N bytes of manifest JSON | file bytes back to back
 ```
 
-The manifest is `{"version": 1, "entries": [{"path", "size", "sha256"}]}`. Files follow in the order of the manifest entries sorted by the UTF-8 bytes of `path`. `encodeArtifactUpload` in `packages/server` builds this body for a set of files and returns the digest the server will confirm.
+The manifest is `{"version": 1, "entries": [{"path", "size", "sha256"}]}`. Files follow in the order of the manifest entries sorted by the UTF-8 bytes of `path`. `encodeArtifactUpload` in `packages/artifacts` builds this body for an in-memory set of files and returns the digest the server will confirm; the SDK streams the same format from a directory (`encodeUploadHead` is the shared prefix).
 
 Why one request instead of manifest plus one `PUT` per file: the artifact store's `commit` takes the manifest and all files at once and publishes atomically, so per-file requests would need server-side staging, upload ids, expiry and cleanup. One streamed request needs none of that and keeps the bound simple. The files are positional, so "a file that is not in the manifest" cannot be expressed; the corresponding failures are `trailing_bytes` and `length_mismatch`.
 

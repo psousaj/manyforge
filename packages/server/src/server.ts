@@ -14,7 +14,7 @@
  */
 import { chmod, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { openArtifactStore, type ArtifactLimits, type ArtifactStore } from "@manyforge/artifacts";
+import { DEFAULT_ARTIFACT_LIMITS, openArtifactStore, type ArtifactLimits, type ArtifactStore } from "@manyforge/artifacts";
 import { createPreviewGateway, createProductionGateway, parsePreviewHost, parseSiteHost } from "@manyforge/gateway";
 import {
   DeploymentStore,
@@ -27,13 +27,8 @@ import {
 import { createManagementApp, maxUploadBodyBytes } from "./app";
 import type { ServerConfig } from "./config";
 
-/** Admission limits for uploaded artifacts (tighter than the store's persisted-format bounds). */
-export const DEFAULT_ARTIFACT_LIMITS: ArtifactLimits = Object.freeze({
-  maxEntries: 5_000,
-  maxTotalBytes: 256 * 1024 * 1024,
-  maxFileBytes: 64 * 1024 * 1024,
-  maxPathBytes: 512,
-});
+// Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
+export { DEFAULT_ARTIFACT_LIMITS };
 
 export type TuningOptions = {
   readonly limits?: ArtifactLimits;

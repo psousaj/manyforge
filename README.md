@@ -28,7 +28,10 @@ Technical validation continues and the M0 gate remains open. The first foundatio
 
 - `packages/server`: the Elysia management REST API for the static artifact-only mode ([API](docs/api.md)) and the single process entry point, which routes management, preview and production-site traffic by Host over one `Bun.serve`. Bearer tokens are stored hashed and scoped to a project or to admin.
 
-Job execution by a runner, MCP, source builds, public preview and production exposure, deletion and garbage collection, the dashboard, runtime isolation, TLS and Caddy integration are not implemented. Customer exposure remains unapproved (ADR 0007), and no runtime or environment acceptance is provided by this foundation.
+- `packages/sdk`: the agent-side TypeScript client (`createClient`) for the REST API, including streaming upload of a local compiled `dist/` (regular files only, bounded, symlinks refused) and typed errors carrying the API error code.
+- `packages/mcp`: a stdio MCP server on top of the SDK (`create_project`, `upload_artifact`, `deploy_preview`, `get_releases`, `publish`, `rollback`, `delete_preview`). It runs on the agent's machine and only calls the REST API. See [MCP and SDK](docs/mcp.md).
+
+Job execution by a runner, source builds, public preview and production exposure, deletion and garbage collection, the dashboard, runtime isolation, TLS and Caddy integration are not implemented. Customer exposure remains unapproved (ADR 0007), and no runtime or environment acceptance is provided by this foundation.
 
 Pending, not configured or provisioned: the operator approved a PostgreSQL platform server used only to provision per-project tenant databases (control-plane state stays in SQLite + Drizzle), plus Better Auth login per project, to be ordered after deploy and preview work. An ADR will record that decision before implementation. The preview target approved for later work is `{deployment-id}.preview.<domain>`, a per-deployment wildcard on an origin separate from management; see [Deployment lifecycle](docs/deployment-lifecycle.md).
 
@@ -42,7 +45,7 @@ bun run typecheck
 bun run test
 ```
 
-The root package defines only the `typecheck` and `test` scripts; `test` runs the domain, storage, sandbox, artifacts, gateway and server package suites.
+The root package defines only the `typecheck` and `test` scripts; `test` runs the domain, storage, sandbox, artifacts, gateway, server, sdk and mcp package suites.
 
 ### Running (static artifact-only mode)
 
@@ -62,6 +65,26 @@ bun run packages/server/src/main.ts
 
 On the first start it prints one admin token to stdout; save it, it is not stored. Use it with `POST /v1/projects` to create a project and its token. `MANYFORGE_MODE=disabled` keeps serving and rollback but refuses new artifacts, previews and publishes. TLS is external: put a reverse proxy in front for `https://` and wildcard hosts. The socket is plain HTTP and binds to loopback unless you set `MANYFORGE_LISTEN_ADDRESS`; do not expose it to customers before the owner approves exposure.
 
+### Using it from an agent (MCP)
+
+The MCP server runs where the agent runs and needs only the management URL and a token (details, tool list and the upload confinement, which defaults to the directory the server is started in, in [MCP and SDK](docs/mcp.md)). opencode (`opencode.json`):
+
+```json
+{
+  "mcp": {
+    "manyforge": {
+      "type": "local",
+      "command": ["bun", "run", "/abs/path/to/manyforge/packages/mcp/src/main.ts"],
+      "environment": { "MANYFORGE_URL": "https://manage.example.net", "MANYFORGE_TOKEN": "{env:MANYFORGE_TOKEN}" }
+    }
+  }
+}
+```
+
+Claude Code (`.mcp.json`): `{"mcpServers": {"manyforge": {"command": "bun", "args": ["run", "/abs/path/to/manyforge/packages/mcp/src/main.ts"], "env": {"MANYFORGE_URL": "https://manage.example.net", "MANYFORGE_TOKEN": "${MANYFORGE_TOKEN}"}}}}`.
+
+- [MCP and SDK](docs/mcp.md)
+- [REST API](docs/api.md)
 - [Architecture](docs/architecture.md)
 - [Deployment lifecycle](docs/deployment-lifecycle.md)
 - [Runtime contract](docs/runtime-interface.md)

@@ -1,0 +1,391 @@
+import {
+  ARTIFACT_UPLOAD_CONTENT_TYPE,
+  DEFAULT_ARTIFACT_LIMITS,
+  parseArtifactManifest,
+  ArtifactManifestError,
+  type ArtifactEntry,
+  type ArtifactLimits,
+  type ArtifactManifest,
+} from "@manyforge/artifacts";
+import { scanArtifactDirectory, type ArtifactFileSource } from "./directory";
+import { ManyForgeApiError, ManyForgeClientError, ManyForgeError } from "./errors";
+import { artifactUploadBody } from "./upload";
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export type ClientOptions = {
+  /** Management API origin, for example `https://manage.example.net`. `http:` is accepted only for loopback hosts. */
+  readonly baseUrl: string;
+  /** Bearer token (`mfk_...`). It is only ever sent in the `Authorization` header and is never put in an error. */
+  readonly token: string;
+  /** Defaults to the global `fetch`. */
+  readonly fetch?: FetchLike;
+  /** Timeout for JSON calls. Default 30 000 ms. */
+  readonly requestTimeoutMs?: number;
+  /** Timeout for an artifact upload. Default 330 000 ms (the server's own upload deadline is 300 s). */
+  readonly uploadTimeoutMs?: number;
+};
+
+export type RequestOptions = { readonly signal?: AbortSignal };
+
+export type CreatedProject = { id: string; token: string; createdAt: string; siteUrl: string | null };
+export type UploadedArtifact = { digest: string; created: boolean; fileCount: number; totalBytes: number };
+export type CreatedPreview = { previewId: string; digest: string; url: string; accessUrl: string; expiresAt: string };
+export type ReleaseChange = { digest: string; seq: number; changed: boolean; at: string; siteUrl: string | null };
+export type ReleaseHistoryEntry = {
+  seq: number;
+  digest: string;
+  action: "publish" | "rollback";
+  at: string;
+  previousDigest: string | null;
+};
+export type ReleaseList = {
+  current: { digest: string; seq: number; at: string } | null;
+  siteUrl: string | null;
+  history: ReleaseHistoryEntry[];
+};
+export type ArtifactManifestInput = { readonly version: 1; readonly entries: readonly ArtifactEntry[] };
+/** In-memory files by path, or a function streaming the bytes of one manifest entry. */
+export type ArtifactFiles = Readonly<Record<string, string | Uint8Array>> | ArtifactFileSource;
+
+const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const PREVIEW_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+const MAX_TTL_SECONDS = 604_800;
+
+const invalidArgument = (message: string): never => {
+  throw new ManyForgeClientError("invalid_argument", message);
+};
+const invalidResponse = (what: string): never => {
+  throw new ManyForgeClientError("invalid_response", `unexpected response from the server: ${what}`);
+};
+
+function projectSegment(projectId: string): string {
+  if (typeof projectId !== "string" || !PROJECT_ID.test(projectId)) invalidArgument("projectId is malformed");
+  return encodeURIComponent(projectId);
+}
+function digestArg(value: unknown, name: string): string {
+  if (typeof value !== "string" || !SHA256_HEX.test(value)) invalidArgument(`${name} must be 64 lowercase hex characters`);
+  return value as string;
+}
+function nullableDigestArg(value: unknown, name: string): string | null {
+  return value === null ? null : digestArg(value, name);
+}
+
+function isLoopback(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "[::1]" || /^127(\.\d{1,3}){3}$/.test(hostname);
+}
+
+function normalizeBaseUrl(raw: unknown): string {
+  if (typeof raw !== "string") throw new ManyForgeClientError("invalid_config", "baseUrl must be a string");
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ManyForgeClientError("invalid_config", "baseUrl is not a valid URL");
+  }
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback(url.hostname))) {
+    throw new ManyForgeClientError("invalid_config", "baseUrl must be https (http is allowed only for localhost)");
+  }
+  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+    throw new ManyForgeClientError("invalid_config", "baseUrl must not contain credentials, a query or a fragment");
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
+type Rec = Record<string, unknown>;
+const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
+const rec = (v: unknown, what: string): Rec => (isRec(v) ? v : invalidResponse(what));
+const str = (o: Rec, k: string): string => (typeof o[k] === "string" ? (o[k] as string) : invalidResponse(k));
+const nullableStr = (o: Rec, k: string): string | null =>
+  o[k] === null ? null : typeof o[k] === "string" ? (o[k] as string) : invalidResponse(k);
+const int = (o: Rec, k: string): number => (Number.isSafeInteger(o[k]) ? (o[k] as number) : invalidResponse(k));
+const bool = (o: Rec, k: string): boolean => (typeof o[k] === "boolean" ? (o[k] as boolean) : invalidResponse(k));
+
+async function readBounded(response: Response): Promise<string> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    return invalidResponse("body too large");
+  }
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return invalidResponse("body too large");
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+export type ManyForgeClient = ReturnType<typeof createClient>;
+
+export function createClient(options: ClientOptions) {
+  const baseUrl = normalizeBaseUrl(options.baseUrl);
+  const token = options.token;
+  if (typeof token !== "string" || token.length === 0 || /[\s\u0000-\u001f\u007f]/.test(token)) {
+    throw new ManyForgeClientError("invalid_config", "token must be a non-empty string without whitespace");
+  }
+  const fetchImpl: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
+  const requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
+  const uploadTimeoutMs = options.uploadTimeoutMs ?? 330_000;
+
+  async function send(
+    method: string,
+    path: string,
+    init: { headers?: Record<string, string>; body?: NonNullable<RequestInit["body"]>; timeoutMs: number; signal?: AbortSignal | undefined },
+  ): Promise<{ status: number; json: unknown }> {
+    const signals = [AbortSignal.timeout(init.timeoutMs)];
+    if (init.signal !== undefined) signals.push(init.signal);
+    const requestInit: RequestInit & { duplex?: "half" } = {
+      method,
+      headers: { accept: "application/json", authorization: `Bearer ${token}`, ...init.headers },
+      redirect: "error", // never forward the bearer token to another location
+      signal: AbortSignal.any(signals),
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      ...(init.body instanceof ReadableStream ? { duplex: "half" as const } : {}),
+    };
+    let response: Response;
+    try {
+      response = await fetchImpl(`${baseUrl}${path}`, requestInit);
+    } catch (error) {
+      if (error instanceof ManyForgeError) throw error;
+      const reason = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError") ? error.name : "failure";
+      throw new ManyForgeClientError("network_error", `request to the ManyForge server did not complete (${reason})`);
+    }
+    let text: string;
+    try {
+      text = await readBounded(response);
+    } catch (error) {
+      if (error instanceof ManyForgeError) throw error;
+      throw new ManyForgeClientError("network_error", "the server's response could not be read");
+    }
+    const json = text === "" ? undefined : parseJson(text);
+    if (response.status >= 200 && response.status < 300) return { status: response.status, json };
+    const failure = isRec(json) && isRec(json.error) ? json.error : undefined;
+    const retry = Number(response.headers.get("retry-after"));
+    throw new ManyForgeApiError(
+      response.status,
+      typeof failure?.code === "string" ? failure.code : "unexpected_response",
+      typeof failure?.message === "string" ? failure.message : `request failed with status ${response.status}`,
+      {
+        details: isRec(failure?.details) ? failure.details : undefined,
+        retryAfterSeconds: Number.isFinite(retry) && response.headers.has("retry-after") ? retry : undefined,
+      },
+    );
+  }
+
+  const json = (method: string, path: string, body: unknown, opts: RequestOptions | undefined) =>
+    send(method, path, {
+      timeoutMs: requestTimeoutMs,
+      signal: opts?.signal,
+      ...(body !== undefined
+        ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
+        : {}),
+    });
+
+  async function uploadBody(
+    projectId: string,
+    manifest: ArtifactManifest,
+    source: ArtifactFileSource,
+    opts: RequestOptions | undefined,
+  ): Promise<UploadedArtifact> {
+    const segment = projectSegment(projectId);
+    let bodyError: unknown;
+    const { body, contentLength, dispose } = artifactUploadBody(manifest, source, (error) => {
+      bodyError = error;
+    });
+    let reply: { status: number; json: unknown };
+    try {
+      reply = await send("POST", `/v1/projects/${segment}/artifacts`, {
+        headers: { "content-type": ARTIFACT_UPLOAD_CONTENT_TYPE, "content-length": String(contentLength) },
+        body,
+        timeoutMs: uploadTimeoutMs,
+        signal: opts?.signal,
+      });
+    } catch (error) {
+      // A file that changed mid-stream errors the body; report that instead of the aborted request.
+      if (bodyError instanceof ManyForgeError) throw bodyError;
+      throw error;
+    } finally {
+      await dispose().catch(() => undefined); // closes any file handle still open after an early response or failure
+    }
+    const result = rec(reply.json, "upload result");
+    const uploaded: UploadedArtifact = {
+      digest: str(result, "digest"),
+      created: bool(result, "created"),
+      fileCount: int(result, "fileCount"),
+      totalBytes: int(result, "totalBytes"),
+    };
+    if (uploaded.digest !== manifest.digest) invalidResponse("artifact digest differs from the local manifest");
+    return uploaded;
+  }
+
+  return {
+    /** Admin only. The returned `token` is shown once; the server stores only its hash. */
+    async createProject(opts?: RequestOptions): Promise<CreatedProject> {
+      const o = rec((await json("POST", "/v1/projects", undefined, opts)).json, "project");
+      return { id: str(o, "id"), token: str(o, "token"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl") };
+    },
+
+    /**
+     * Walks a compiled static site on this machine (regular files only; symlinks and special files
+     * are refused; entry count and sizes are bounded before anything is hashed or sent) and streams
+     * it to the server one file at a time.
+     */
+    async uploadArtifactFromDirectory(
+      projectId: string,
+      directory: string,
+      limits: ArtifactLimits = DEFAULT_ARTIFACT_LIMITS,
+      opts?: RequestOptions,
+    ): Promise<UploadedArtifact> {
+      projectSegment(projectId);
+      const scanned = await scanArtifactDirectory(directory, limits, { signal: opts?.signal });
+      return uploadBody(projectId, scanned.manifest, scanned.source, opts);
+    },
+
+    /** Uploads files described by a manifest; sizes and SHA-256 are verified while streaming. */
+    async uploadArtifact(
+      projectId: string,
+      manifest: ArtifactManifestInput,
+      files: ArtifactFiles,
+      limits: ArtifactLimits = DEFAULT_ARTIFACT_LIMITS,
+      opts?: RequestOptions,
+    ): Promise<UploadedArtifact> {
+      projectSegment(projectId);
+      let parsed: ArtifactManifest;
+      try {
+        parsed = parseArtifactManifest(
+          {
+            version: manifest.version,
+            entries: manifest.entries.map((e) => ({ path: e.path, size: e.size, sha256: e.sha256 })),
+          },
+          limits,
+        );
+      } catch (error) {
+        if (error instanceof ArtifactManifestError) {
+          throw new ManyForgeClientError("invalid_manifest", `manifest is not valid (${error.code})`, error.code);
+        }
+        throw error;
+      }
+      const source: ArtifactFileSource =
+        typeof files === "function"
+          ? files
+          : (entry) => {
+              const content = Object.hasOwn(files, entry.path) ? files[entry.path] : undefined;
+              if (content === undefined) {
+                throw new ManyForgeClientError("invalid_manifest", `no content supplied for ${entry.path}`);
+              }
+              return [typeof content === "string" ? new TextEncoder().encode(content) : content];
+            };
+      return uploadBody(projectId, parsed, source, opts);
+    },
+
+    /** The returned `accessUrl` is a credential until `expiresAt`; `previewId` is only returned here. */
+    async createPreview(projectId: string, digest: string, ttlSeconds: number, opts?: RequestOptions): Promise<CreatedPreview> {
+      const segment = projectSegment(projectId);
+      digestArg(digest, "digest");
+      if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > MAX_TTL_SECONDS) {
+        invalidArgument(`ttlSeconds must be an integer from 1 to ${MAX_TTL_SECONDS}`);
+      }
+      const o = rec((await json("POST", `/v1/projects/${segment}/previews`, { digest, ttlSeconds }, opts)).json, "preview");
+      return {
+        previewId: str(o, "previewId"),
+        digest: str(o, "digest"),
+        url: str(o, "url"),
+        accessUrl: str(o, "accessUrl"),
+        expiresAt: str(o, "expiresAt"),
+      };
+    },
+
+    /** Destructive: withdraws the preview's approval of its digest. Works on expired previews. */
+    async deletePreview(projectId: string, previewId: string, opts?: RequestOptions): Promise<void> {
+      const segment = projectSegment(projectId);
+      if (typeof previewId !== "string" || !PREVIEW_ID.test(previewId)) invalidArgument("previewId is malformed");
+      await json("DELETE", `/v1/projects/${segment}/previews/${encodeURIComponent(previewId)}`, undefined, opts);
+    },
+
+    /** Publishes the exact stored digest. `expectedCurrentDigest` is `null` for the first publish. */
+    async publish(
+      projectId: string,
+      digest: string,
+      expectedCurrentDigest: string | null,
+      opts?: RequestOptions,
+    ): Promise<ReleaseChange> {
+      const segment = projectSegment(projectId);
+      const body = { digest: digestArg(digest, "digest"), expectedCurrentDigest: nullableDigestArg(expectedCurrentDigest, "expectedCurrentDigest") };
+      return releaseChange((await json("POST", `/v1/projects/${segment}/publish`, body, opts)).json);
+    },
+
+    /** Destructive to the live site: repoints production to a previously published digest. */
+    async rollback(
+      projectId: string,
+      toDigest: string,
+      expectedCurrentDigest: string | null,
+      opts?: RequestOptions,
+    ): Promise<ReleaseChange> {
+      const segment = projectSegment(projectId);
+      const body = { toDigest: digestArg(toDigest, "toDigest"), expectedCurrentDigest: nullableDigestArg(expectedCurrentDigest, "expectedCurrentDigest") };
+      return releaseChange((await json("POST", `/v1/projects/${segment}/rollback`, body, opts)).json);
+    },
+
+    async listReleases(
+      projectId: string,
+      query: { readonly limit?: number; readonly beforeSeq?: number } = {},
+      opts?: RequestOptions,
+    ): Promise<ReleaseList> {
+      const segment = projectSegment(projectId);
+      const params = new URLSearchParams();
+      if (query.limit !== undefined) {
+        if (!Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > 500) invalidArgument("limit must be an integer from 1 to 500");
+        params.set("limit", String(query.limit));
+      }
+      if (query.beforeSeq !== undefined) {
+        if (!Number.isSafeInteger(query.beforeSeq) || query.beforeSeq < 1) invalidArgument("beforeSeq must be a positive integer");
+        params.set("beforeSeq", String(query.beforeSeq));
+      }
+      const suffix = params.size > 0 ? `?${params}` : "";
+      const o = rec((await send("GET", `/v1/projects/${segment}/releases${suffix}`, { timeoutMs: requestTimeoutMs, signal: opts?.signal })).json, "releases");
+      const current = o.current === null ? null : rec(o.current, "current");
+      if (!Array.isArray(o.history)) invalidResponse("history");
+      return {
+        current: current === null ? null : { digest: str(current, "digest"), seq: int(current, "seq"), at: str(current, "at") },
+        siteUrl: nullableStr(o, "siteUrl"),
+        history: (o.history as unknown[]).map((raw) => {
+          const h = rec(raw, "history entry");
+          const action = str(h, "action");
+          if (action !== "publish" && action !== "rollback") invalidResponse("action");
+          return {
+            seq: int(h, "seq"),
+            digest: str(h, "digest"),
+            action: action as "publish" | "rollback",
+            at: str(h, "at"),
+            previousDigest: nullableStr(h, "previousDigest"),
+          };
+        }),
+      };
+    },
+  };
+}
+
+function releaseChange(value: unknown): ReleaseChange {
+  const o = rec(value, "release");
+  return { digest: str(o, "digest"), seq: int(o, "seq"), changed: bool(o, "changed"), at: str(o, "at"), siteUrl: nullableStr(o, "siteUrl") };
+}

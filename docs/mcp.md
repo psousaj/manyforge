@@ -1,3 +1,135 @@
-# MCP interface (proposal)
+# MCP interface and SDK
 
-Tools: create_project, upload_source (bounded reference/upload flow), deploy_preview, get_deployment, get_job, get_logs, publish, rollback, add_domain, verify_domain, remove_domain, delete_preview, delete_project. Reuse REST/domain services and authorization; no alternate privileged execution path. Return structured IDs, URLs, status and errors. Scope destructive actions and protect live releases. Never accept arbitrary shell commands or host paths. Large artifacts should use bounded upload API rather than embedding binary in MCP messages. SDK and dashboard use same contracts.
+The static artifact-only mode ([ADR 0007](adr/0007-static-artifact-only-mode.md)) has two agent-side clients of the [REST API](api.md): a TypeScript SDK (`packages/sdk`, `@manyforge/sdk`) and a stdio MCP server (`packages/mcp`, `@manyforge/mcp`) built on it. Both run **on the agent's machine** and have no privileged path: they speak only the public `/v1` HTTP API with a bearer token, so every authorization, quota and artifact check is the server's. They never import the server, storage or gateway packages at runtime (the server package is a test-only dependency), and no local path is ever sent to the server. The MCP server's one local-path parameter, `directory`, is read on the agent's machine only and is confined by default (see [Host paths](#host-paths)).
+
+Customer exposure remains unapproved (ADR 0007). This is not a statement that the flow is safe to expose.
+
+## SDK
+
+```ts
+import { createClient } from "@manyforge/sdk";
+
+const forge = createClient({ baseUrl: "https://manage.example.net", token: process.env.MANYFORGE_TOKEN! });
+const project = await forge.createProject();                              // admin token
+const up = await forge.uploadArtifactFromDirectory(project.id, "./dist"); // { digest, created, fileCount, totalBytes }
+const preview = await forge.createPreview(project.id, up.digest, 3600);   // { previewId, url, accessUrl, expiresAt }
+await forge.publish(project.id, up.digest, null);                         // null: first publish
+```
+
+| Method | REST route |
+| --- | --- |
+| `createProject()` | `POST /v1/projects` (admin) |
+| `uploadArtifactFromDirectory(projectId, dir, limits?)` | `POST /v1/projects/:id/artifacts` |
+| `uploadArtifact(projectId, manifest, files, limits?)` | same; `files` is a `{path: bytes\|text}` record or `(entry) => AsyncIterable<Uint8Array>` |
+| `createPreview(projectId, digest, ttlSeconds)` | `POST /v1/projects/:id/previews` |
+| `deletePreview(projectId, previewId)` | `DELETE /v1/projects/:id/previews/:previewId` |
+| `publish(projectId, digest, expectedCurrentDigest)` | `POST /v1/projects/:id/publish` |
+| `rollback(projectId, toDigest, expectedCurrentDigest)` | `POST /v1/projects/:id/rollback` |
+| `listReleases(projectId, {limit?, beforeSeq?})` | `GET /v1/projects/:id/releases` |
+
+Every method also takes `{ signal }` as a last argument. `createClient` options: `baseUrl`, `token`, optional `fetch`, `requestTimeoutMs` (30 s) and `uploadTimeoutMs` (330 s).
+
+**Uploading a directory.** `uploadArtifactFromDirectory` walks a compiled Astro `dist/` on the local machine:
+
+- Only regular files are accepted. A symbolic link (including a dangling one or a symlinked root), FIFO, socket or device is refused (`symlink_refused`, `special_file_refused`) and nothing outside the directory is read. Empty directories carry no entry; hard links are regular files and are accepted.
+- Entry count, per-file size, total size and path length are bounded from `lstat` before any byte is hashed or sent (`too_many_entries`, `file_too_large`, `artifact_too_large`, `invalid_path`); paths are validated by the shared manifest validator (`invalid_manifest`, with the validator's code in `reason`). `limits` defaults to `DEFAULT_ARTIFACT_LIMITS`, the server's admission limits (5,000 files, 256 MiB, 64 MiB per file, 512-byte paths).
+- Files are hashed one at a time, then streamed as the single upload request body (wire format in `@manyforge/artifacts`, `upload-format.ts`, shared with the server). One file handle is open at a time while reading and the body is pulled lazily, so memory is one chunk (256 KiB), not the artifact. `dispose()` finishes the frame generator in a `finally`, so a response that arrives before the body is read (401, 429, 413) does not leave a file handle open.
+- The digest the server confirms must equal the locally computed one (`invalid_response` otherwise).
+- The `signal` option reaches the scan and the hashing loop (`aborted`) as well as the HTTP request.
+- Filesystem errors during the scan or read become `ManyForgeClientError` (`invalid_directory` while scanning, `file_changed` while reading) whose message carries only the errno code (for example `(ENOENT)`), never a host path.
+
+**What the scan does about races, and what it does not claim.** Node and Bun have no `openat`/`fdopendir`, so a path-based walk cannot be made race-free against a concurrent writer. The scan therefore fails closed on every inconsistency it can observe:
+
+- Each directory is opened with `O_DIRECTORY|O_NOFOLLOW`, its handle is held open while it is listed, and its device and inode must equal what `lstat` recorded, both when it is opened and again after the listing. A directory swapped for a symlink is refused; swapped for another directory it is `file_changed`.
+- Each file is opened with `O_NOFOLLOW` (and `O_NONBLOCK`); after opening, its device, inode and size must equal the scan and the real path of its parent must equal `<real root>/<relative dir>`, so a parent replaced by a symlink is caught even when it leads to a hard link of the same inode. The size is checked again after the last read.
+- The bytes are hashed again while they are sent; content that differs from the manifest errors the request body, which aborts the upload so nothing is published (and the server independently verifies every byte).
+
+Not claimed: a point-in-time snapshot of the tree; protection against a writer who keeps everything self-consistent (for example creating a hard link to a sensitive file inside the directory *before* the scan, which is simply a regular file with that content); or atomicity between the checks and the `read` (the checks are on the open handle's inode, which is what is read, but a parent swapped after the check is not re-examined). Treat the directory as owned by the agent and not writable by anyone hostile while an upload runs.
+
+**Errors.** All errors extend `ManyForgeError` and carry a stable `code`.
+
+- `ManyForgeApiError`: the server answered non-2xx. `code` is the API error code from [api.md](api.md) (`unauthorized`, `forbidden`, `project_not_found`, `artifact_not_found`, `stale_current`, `digest_not_publishable`, `artifact_too_large`, `too_many_uploads`, ...), plus `status`, `details` (for example `details.current` of `stale_current`) and `retryAfterSeconds`. A body that is not the documented error shape becomes `code: "unexpected_response"`.
+- `ManyForgeClientError`: a local failure (`invalid_config`, `invalid_argument`, `network_error`, `invalid_response`, `aborted`, and the directory codes above).
+
+The token is sent only in the `Authorization` header of requests to `baseUrl`; redirects are not followed; `baseUrl` must be `https:` unless the host is loopback; messages never contain the token or request data. The release calls keep the API's optimistic `expectedCurrentDigest` contract: pass `null` for the first publish.
+
+## MCP server
+
+`packages/mcp` is a stdio server using `@modelcontextprotocol/sdk` 1.32.2 (exact pin) and `zod` 4.6.7.
+
+| Variable | Meaning |
+| --- | --- |
+| `MANYFORGE_URL` | Required. Management API origin. |
+| `MANYFORGE_TOKEN` | Required. Admin token for `create_project`; a project token is enough for everything else. Never printed or returned. |
+| `MANYFORGE_UPLOAD_ROOT` | Optional absolute path. Upload `directory` arguments must resolve (symlinks resolved) inside it. **Default: the MCP process's working directory.** |
+| `MANYFORGE_UPLOAD_ROOT_UNRESTRICTED` | Optional, exactly `1`. The only way to lift the confinement; mutually exclusive with `MANYFORGE_UPLOAD_ROOT`. |
+
+Unknown `MANYFORGE_*` names are rejected; a missing or invalid setting exits 1 with a message that names variables only. The upload root is resolved (`realpath`) and validated at startup: it must exist, be a directory and not be `/`; otherwise the process exits 1 with `invalid upload root: ... (<errno>)`, which is reported separately from a problem with a requested directory. The root is re-validated on every upload; if it goes bad later the tool returns `kind: "config", code: "invalid_upload_root"`. Run it with `bun run packages/mcp/src/main.ts` from a checkout after `bun install` (no compiled or OCI distribution of the MCP server yet).
+
+### Host paths
+
+The MCP server never accepts a shell command, a URL, or a server-side path, and no local path is sent to the server (manifest paths are relative names inside the artifact). The only local path it takes is the `directory` argument of `upload_artifact` and `deploy_preview`, and that path is **confined by default**: its real path must lie inside `MANYFORGE_UPLOAD_ROOT`, or inside the MCP process's working directory when that variable is unset, so a prompt-injected agent cannot upload `~/.ssh` or `/etc`. Symlinked parents are resolved before the check, `..` cannot escape it, and the root may not be `/`. Running unconfined requires the explicit `MANYFORGE_UPLOAD_ROOT_UNRESTRICTED=1`. Because the working directory is the default, start the server from the project that holds the site (MCP clients normally do); do not start it from `$HOME` or `/` unless you set a narrower root.
+
+### Tools
+
+All inputs are validated with strict `zod` objects: unknown fields are rejected before the tool runs (the JSON schema has `additionalProperties: false`), and an invalid call returns `isError: true` without any request being made. Every success returns `structuredContent` matching the tool's output schema and the same JSON as text.
+
+| Tool | Input | Output | Notes |
+| --- | --- | --- | --- |
+| `create_project` | `include_project_token?` | `projectId`, `siteUrl`, `createdAt`, `projectToken?` | Admin token. The one-time project token is a secret and is returned only when asked for. |
+| `upload_artifact` | `project_id`, `directory` | `projectId`, `digest`, `created`, `fileCount`, `totalBytes` | Local directory the agent owns; nothing becomes public. |
+| `deploy_preview` | `project_id`, `directory`, `ttl_seconds?` (default 3600, max 604800) | upload fields plus `previewId`, `url`, `accessUrl`, `expiresAt` | `accessUrl` is a signed credential until `expiresAt`. If the upload succeeded but the preview failed, the error carries `completed.uploadedArtifact`. |
+| `get_releases` | `project_id`, `limit?`, `before_seq?` | `projectId`, `current`, `siteUrl`, `history[]` | Read-only. |
+| `publish` | `project_id`, `digest`, `expected_current_digest` (`null` for the first publish) | `projectId`, `digest`, `seq`, `changed`, `at`, `siteUrl` | Changes the live site; call only after the customer approved that digest's preview. Stale expectation fails with `stale_current`. |
+| `rollback` | `project_id`, `to_digest`, `expected_current_digest` | same as `publish` | **Destructive** (`destructiveHint: true`; description starts with `DESTRUCTIVE`): replaces what visitors see now. |
+| `delete_preview` | `project_id`, `preview_id` | `projectId`, `previewId`, `deleted` | **Destructive** and irreversible: the preview URL stops working and its approval of the digest is withdrawn. |
+
+`get_deployment`, `get_job`, `get_logs`, `add_domain`, `verify_domain`, `remove_domain`, `delete_project` and source uploads are not implemented (the API has no such routes; `POST /v1/projects/:id/sources` is `501`). There is no tool that accepts a shell command, a URL or a server-side path.
+
+**Errors.** A failed call has `isError: true` and the text `{"error": {"kind", "code", "message", ...}}`; there is deliberately no `structuredContent`, because MCP clients validate that field against the success schema. `kind` is `api` (`code` is the API code; also `status`, `details`, `retryAfterSeconds`), `client` (an SDK code such as `symlink_refused`, `invalid_directory`, `network_error`), `config` (`invalid_upload_root`) or `internal` (`internal_error`, fixed message).
+
+### Client configuration
+
+opencode (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "manyforge": {
+      "type": "local",
+      "command": ["bun", "run", "/abs/path/to/manyforge/packages/mcp/src/main.ts"],
+      "environment": {
+        "MANYFORGE_URL": "https://manage.example.net",
+        "MANYFORGE_TOKEN": "{env:MANYFORGE_TOKEN}",
+        "MANYFORGE_UPLOAD_ROOT": "/abs/path/to/the/site/project"
+      },
+      "enabled": true
+    }
+  }
+}
+```
+
+Claude Code (`.mcp.json`, or `claude mcp add manyforge --env ... -- bun run <path>`):
+
+```json
+{
+  "mcpServers": {
+    "manyforge": {
+      "command": "bun",
+      "args": ["run", "/abs/path/to/manyforge/packages/mcp/src/main.ts"],
+      "env": {
+        "MANYFORGE_URL": "https://manage.example.net",
+        "MANYFORGE_TOKEN": "${MANYFORGE_TOKEN}",
+        "MANYFORGE_UPLOAD_ROOT": "/abs/path/to/the/site/project"
+      }
+    }
+  }
+}
+```
+
+Omit `MANYFORGE_UPLOAD_ROOT` to confine uploads to the directory the client starts the server in. Keep the token in the environment, not in a committed config file.
+
+## Tests
+
+`packages/sdk/src/sdk.test.ts` runs the SDK against the in-process server from `@manyforge/server/test-support` in temp directories: the full journey, symlink/FIFO/limit refusals, scan races (a directory swapped for a symlink or another directory, a parent replaced by a symlink to a hard link of the same inode, a file changed or removed after the scan), typed errno-only filesystem errors, abort during the walk and the hashing loop, the `/proc/self/fd` observations (one open handle at a time; no leaked handle after a 429 or 401 that arrives before the body is read), error mapping, and one real `Bun.serve` round trip over HTTP. `packages/mcp/src/mcp.test.ts` drives the tools through the MCP SDK's in-memory transport with a client that validates output schemas (including strict inputs, upload-root confinement and root errors), and spawns the real stdio process (tool listing, default confinement to the working directory, an unusable root, missing configuration). None of this needs KVM or Docker, and none of it validates isolation, TLS or exposure.

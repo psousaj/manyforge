@@ -1,5 +1,6 @@
 export {
   ARTIFACT_MANIFEST_VERSION,
+  DEFAULT_ARTIFACT_LIMITS,
   ArtifactManifestError,
   parseArtifactManifest,
   verifyArtifactContent,
@@ -19,3 +20,10 @@ export type {
   ArtifactManifestErrorCode,
   ArtifactVerification,
 } from "./manifest";
+export {
+  ARTIFACT_UPLOAD_CONTENT_TYPE,
+  encodeArtifactUpload,
+  encodeUploadHead,
+  UPLOAD_HEADER_BYTES,
+  type EncodedUpload,
+} from "./upload-format";
