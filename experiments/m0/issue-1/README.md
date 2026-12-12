@@ -22,8 +22,10 @@ unshare --user --map-current-user --pid --fork --mount-proc --kill-child=SIGKILL
 Reason: pinned BoxLite 0.16.4 signals numeric PIDs (`src/boxlite/src/vmm/controller/shim.rs`,
 `graceful_stop` calls `libc::kill(pid, ..)`, force-remove path included). Outside a private PID namespace a
 reused PID could reach an unrelated host process. Inside it, only processes of this run exist for the SDK.
-No `sudo`, no sysctl/AppArmor/permission/firewall change is made for this. The existing scoped
-`setfacl` on `/dev/kvm` in the workflow (ephemeral hosted runner only) is unrelated and unchanged.
+No `sudo`, no sysctl/AppArmor/permission/firewall change is made by the launcher. Separately, the
+workflow applies a scoped `setfacl` entry for the runner user on `/dev/kvm` only on a disposable
+GitHub-hosted VM, only after the inside probe fails to open the device with `EACCES`/`EPERM`, and
+then retries once. Other probe failures fail closed.
 
 Preflight (exit **2**, no fallback, never runs on the host instead): the PID-namespace facts below, Linux x64,
 Bun == 1.4.5, SDK == 0.16.4, `/dev/kvm` openable `O_RDWR` by the current user. Namespace facts
@@ -46,9 +48,15 @@ The only automated runner is `.github/workflows/m0-kvm.yml` (manual `workflow_di
 `kvm` job, no environments/secrets): `gh workflow run m0-kvm.yml`. It was first dispatched on 2026-12-12 against
 commit `d92cd7d` on hosted `ubuntu-24.04`; the real-KVM preflight passed but the PID-namespace preflight failed
 closed, so both lifecycle steps were skipped ([run 49003053762](https://github.com/psousaj/manyforge/actions/runs/49003053762),
-job 150724140097, 10 s). The job now targets `ubuntu-22.04` for one next attempt, with identical guards and no host
-control change or relaxed isolation. Ubuntu 22.04 is a supported hosted label but is queued for deprecation
-(`actions/runner-images` issue #14254), not a product target. The next attempt has not run.
+job 150724140097, 10 s). A second dispatch ([run 49003806890](https://github.com/psousaj/manyforge/actions/runs/49003806890),
+job 150726518628) ran on hosted `ubuntu-22.04` (`20261207.385.1`, kernel `6.8.0-1073-azure`): the PID namespace
+was created (PID 1, uid map `1001→1001`, `CapEff=0`, namespace-local `/proc`), the outside KVM probe passed
+(API 12, `KVM_CREATE_VM`), and the frozen install passed, but the source lifecycle preflight inside the namespace
+failed `open(/dev/kvm)` with `EACCES` (node `0660`, `uid/gid 65534` as mapped) and exited 2. The compiled step
+was skipped; no SDK boot or lifecycle ran. The current revision probes KVM inside the same launcher (outside is
+diagnostic) and retries only an `EACCES`/`EPERM` open after a scoped runner-user ACL; other failures fail closed.
+Ubuntu 22.04 is a supported hosted label but is queued for deprecation (`actions/runner-images` issue #14254),
+not a product target. The third attempt has not started.
 
 Evidence report (what ran, what did not): [`docs/validation/m0-issue-1.md`](../../../docs/validation/m0-issue-1.md).
 Pinned upstream sources relied on (v0.16.4):
@@ -128,30 +136,39 @@ Result file: `out/kvm-lifecycle-compiled-result.json`, `"mode": "compiled"`. Not
 
 ### Status and limits
 
-**No VM phase has run and no complete PID namespace has been entered for this fixture.** The dev host
-has no usable KVM (prior WSL2 observation in the evidence report). The first workflow
-dispatch ([run 49003053762](https://github.com/psousaj/manyforge/actions/runs/49003053762), `ubuntu-24.04`) passed
-the real-KVM preflight (`/dev/kvm` open, `KVM_GET_API_VERSION=12`, `KVM_CREATE_VM` ok) but failed to create the
-unprivileged PID namespace: `unshare: write failed /proc/self/uid_map: Operation not permitted` (util-linux
-2.39.3). The step observed `kernel.apparmor_restrict_unprivileged_userns=1`,
+**No VM phase has run and no SDK lifecycle has run for this fixture.** The dev host has no
+usable KVM (prior WSL2 observation in the evidence report). The first workflow dispatch
+([run 49003053762](https://github.com/psousaj/manyforge/actions/runs/49003053762), `ubuntu-24.04`) passed the
+real-KVM preflight outside the namespace (`/dev/kvm` open, `KVM_GET_API_VERSION=12`, `KVM_CREATE_VM` ok) but
+failed to create the unprivileged PID namespace: `unshare: write failed /proc/self/uid_map: Operation not
+permitted` (util-linux 2.39.3). The step observed `kernel.apparmor_restrict_unprivileged_userns=1`,
 `kernel.unprivileged_userns_clone=1` and `user.max_user_namespaces=55554`; the run reports the permission failure
-and not a causal mechanism beyond it. Both lifecycle steps (source and compiled) were skipped. Static validation
-actually run locally (Bun 1.4.5, frozen lockfile, no microVM/namespace): `bun run typecheck` clean; `bun test src`
-46 pass / 0 fail (5 files; fabricated facts, in-memory channels, loopback responders);
-`bash -n scripts/pidns-launch.sh` ok; `actionlint` 1.7.12 on `.github/workflows/m0-kvm.yml` clean (shellcheck
-integration not available, so inline shell is not shellcheck-linted); `bun run build:kvm-compiled` compiles
-(23 modules, built only, not executed); repo root `bun run test` 102 pass and `bun run typecheck` clean.
+and not a causal mechanism beyond it. Both lifecycle steps (source and compiled) were skipped. A second dispatch
+([run 49003806890](https://github.com/psousaj/manyforge/actions/runs/49003806890), job 150726518628, `ubuntu-22.04`
+image `20261207.385.1`, kernel `6.8.0-1073-azure`) created the PID namespace (PID 1, uid map `1001→1001`,
+`CapEff=0`, namespace-local `/proc`), passed the outside KVM probe (API 12, `KVM_CREATE_VM`) and the frozen
+install, then failed the source lifecycle preflight inside the namespace at `open(/dev/kvm)` with `EACCES`
+(node `0660`, `uid/gid 65534` as mapped), exit 2. The compiled step was skipped; no SDK boot or lifecycle ran. A
+likely but unestablished explanation is a group-mapping issue: the device's host ownership/group is not mapped into
+the user namespace; the run did not inspect the host ownership, ACL or full group mapping.
 
-The next attempt uses `ubuntu-22.04`, with identical guards and no host control change or relaxed isolation.
-Empirical unknowns:
+Static validation actually run locally for the earlier revision (Bun 1.4.5, frozen lockfile, no
+microVM/namespace): `bun run typecheck` clean; `bun test src` 46 pass / 0 fail (5 files; fabricated facts,
+in-memory channels, loopback responders); `bash -n scripts/pidns-launch.sh` ok; `actionlint` 1.7.12 on
+`.github/workflows/m0-kvm.yml` clean (shellcheck integration not available, so inline shell is not
+shellcheck-linted); `bun run build:kvm-compiled` compiles (23 modules, built only, not executed); repo root
+`bun run test` 102 pass and `bun run typecheck` clean. For the current probe/ACL change, coordinator checks passed
+`actionlint` and the 13 static-contract tests; those tests read text only and are not KVM or hardware evidence.
 
-* whether the hosted runner image permits the unprivileged user+PID+mount namespace. On `ubuntu-24.04` (image
-  `ubuntu24` `20261129.29.1`) it did not: `unshare` failed at `uid_map` with `Operation not permitted` and the job
-  failed closed at `pidns:check`. Whether `ubuntu-22.04` permits it is the open question for the next attempt;
+The third attempt has not started. Empirical unknowns:
+
+* whether the hosted image lets the unprivileged namespace open `/dev/kvm`. On `ubuntu-24.04` (image `ubuntu24`
+  `20261129.29.1`) namespace creation failed at `uid_map`; on `ubuntu-22.04` (`20261207.385.1`) the namespace was
+  created but `open(/dev/kvm)` failed `EACCES` inside it. The current scoped-ACL retry has not been exercised;
   host controls are deliberately not edited and nothing falls back;
 * whether BoxLite 0.16.4's own jailer (it references bubblewrap/cgroup reaping, `jailer::reap_box`) and the
   libkrun shim work inside that nested unprivileged namespace, and whether `/dev/kvm` access (ACL) still works in
-  it. Not reached yet: the first run stopped at namespace creation;
+  it. Not reached yet: the second run stopped at the source preflight;
 * whether `readdir /proc` shows only helper processes the SDK is expected to have (anything else left after
   `remove` is, by design, a failure);
 * first-run assumptions: detached box survives creator exit, `box.info()` resolves the port on the started

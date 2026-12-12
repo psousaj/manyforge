@@ -1,23 +1,26 @@
 # M0 issue #1 — runtime probe validation
 
-Status: local preparation evidence recorded 2026-12-12 against HEAD `2585447`; the first GitHub
-Actions dispatch ran commit `d92cd7d` (`d92cd7da6ec1141fe72ebab63c7abcef1be8e753`) the same day.
-Issue #1 and the M0 gate remain open. In the current revision both lifecycle entries are gated on
-a private PID namespace; each phase child must also complete a bounded supervisor handshake
-before the SDK is imported. The first dispatch (run
-[49003053762](https://github.com/psousaj/manyforge/actions/runs/49003053762)) passed the real-KVM
-preflight on the hosted Ubuntu 24.04 x64 runner but failed to create the unprivileged PID
-namespace, so both lifecycle steps were skipped. No VM, SDK lifecycle or clean-host VM ran.
-Earlier WSL2 and Docker addon observations are retained at the end of this report as prior-probe
-history.
+Status: local preparation evidence was recorded 2026-12-12 against HEAD `2585447`. The first GitHub
+Actions dispatch ran commit `d92cd7d` (`d92cd7da6ec1141fe72ebab63c7abcef1be8e753`). The second
+dispatch ([run 49003806890](https://github.com/psousaj/manyforge/actions/runs/49003806890), job
+150726518628) ran on the GitHub-hosted Ubuntu 22.04 x64 image and got further: the unprivileged PID
+namespace was created, the outside KVM probe passed, and the frozen install passed, but the source
+lifecycle preflight then failed to open `/dev/kvm` inside the namespace with `EACCES` and exited 2.
+The compiled step was skipped; no SDK boot, VM or lifecycle ran. The current revision (HEAD
+`5ff2c01`) probes KVM inside the same launcher, treats the outside probe as diagnostic, and retries
+only an `EACCES`/`EPERM` open after a scoped runner-user ACL on the disposable runner. Issue #1 and
+the M0 gate remain open; the third dispatch has not started. In the current revision both lifecycle
+entries are gated on a private PID namespace; each phase child must also complete a bounded
+supervisor handshake before the SDK is imported. Earlier WSL2 and Docker addon observations are
+retained at the end of this report; the first dispatch remains recorded below.
 
 ## Scope
 
 - Fixture: `experiments/m0/issue-1` (diagnostic fixture, not production code).
 - Workflow: `.github/workflows/m0-kvm.yml` (manual-only).
-- Current baseline: HEAD `d92cd7d`, the commit the first dispatch ran. The local preparation
-  checks were recorded against the earlier HEAD `2585447`. The historical evidence below was
-  recorded before this revision and is not attributed to this baseline.
+- Current baseline: HEAD `5ff2c01`. The first dispatch ran `d92cd7d`; the second dispatch ran on
+  `ubuntu-22.04` (see below). Local preparation checks in the earlier table were recorded against
+  `2585447`. Historical evidence below is not attributed to the current baseline.
 - Pinned inputs: Bun 1.4.5 (linux-x64, glibc), `@boxlite-ai/boxlite` 0.16.4, guest
   `alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`
   (alpine 3.22.8 OCI index).
@@ -59,14 +62,19 @@ against a hostile same-UID actor who can read the private run directory or alter
 
 In `src/kvm-lifecycle.ts`, namespace problems are collected before the platform/arch/Bun/SDK
 checks and before the `/dev/kvm` open, so the current lifecycle preflight gates the namespace
-first. The workflow job, separately, runs its real-KVM Python preflight before its own namespace
-preflight and only then starts the lifecycle.
+first. The workflow runs its PID-namespace preflight before the KVM probe; the probe runs outside
+the namespace as diagnostics and inside the same unprivileged launcher as the authoritative check.
 
-## Current revision: local final preparation checks
+## Current revision: checks and earlier local preparation
 
-Run from `experiments/m0/issue-1`; `actionlint` runs from the repository root. These local
-static/unit/build checks used no PID namespace, microVM, KVM device or GitHub runner; the hosted
-dispatch is recorded below.
+Coordinator checks for the current probe/ACL change (HEAD `5ff2c01`) passed `actionlint` and the
+13 static-contract tests in `experiments/m0/issue-1/src/static-contract.test.ts`. Those tests read
+the launcher, workflow, package scripts and lifecycle source as text; they are not KVM, namespace
+or hardware evidence.
+
+These earlier local static/unit/build checks were run from `experiments/m0/issue-1` against the
+prior revision (`2585447`); `actionlint` ran from the repository root. They used no PID namespace,
+microVM, KVM device or GitHub runner; the hosted dispatches are recorded below.
 
 | Command | Result |
 |---|---|
@@ -83,22 +91,22 @@ must not contact its destination) prove only the logic; they create no namespace
 are not KVM or hardware evidence.
 
 `build:kvm-compiled` produces the binary that `bun run kvm:compiled` runs; it is a build
-prerequisite, not execution evidence. The compiled binary was not executed in this revision.
+prerequisite, not execution evidence. The compiled binary was not executed in either dispatch.
 
 Separately, at the repository root, `bun run typecheck` and `bun run test` (102 pass) passed
-earlier. They are not part of this fixture's final preparation and were not re-run for this
-report.
+earlier. They are not part of this fixture's preparation and were not re-run for this report.
 
-## Workflow status and first dispatch
+## Workflow status and dispatches
 
 `.github/workflows/m0-kvm.yml` is `workflow_dispatch` only, with `contents: read`, no environments
-or secrets and pinned action revisions. It has one `kvm` job on `ubuntu-22.04` for one next
-attempt (the first dispatch used `ubuntu-24.04`; see below) and:
+or secrets and pinned action revisions. It has one `kvm` job on `ubuntu-22.04` and:
 
 1. verifies the GitHub-hosted x64 runner and Bun 1.4.5;
-2. runs the real-KVM Python preflight (open `/dev/kvm`, `KVM_GET_API_VERSION` 12,
-   `KVM_CREATE_VM`), adding only a scoped `/dev/kvm` ACL for the runner user when needed;
-3. runs the unprivileged PID-namespace preflight (`bun run pidns:check`);
+2. runs the unprivileged PID-namespace preflight (`bun run pidns:check`);
+3. runs the KVM Python probe (open `/dev/kvm`, `KVM_GET_API_VERSION` 12, `KVM_CREATE_VM`) outside
+   the namespace as diagnostics and inside the same `scripts/pidns-launch.sh` as the authoritative
+   check; a scoped `/dev/kvm` ACL for the runner user is added only after an inside
+   `EACCES`/`EPERM` on a GitHub-hosted runner, then the inside probe is retried once;
 4. installs the fixture with the frozen lockfile;
 5. runs the source lifecycle (`bun run kvm`);
 6. builds the compiled lifecycle, copies it into a fresh private directory with no `node_modules`
@@ -110,9 +118,9 @@ It used the GitHub-hosted Ubuntu 24.04 x64 image (`ImageOS=ubuntu24`,
 `ImageVersion=20261129.29.1`) with Bun 1.4.5.
 
 - The toolchain step passed: the runner reported `github-hosted`, `X64` and Bun 1.4.5.
-- The real-KVM preflight passed on the runner: `/dev/kvm` opened read-write,
-  `KVM_GET_API_VERSION` returned 12, and `KVM_CREATE_VM` succeeded. This is real-KVM evidence
-  for the workflow preflight only, not for the SDK lifecycle.
+- The then-current real-KVM preflight passed on the runner, outside the namespace: `/dev/kvm`
+  opened read-write, `KVM_GET_API_VERSION` returned 12, and `KVM_CREATE_VM` succeeded. This is
+  real-KVM evidence for that preflight only, not for the SDK lifecycle.
 - The PID-namespace step failed while creating the unprivileged namespace: `unshare: write
   failed /proc/self/uid_map: Operation not permitted` (util-linux 2.39.3). The step also observed
   `kernel.apparmor_restrict_unprivileged_userns=1`,
@@ -122,11 +130,37 @@ It used the GitHub-hosted Ubuntu 24.04 x64 image (`ImageOS=ubuntu24`,
   occurred.
 
 The job failed closed at the PID-namespace step: nothing relaxed isolation, and no sysctl or
-AppArmor change was made to enable the namespace. The next attempt moves the job to
-`ubuntu-22.04` with identical guards, no host control change and no relaxed isolation, to test
-whether that image permits the unprivileged namespace. Ubuntu 22.04 is a supported hosted label
-but is queued for deprecation (`actions/runner-images` issue #14254); it is not a product target,
-and the workflow does not assume the next attempt will pass. The next attempt has not run.
+AppArmor change was made to enable the namespace.
+
+The second dispatch ran on the GitHub-hosted Ubuntu 22.04 x64 image (`20261207.385.1`, kernel
+`6.8.0-1073-azure`):
+<https://github.com/psousaj/manyforge/actions/runs/49003806890> (job 150726518628).
+
+- The PID-namespace preflight passed: the supervisor ran as PID 1, the uid map was `1001 -> 1001`,
+  `CapEff` was 0, and `/proc` was namespace-local.
+- The outside KVM probe passed: `/dev/kvm` opened, `KVM_GET_API_VERSION` returned 12, and
+  `KVM_CREATE_VM` succeeded.
+- The frozen install passed (`bun install --frozen-lockfile --ignore-scripts`).
+- The source lifecycle (`bun run kvm`) then failed its own preflight inside the namespace:
+  `open(/dev/kvm, O_RDWR)` returned `EACCES`; the lifecycle recorded the node as mode `0660`,
+  `uid/gid 65534` as the mapping shows it, and exited 2.
+- The compiled lifecycle step was skipped. No SDK boot, VM or lifecycle occurred.
+
+The likely explanation for the inside `EACCES` is a group-mapping issue: the device's host
+ownership/group is not mapped into the unprivileged user namespace, so a group permission that
+applies on the host does not apply to the mapped user; the node appearing as `uid/gid 65534` is
+consistent with unmapped ownership. This is a hypothesis, not an established cause: the run did not inspect the host
+ownership, ACL or the complete group mapping. No sysctl, AppArmor, `chmod` or other host-policy
+change is made. The only permission change is the scoped, disposable-runner ACL in the KVM
+preflight, applied only after an inside permission failure.
+
+The current revision (HEAD `5ff2c01`) makes the inside probe authoritative and keeps the outside
+probe as diagnostics: an outside permission failure is tolerated, any other outside failure fails
+closed, and the inside probe must pass. The job adds the named runner-user ACL only when the
+inside open fails with `EACCES`/`EPERM`, then retries once; a failure at ioctl, `KVM_CREATE_VM` or
+the namespace launcher is never treated as a permission retry. Ubuntu 22.04 is a supported hosted
+label but is queued for deprecation (`actions/runner-images` issue #14254); it is not a product
+target. The third dispatch has not started.
 
 Unit tests are local only; the workflow has no unit-test step. The isolated compiled directory
 avoids fixture `node_modules` ancestry, but the runner still has Bun and Node installed. That is
@@ -142,10 +176,15 @@ gh run watch <run-id>
 
 ## Limits and open items
 
-- One GitHub Actions run was made, but it stopped at the PID-namespace preflight: no PID
-  namespace was created, no VM phase ran and no clean-host VM was used. The lifecycle evidence is
-  limited to the failed preflight plus the local static/unit/build checks above and the code they
-  inspect. The next attempt on `ubuntu-22.04` has not run.
+- Two GitHub Actions runs were made. The first stopped at PID-namespace creation on
+  `ubuntu-24.04`; the second created the namespace on `ubuntu-22.04` but stopped at the source
+  lifecycle's `/dev/kvm` open inside it (`EACCES`, exit 2), so no SDK lifecycle, VM phase or
+  clean-host VM ran. The lifecycle evidence is limited to the passed namespace and outside-KVM
+  preflights, the failed inside open, the earlier local static/unit/build checks and the code
+  they inspect. The third attempt has not started.
+- KVM access inside the unprivileged namespace is unproven. The second run opened `/dev/kvm`
+  outside the namespace but got `EACCES` inside it; the current scoped-ACL retry has not been
+  exercised.
 - Source and compiled modes are designed to run as PID 1 of a private, unprivileged PID namespace
   with no `sudo` or sysctl change. The launcher records the outer namespace and the supervisor
   requires a different one; nothing changes the host namespace. The private namespace has a
@@ -296,5 +335,7 @@ an executable tmpfs because Bun extracts the embedded `.node` there.
   revision)
 - Workflow: `.github/workflows/m0-kvm.yml`
 - First GitHub Actions dispatch: <https://github.com/psousaj/manyforge/actions/runs/49003053762>
-  (job 150724140097, commit `d92cd7d`)
+  (job 150724140097, commit `d92cd7d`, `ubuntu-24.04`)
+- Second GitHub Actions dispatch: <https://github.com/psousaj/manyforge/actions/runs/49003806890>
+  (job 150726518628, `ubuntu-22.04`)
 - This report: `docs/validation/m0-issue-1.md`

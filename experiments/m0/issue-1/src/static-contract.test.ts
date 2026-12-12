@@ -47,6 +47,58 @@ describe("workflow", () => {
     expect(workflowCode).not.toMatch(/sysctl|apparmor_parser|aa-teardown|chmod 0?666|echo [^\n]*> \/proc\/sys/);
   });
 
+  test("the KVM preflight follows the PID-namespace gate and probes inside the same unprivileged launcher", () => {
+    const stepAt = (needle: string): number => workflow.indexOf(`- name: ${needle}`);
+    const facts = stepAt("Record environment and verify toolchain");
+    const gate = stepAt("Unprivileged PID-namespace preflight");
+    const preflight = stepAt("KVM preflight");
+    const install = stepAt("Install experiment dependencies");
+    expect(facts).toBeGreaterThan(-1);
+    expect(facts).toBeLessThan(gate);
+    expect(gate).toBeLessThan(preflight);
+    expect(preflight).toBeLessThan(install);
+    expect(workflow.match(/- name: KVM preflight/g)?.length).toBe(1);
+    const step = workflow.slice(preflight, install);
+    expect(step).toContain("working-directory: experiments/m0/issue-1");
+    expect(step).toContain('python3 "${probe}" outside');
+    expect(step).toContain('bash scripts/pidns-launch.sh python3 "${probe}" inside');
+    expect(stripComments(step)).not.toContain("unshare"); // only the shared launcher creates the namespace
+  });
+
+  test("probe exits 3 only for EACCES/EPERM from open and fails closed otherwise", () => {
+    const step = workflow.slice(workflow.indexOf("- name: KVM preflight"), workflow.indexOf("- name: Install experiment dependencies"));
+    expect(step).toContain("sys.exit(3 if e.errno in (errno.EACCES, errno.EPERM) else 2)");
+    expect(step.match(/sys\.exit\(3/g)?.length).toBe(1);
+    expect(step).toContain("os.O_RDWR | os.O_CLOEXEC");
+    expect(step).toContain("KVM_GET_API_VERSION = 0xAE00");
+    expect(step).toContain("KVM_CREATE_VM = 0xAE01");
+    expect(step).toContain("sys.exit(4)");
+    expect(step).toContain("sys.exit(5)");
+    expect(step).toContain("kvm_probe[{ctx}]"); // outside/inside distinguishable
+    expect(step).toContain("[ -c /dev/kvm ]");
+    expect(step).toContain('if [ "${rc_out}" -ne 0 ] && [ "${rc_out}" -ne 3 ]');
+    expect(step).toContain('if [ "${rc}" -ne 0 ]; then');
+    expect(step).toContain("No host fallback.");
+  });
+
+  test("the scoped ACL is applied only after a permission failure INSIDE, for the runner user, then retried once", () => {
+    const step = workflow.slice(workflow.indexOf("- name: KVM preflight"), workflow.indexOf("- name: Install experiment dependencies"));
+    expect(step.match(/setfacl -m/g)?.length).toBe(1);
+    const acl = step.indexOf("sudo setfacl");
+    const firstInside = step.indexOf("run_inside || rc=$?");
+    const guard = step.indexOf('if [ "${rc}" -eq 3 ]');
+    expect(firstInside).toBeGreaterThan(-1);
+    expect(firstInside).toBeLessThan(guard);
+    expect(guard).toBeLessThan(acl);
+    const guardText = step.slice(guard, acl);
+    expect(guardText).toContain('"${RUNNER_ENVIRONMENT:-}" = "github-hosted"');
+    expect(guardText).toContain("kvm_probe\\[inside\\]: open\\(/dev/kvm\\) failed: errno=(1|13) ");
+    expect(guardText).toContain('runner_user="$(id -un)"');
+    expect(guardText).toContain('[ "$(id -u)" -ne 0 ]');
+    expect(step.slice(acl).match(/run_inside \|\| rc=\$\?/g)?.length).toBe(1); // retried exactly once
+    expect(stripComments(step)).not.toMatch(/chmod|chown|usermod|setfacl -R|setfacl -m "(g|o|m):|apparmor|sysctl/);
+  });
+
   test("the Actions workflow stays KVM-only: no standalone unit-test or typecheck step", () => {
     expect(workflowCode).not.toMatch(/bun run test|bun test|bun run typecheck/);
   });
