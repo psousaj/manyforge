@@ -14,7 +14,7 @@ Milestone identifiers below are planning groups, not release promises. Native Gi
 | M7 | Optimization | Quotas, garbage collection, scale-to-zero |
 | M8 | Optional backend services | Database and object storage provisioning only when justified |
 
-M0 precedes production runtime implementation. Threat model and security invariants apply throughout; quotas, authorization and essential cleanup are mandatory before public exposure, not deferred to M7. Validate a single-node static vertical slice first. No distributed scheduler, Kubernetes or general-purpose BaaS in MVP.
+M0 precedes production runtime implementation. Threat model and security invariants apply throughout; quotas, authorization and essential cleanup are mandatory before public exposure, not deferred to M7. Validate a single-node static vertical slice first. No distributed scheduler or Kubernetes in MVP. Project Auth and Data (ADR 0008) are pulled forward from #20 by owner decision; other backend services stay demand-driven.
 
 ## Execution queue and dependency map
 
@@ -51,7 +51,7 @@ GitHub `blocked_by` links add no constraints to this map; the issue bodies are t
 | #17 | M6 | #6, #10, #16 | Backup/restore and migration over durable state and both distribution modes |
 | #18 | M7 | M0 #3 baselines; #10 retention | Advanced quotas and garbage collection extending baseline limits; runtime quota work follows #14 |
 | #19 | M7 | #14 | On-demand activation and scale-to-zero on the dynamic lifecycle; coordinate with #18 for quotas and health gates |
-| #20 | M8 | Measured demand only | Evaluate optional database/storage services when demand warrants; not a committed deliverable |
+| #20 | M8 | Auth/Data: after #11–#12 (ADR 0008); object storage: measured demand only | ManyForge Auth then Data are committed per ADR 0008; object storage stays an evaluation |
 
 For M4–M8 these edges are guidance, not a freeze: discovery and design may run earlier, but implementation that mutates shared state or depends on unvalidated runtime behavior waits for its prerequisite. Baseline resource limits, authorization and cleanup remain mandatory before any public exposure regardless of #18's advanced quota work. M8/#20 is an evaluation trigger, not a committed release.
 

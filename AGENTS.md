@@ -16,7 +16,7 @@ Estimates assume AI-assisted development and approximately 3–4 hours/day of hu
 - v0.2.0 (days 12–20): Astro SSR and Elysia dynamic hosting, health-gated routing, environment/secrets and logs.
 - v0.3.0 (days 25–40): first-customer production candidate, domain ownership verification, TLS, essential isolation/security, operational recovery, native/OCI installation and tested backup/restore. Target first safely hosted customer within approximately one month, subject to acceptance evidence.
 - v0.4.0 (days 35–50): on-demand activation, scale-to-zero, advanced quotas and resource optimization.
-- v0.5.0 (days 45–60): optional database/storage provisioning, only when justified by actual demand.
+- v0.5.0 (days 45–60): optional object storage provisioning, only when justified by actual demand. Project auth and database (ManyForge Auth and Data) were pulled forward by the owner; see docs/adr/0008-project-auth-and-data-baas.md.
 
 See ROADMAP.md and GitHub issues for work breakdown. Do not wait for the full platform to deliver the static vertical slice. Do not claim production readiness from a version number or schedule alone.
 
@@ -28,7 +28,7 @@ See ROADMAP.md and GitHub issues for work breakdown. Do not wait for the full pl
 - Single-node, agent-first, artifact-first, immutable deployments. Publishing must not rebuild an approved artifact.
 - Native Linux and Docker OCI distribution. Docker packages ManyForge; it is not the tenant execution runtime. No Docker socket, blanket privileged mode, Kubernetes, Coolify or Dokploy.
 - No alternative Node/CLI/REST runtime adapters unless reproducible blockers justify a superseding ADR. Node may be used as a diagnostic baseline only. Caddy, BoxLite shim and native assets may be distributed alongside the compiled executable.
-- Scale-to-zero and general-purpose backend services are deferred; mandatory safety controls are not.
+- Scale-to-zero and general-purpose backend services are deferred, except the project Auth and Data BaaS accepted in ADR 0008; mandatory safety controls are not.
 
 ## Development workflow
 

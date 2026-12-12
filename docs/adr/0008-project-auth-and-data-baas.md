@@ -17,3 +17,8 @@ ManyForge offers a built-in backend-as-a-service to hosted projects. A project p
 
 ## Order
 MCP/SDK (#12), then ManyForge Auth, then ManyForge Data. None is exposed to customers until the owner approves exposure under ADR 0007's gates.
+
+## Owner decisions for Auth v1
+- Email/password ships without email verification or password reset in v1; email delivery will use Resend and is added next. Until then sign-up can reveal whether an email is registered.
+- Preview and production share the project's user store; sessions stay separate because cookies are host-only.
+- The auth and data services are platform code; they run no tenant code, so ADR 0007's ban on tenant dynamic workloads is unaffected. Customer exposure still follows ADR 0007's gates, and requires a configured trusted proxy list so rate limits see real client IPs.
