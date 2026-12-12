@@ -100,6 +100,34 @@ export const preparationJobs = sqliteTable("preparation_jobs", {
   cancelledWhileLeased: integer("cancelled_while_leased").notNull(),
 });
 
+export const RELEASE_ACTIONS = ["publish", "rollback"] as const;
+
+/** Append-only per-project release log; (project_id, seq) is the order. Times are epoch milliseconds. */
+export const releaseHistory = sqliteTable(
+  "release_history",
+  {
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
+    seq: integer("seq").notNull(),
+    digest: text("digest").notNull(),
+    action: text("action", { enum: RELEASE_ACTIONS }).notNull(),
+    at: integer("at").notNull(),
+    previousDigest: text("previous_digest"),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.seq] })],
+);
+
+/** The single live release per project; always equals the latest `release_history` row. */
+export const productionPointers = sqliteTable("production_pointers", {
+  projectId: text("project_id")
+    .primaryKey()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  digest: text("digest").notNull(),
+  historySeq: integer("history_seq").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 /** Preview id -> stored artifact. Only the SHA-256 of the opaque id is stored. Times are epoch milliseconds. */
 export const previews = sqliteTable("previews", {
   idHash: text("id_hash").primaryKey(),

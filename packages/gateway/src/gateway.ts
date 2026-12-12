@@ -18,18 +18,17 @@
  * - No TLS, listener, or Caddy here; the cookie is `Secure` and assumes TLS termination in front.
  * - Range requests are not implemented (full-body responses only).
  */
-import { lstat } from "node:fs/promises";
-import type { ArtifactDescriptor, ArtifactEntry, ArtifactStore } from "@manyforge/artifacts";
+import type { ArtifactStore } from "@manyforge/artifacts";
 import type { PreviewStore } from "@manyforge/storage";
 import { assertSecret, signAccess, verifyAccess } from "./access";
 import { assertManagementHostSeparate, normalizeBaseDomain, parsePreviewHost } from "./host";
-import { parseServePath, resolveEntry, splitRequestTarget } from "./path";
+import { parseServePath, splitRequestTarget } from "./path";
+import { bare, createDescriptorCache, serveArtifactPath, type ServePolicy } from "./serve";
+
+export { CACHE_MAX_ARTIFACTS, CACHE_MAX_ENTRIES } from "./serve";
 
 export const TOKEN_PARAM = "mf_token";
 export const COOKIE_NAME = "__Host-mf_preview";
-/** The descriptor cache holds at most this many artifacts and this many manifest entries in total. */
-export const CACHE_MAX_ARTIFACTS = 64;
-export const CACHE_MAX_ENTRIES = 20_000;
 
 export type PreviewGatewayOptions = {
   /** e.g. `example.com`; previews are served at `<id>.preview.example.com`. */
@@ -49,58 +48,11 @@ export type PreviewGatewayOptions = {
 
 export type PreviewGateway = { readonly fetch: (request: Request) => Promise<Response> };
 
-type Loaded = {
-  readonly descriptor: ArtifactDescriptor;
-  readonly entries: ReadonlyMap<string, ArtifactEntry>;
-  /** Drops this exact cache slot, and only if it is still the one cached for its key. */
-  readonly evict: () => void;
+const PREVIEW_POLICY: ServePolicy = {
+  immutableCacheControl: "private, max-age=31536000, immutable",
+  revalidateCacheControl: "private, no-cache",
+  robotsTag: "noindex",
 };
-type Slot = { promise: Promise<Loaded | undefined>; weight: number };
-
-const CONTENT_TYPES: Readonly<Record<string, string>> = {
-  html: "text/html; charset=utf-8",
-  htm: "text/html; charset=utf-8",
-  css: "text/css; charset=utf-8",
-  js: "text/javascript; charset=utf-8",
-  mjs: "text/javascript; charset=utf-8",
-  json: "application/json",
-  map: "application/json",
-  webmanifest: "application/manifest+json",
-  txt: "text/plain; charset=utf-8",
-  xml: "application/xml",
-  svg: "image/svg+xml",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  avif: "image/avif",
-  ico: "image/x-icon",
-  woff: "font/woff",
-  woff2: "font/woff2",
-  ttf: "font/ttf",
-  otf: "font/otf",
-  mp4: "video/mp4",
-  webm: "video/webm",
-  mp3: "audio/mpeg",
-  pdf: "application/pdf",
-  wasm: "application/wasm",
-};
-
-function contentType(path: string): string {
-  const name = path.slice(path.lastIndexOf("/") + 1);
-  const dot = name.lastIndexOf(".");
-  const extension = dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
-  return Object.hasOwn(CONTENT_TYPES, extension) ? (CONTENT_TYPES[extension] as string) : "application/octet-stream";
-}
-
-/** Body-less response with no detail about why. */
-function bare(status: number, extra?: Record<string, string>): Response {
-  return new Response(null, {
-    status,
-    headers: { "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", ...extra },
-  });
-}
 
 function cookieValues(header: string | null, name: string): string[] {
   if (!header) return [];
@@ -112,99 +64,13 @@ function cookieValues(header: string | null, name: string): string[] {
   return values;
 }
 
-function etagMatches(header: string | null, etag: string): boolean {
-  if (!header) return false;
-  if (header.trim() === "*") return true;
-  return header.split(",").some((candidate) => candidate.trim().replace(/^W\//, "") === etag);
-}
-
 export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGateway {
   const baseDomain = normalizeBaseDomain(options.baseDomain);
   const secret = assertSecret(options.secret);
   if (options.managementHost !== undefined) assertManagementHostSeparate(options.managementHost, baseDomain);
   const { previews, artifacts } = options;
   const now = options.now ?? Date.now;
-  const cache = new Map<string, Slot>();
-
-  function evictIfCurrent(key: string, slot: Slot): void {
-    if (cache.get(key) === slot) cache.delete(key);
-  }
-
-  /** Oldest-first eviction until both the artifact count and total manifest entries fit. */
-  function enforceCacheBounds(): void {
-    for (;;) {
-      let weight = 0;
-      for (const slot of cache.values()) weight += slot.weight;
-      if (cache.size <= CACHE_MAX_ARTIFACTS && weight <= CACHE_MAX_ENTRIES) return;
-      cache.delete(cache.keys().next().value as string);
-    }
-  }
-
-  function load(projectId: string, digest: string): Promise<Loaded | undefined> {
-    const key = `${projectId}/${digest}`;
-    const cached = cache.get(key);
-    if (cached) return cached.promise;
-    const slot: Slot = { promise: undefined as never, weight: 0 };
-    slot.promise = artifacts.lookup(projectId, digest).then(
-      (descriptor) => {
-        if (!descriptor) {
-          evictIfCurrent(key, slot); // do not pin a miss
-          return undefined;
-        }
-        slot.weight = descriptor.manifest.entries.length;
-        enforceCacheBounds();
-        return {
-          descriptor,
-          entries: new Map(descriptor.manifest.entries.map((entry) => [entry.path, entry])),
-          evict: () => evictIfCurrent(key, slot),
-        };
-      },
-      (error: unknown) => {
-        evictIfCurrent(key, slot);
-        throw error;
-      },
-    );
-    cache.set(key, slot);
-    enforceCacheBounds();
-    return slot.promise;
-  }
-
-  async function serveEntry(
-    loaded: Loaded,
-    entry: ArtifactEntry,
-    status: 200 | 404,
-    request: Request,
-  ): Promise<Response> {
-    const { descriptor } = loaded;
-    const file = `${descriptor.serveDirectory}/${entry.path}`;
-    const stat = await lstat(file).catch(() => undefined);
-    if (!stat?.isFile() || stat.size !== entry.size) {
-      loaded.evict();
-      return bare(500);
-    }
-    const etag = `"${entry.sha256}"`;
-    const headers: Record<string, string> = {
-      "Content-Type": contentType(entry.path),
-      "X-Content-Type-Options": "nosniff",
-      "X-Robots-Tag": "noindex",
-    };
-    if (status === 200) {
-      headers["ETag"] = etag;
-      headers["Cache-Control"] = entry.path.startsWith("_astro/")
-        ? "private, max-age=31536000, immutable"
-        : "private, no-cache";
-      if (etagMatches(request.headers.get("if-none-match"), etag)) {
-        const { "Content-Type": _omitted, ...notModified } = headers;
-        return new Response(null, { status: 304, headers: notModified });
-      }
-    } else {
-      headers["Cache-Control"] = "no-store";
-    }
-    if (request.method === "HEAD") {
-      return new Response(null, { status, headers: { ...headers, "Content-Length": String(entry.size) } });
-    }
-    return new Response(Bun.file(file), { status, headers });
-  }
+  const { load } = createDescriptorCache(artifacts);
 
   async function handle(request: Request): Promise<Response> {
     const target = splitRequestTarget(request.url);
@@ -247,10 +113,7 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
 
     const loaded = await load(preview.projectId, preview.digest);
     if (!loaded) return bare(404);
-    const entry = resolveEntry(loaded.entries, path);
-    if (entry) return serveEntry(loaded, entry, 200, request);
-    const notFound = loaded.entries.get("404.html");
-    return notFound ? serveEntry(loaded, notFound, 404, request) : bare(404);
+    return serveArtifactPath(loaded, path, request, PREVIEW_POLICY);
   }
 
   return {

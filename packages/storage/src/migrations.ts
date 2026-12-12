@@ -190,6 +190,127 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0003_releases",
+    sql: `
+CREATE TABLE release_history (
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  action TEXT NOT NULL CHECK (action IN ('publish', 'rollback')),
+  at INTEGER NOT NULL CHECK (at >= 0),
+  previous_digest TEXT CHECK (
+    previous_digest IS NULL
+    OR (length(previous_digest) = 64 AND previous_digest NOT GLOB '*[^0-9a-f]*')
+  ),
+  PRIMARY KEY (project_id, seq),
+  UNIQUE (project_id, seq, digest),
+  CHECK (previous_digest IS NULL OR previous_digest <> digest),
+  CHECK (action = 'publish' OR previous_digest IS NOT NULL)
+) STRICT;
+
+CREATE INDEX release_history_digest ON release_history (project_id, digest);
+
+CREATE TRIGGER release_history_no_replace
+BEFORE INSERT ON release_history
+WHEN EXISTS (
+  SELECT 1 FROM release_history WHERE project_id = NEW.project_id AND seq = NEW.seq
+)
+BEGIN
+  SELECT RAISE(ABORT, 'release_history is append-only');
+END;
+
+CREATE TRIGGER release_history_chain
+BEFORE INSERT ON release_history
+WHEN NEW.seq <> COALESCE(
+    (SELECT max(seq) FROM release_history WHERE project_id = NEW.project_id), 0
+  ) + 1
+  OR NEW.previous_digest IS NOT (
+    SELECT digest FROM release_history WHERE project_id = NEW.project_id AND seq = NEW.seq - 1
+  )
+  OR (
+    NEW.action = 'rollback'
+    AND NOT EXISTS (
+      SELECT 1 FROM release_history WHERE project_id = NEW.project_id AND digest = NEW.digest
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'release_history: entry does not continue the project chain');
+END;
+
+CREATE TRIGGER release_history_no_update
+BEFORE UPDATE ON release_history
+BEGIN
+  SELECT RAISE(ABORT, 'release_history is append-only');
+END;
+
+CREATE TRIGGER release_history_no_delete
+BEFORE DELETE ON release_history
+BEGIN
+  SELECT RAISE(ABORT, 'release_history is append-only');
+END;
+
+CREATE TABLE production_pointers (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  digest TEXT NOT NULL,
+  history_seq INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+  FOREIGN KEY (project_id, history_seq, digest)
+    REFERENCES release_history (project_id, seq, digest) ON DELETE RESTRICT
+) STRICT;
+
+CREATE TRIGGER production_pointers_no_replace
+BEFORE INSERT ON production_pointers
+WHEN EXISTS (SELECT 1 FROM production_pointers WHERE project_id = NEW.project_id)
+BEGIN
+  SELECT RAISE(ABORT, 'production_pointers: an existing pointer moves only with release_history');
+END;
+
+CREATE TRIGGER production_pointers_guard_insert
+BEFORE INSERT ON production_pointers
+WHEN NEW.history_seq <> COALESCE(
+  (SELECT max(seq) FROM release_history WHERE project_id = NEW.project_id), 0
+)
+BEGIN
+  SELECT RAISE(ABORT, 'production_pointers: the pointer must equal the latest release_history row');
+END;
+
+CREATE TRIGGER production_pointers_no_delete
+BEFORE DELETE ON production_pointers
+BEGIN
+  SELECT RAISE(ABORT, 'production_pointers rows are never deleted');
+END;
+
+CREATE TRIGGER production_pointers_guard_update
+BEFORE UPDATE ON production_pointers
+WHEN NEW.project_id <> OLD.project_id
+  OR NEW.history_seq <= OLD.history_seq
+  OR NEW.history_seq <> COALESCE(
+    (SELECT max(seq) FROM release_history WHERE project_id = NEW.project_id), 0
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'production_pointers: the pointer must equal the latest release_history row');
+END;
+
+-- The pointer is derived from the history: appending a row is the only way to move it.
+CREATE TRIGGER release_history_create_pointer
+AFTER INSERT ON release_history
+WHEN NOT EXISTS (SELECT 1 FROM production_pointers WHERE project_id = NEW.project_id)
+BEGIN
+  INSERT INTO production_pointers (project_id, digest, history_seq, updated_at)
+  VALUES (NEW.project_id, NEW.digest, NEW.seq, NEW.at);
+END;
+
+CREATE TRIGGER release_history_move_pointer
+AFTER INSERT ON release_history
+WHEN EXISTS (SELECT 1 FROM production_pointers WHERE project_id = NEW.project_id)
+BEGIN
+  UPDATE production_pointers
+  SET digest = NEW.digest, history_seq = NEW.seq, updated_at = NEW.at
+  WHERE project_id = NEW.project_id;
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

@@ -1,6 +1,6 @@
 # Deployment lifecycle
 
-`packages/domain` implements the deployment-preparation state machine and `packages/storage` persists its state, plus a durable preparation job per deployment, in local SQLite. The foundation ends at preparation and durable job records; job execution by a runner, public preview exposure, publish, rollback and deletion are not implemented. This page records the implemented foundation; the remaining lifecycle is planned in [Requirements](requirements.md) and [Roadmap](../ROADMAP.md).
+`packages/domain` implements the deployment-preparation state machine and `packages/storage` persists its state, plus a durable preparation job per deployment, in local SQLite. The foundation covers preparation, durable job records, the production pointer with release history, and request-handling cores for previews and production sites; job execution by a runner, listeners, public exposure, deletion and garbage collection are not implemented. This page records the implemented foundation; the remaining lifecycle is planned in [Requirements](requirements.md) and [Roadmap](../ROADMAP.md).
 
 ## Preparation state machine
 
@@ -40,6 +40,8 @@ Migrations are explicit ordered SQL with SHA-256 checksums recorded in `schema_m
 - `deployment_transitions`: `deployment_id`, `seq` (1-based), `from_status`, `to_status`, `event`, `at`; primary key `(deployment_id, seq)`; triggers reject `INSERT OR REPLACE`, `UPDATE` and `DELETE`.
 - `preparation_jobs`: `seq` (autoincrement, FIFO order), `deployment_id` (unique, foreign key to `deployments`, restricted delete), `state` (`queued`, `leased`, `succeeded`, `failed` or `cancelled`), `enqueued_at`, `attempts`, `lease_token` (`mf1.<seq>.<attempts>.<nonce>`), `leased_at`, `lease_expires_at`, `finished_at`, `failure_reason`, `cancelled_while_leased`; checks mirror the lease, terminal, token and bound invariants below, partial indexes order queued rows and index lease expiry, and an update trigger rejects terminal rewrites and changes to job identity or decreasing `attempts`.
 - `previews` (migration 0002): `id_hash` (SHA-256 of the opaque preview id; the id itself is never stored), `project_id` (foreign key to `projects`, restricted delete), `digest`, `created_at`, `expires_at` (epoch ms; lifetime 1 s to 7 days enforced by `CHECK`), `deleted_at` (never before `created_at`). Triggers permit only recording a deletion once and reject `INSERT OR REPLACE` and `DELETE`, so a preview id can never be re-pointed, extended or erased. `PreviewStore.create` requires an explicit `ttlMs` and returns the random 128-bit id once; `resolve` returns the target only for a known, unexpired, undeleted preview; `delete` is idempotent. It does not check that the artifact exists.
+- `release_history` (migration 0003): `project_id` (foreign key to `projects`, restricted delete), `seq` (per-project, 1-based), `digest`, `action` (`publish` or `rollback`), `at` (epoch ms), `previous_digest`; primary key `(project_id, seq)`. Triggers reject `UPDATE`, `DELETE` and `INSERT OR REPLACE`, and require every new row to continue the project's chain: `seq` is the next number, `previous_digest` equals the previous row's digest (null for the first), and a `rollback` row names a digest already in that project's history. `CHECK`s reject a no-op row (`previous_digest = digest`) and a `rollback` with no previous digest.
+- `production_pointers` (migration 0003): one row per project: `project_id` (primary key, foreign key to `projects`), `digest`, `history_seq`, `updated_at`. The pointer is derived from the history: `AFTER INSERT` triggers on `release_history` create or move it in the same statement, so it always equals the project's latest history row and the store never writes it. A composite foreign key `(project_id, history_seq, digest)` into `release_history` ties it to a real row, and triggers reject deletion, `INSERT OR REPLACE`, and any direct insert or update unless `history_seq` is the project's current `max(seq)` and moves forward.
 - `schema_migrations`: `id`, `checksum`.
 
 `during` is set only for `failed` and `cancelled` deployments, recording the preparation stage in which they stopped; `failure_reason` is set only for `failed`. `revision` equals the number of persisted transitions and is the optimistic-concurrency token. `applyEvent` validates the event with the domain state machine and writes the deployment row and transition row in one immediate transaction; stale revisions and invalid transitions write nothing.
@@ -80,6 +82,21 @@ Known limits:
 - A source that never yields a chunk cannot be interrupted by the store; the transport layer must bound it.
 - Stored files are not readable by a separate serving identity yet; granting that access is a later decision.
 
+## Releases: publish and rollback
+
+`ReleaseStore` (`packages/storage`) owns the production pointer and release history. A release is an immutable artifact digest; publishing and rolling back move the pointer and never rebuild, repackage or copy bytes, so production serves exactly the bytes that were previewed.
+
+- `publish({ projectId, digest, expectedCurrentDigest })` accepts a digest that is referenced by a non-deleted preview of the same project and was never published, or one that was published before and is still retained (below). Preview expiry does not matter, only deletion: expiry limits access to the preview URL, not the approval of the digest. `expectedCurrentDigest` is required (`null` for the first publish) and compared with the pointer inside one immediate transaction, which appends the history row (the pointer follows through the trigger).
+- `rollback({ projectId, toDigest, expectedCurrentDigest })` accepts only a digest previously published for that project and still retained. A digest that was merely previewed returns `digest_not_published`.
+- Retention applies to every re-selection: a digest that was published before, is not the current one, and is outside the retention set returns `digest_not_retained` from both `rollback` and `publish`, even if a preview of it still exists. The check runs inside the same immediate transaction, with the same query as `isProtected`. A project's first-time digests are not subject to retention. An old digest that aged out therefore cannot come back through this store.
+- Idempotency: when the digest is already current the call returns `changed: false`, writes nothing and succeeds even if `expectedCurrentDigest` is stale, so a retry whose first attempt landed is harmless. Otherwise a mismatch returns `stale_current` with the digest actually live.
+- Results are typed: `project_not_found`, `stale_current`, `digest_not_publishable`, `digest_not_published`, `digest_not_retained`. Malformed arguments and a bad clock reading throw `RangeError`. Time comes from the injectable `clock`, read inside the write transaction.
+- `current(projectId)` reads the pointer fresh; `history(projectId, { limit, beforeSeq })` is newest-first, default 50 and at most 500 entries.
+- `isProtected(projectId, digest)` is true for the digest the pointer holds (always) and for the `RELEASE_RETENTION_COUNT` (5) most recently published distinct digests besides it, ordered by last appearance in the history. A rollback inside the window changes the order, not the set; a new distinct publish pushes out the least recently selected digest. Previews are a separate reference that the store does not consider.
+- Garbage collection contract: retention is checked at move time, so a deletion step must take the same write lock. It must run `BEGIN IMMEDIATE` (as `publish` and `rollback` do), evaluate `isProtected` inside that transaction and refuse to delete a protected artifact. Deleting an artifact outside that lock can race a rollback that has already passed its retention check. No GC exists yet.
+- The store does not read the artifact store: callers must verify that the artifact exists before publishing. If the live digest's artifact is missing, the production gateway answers an empty 404.
+- Not provided: unpublish, project deletion, an HTTP/MCP surface and authorization.
+
 ## Preview serving core
 
 The operator approved this target for previews:
@@ -102,13 +119,25 @@ The operator approved this target for previews:
 
 Known limits: no range requests; the check between `lstat` and the read is not atomic against a hostile writer inside the store root (outside the store's trust model); stored files are `0600`, so the serving process must run as the store owner until a serving identity is decided; tokens are credentials in URLs until they expire.
 
+## Production serving core
+
+`createProductionGateway({ siteBaseDomain, releases, artifacts, managementHost?, previewBaseDomain? })` (pass `previewBaseDomain` and `managementHost` to turn on the separation checks; nothing derives them) returns `{ fetch(Request): Promise<Response> }`. There is no listener, TLS or Caddy configuration. Customer exposure remains unapproved under [ADR 0007](adr/0007-static-artifact-only-mode.md).
+
+- Host: exactly one label under `<siteBaseDomain>`, case-insensitive, port stripped. The label is the project id with `_` replaced by `-` (`prj_<uuid>` is served at `prj-<uuid>.<siteBaseDomain>`); the map is one-to-one and only the canonical `prj_<lowercase uuid>` id form is served, so there is no separate slug system. The project id is therefore public; it grants nothing. Friendly names and custom domains need a later decision.
+- Public: no authentication, and no cookie is read or set. Other methods than GET and HEAD are 405. Unknown hosts, unknown projects and projects without a release are an empty 404.
+- The pointer is read from `ReleaseStore.current` on every request and never cached, so a publish or rollback is visible on the next request; only verified descriptors are cached, keyed by digest, which is immutable.
+- Path resolution, manifest-only serving, integrity checks (`lstat` type and size before streaming), the bounded descriptor cache, ETag/`304`, HEAD, `404.html` and content types are the same code as the preview gateway (`serve.ts`).
+- Headers: `Cache-Control: public, no-cache` for everything except `_astro/`, which is `public, max-age=31536000, immutable`; `ETag` from the entry SHA-256; `X-Content-Type-Options: nosniff`; no `X-Robots-Tag` (previews send `noindex`); error responses `no-store`. Immutable caching of `_astro/` is safe for Astro output because those names are content-hashed and a pointer switch changes the HTML that references them; an artifact that reuses an `_astro/` name for different bytes would be cached stale by clients.
+- Separation: construction throws if `siteBaseDomain` equals or is an ancestor of `previewBaseDomain`, or sits anywhere under it. The last rule includes the sibling of the preview domain: with previews at `<id>.preview.example.com` (`previewBaseDomain` `example.com`), `sites.example.com` is refused, as are `example.com`, `com`, `preview.example.com` and `a.b.example.com`. This is stricter than the preview gateway's own management-host guard, so a site cannot be given a cookie scope shared with previews. It also throws if `siteBaseDomain` equals, sits under or is an ancestor of `managementHost`. Both options are optional checks; an unrelated registrable domain (for example `sites.example.net`) passes. The ADR's preference for a dedicated domain listed on the Public Suffix List still applies and is not enforced.
+- Same limits as previews: no range requests, stored files are `0600`, so the serving process must run as the store owner, and a hostile writer inside the store root is out of scope.
+
 ## Planned operational contract
 
 The lifecycle and job records above are the implemented foundation; the remaining execution, routing and release behavior is not implemented. The remaining flow is expected to obey these constraints:
 
 - A retry starts a new attempt with its own logs; earlier attempts and their logs are not mutated.
 - Uploads are validated by checksum and manifest. Deployments are created idempotently under `(project_id, idempotency_key)`, and a deployment holds at most one durable preparation job (enqueue is accepted only while it is `queued`); the planned runner that claims and executes jobs while advancing the deployment state is not implemented. Source builds run in a disposable sandbox whose validated output is persisted atomically.
-- Production is a project/service pointer to a ready immutable release, not a mutable build state. Publish switches it to the exact approved artifact without rebuilding; rollback selects a retained release.
+- Production is a project/service pointer to a ready immutable release, not a mutable build state. Publish switches it to the exact approved artifact without rebuilding; rollback selects a retained release. (Implemented for static artifacts by `ReleaseStore`; dynamic releases and the health gate are not.)
 - Previews use a unique deployment ID and configurable expiry; dynamic releases require health before being exposed. A failed route update reconciles to the previous safe state.
 - Intent is persisted before external mutations and reconciled after restart. Logs carry correlation IDs and transitions are audited.
 - Deletion removes the preview route and runtime. It is refused while a deployment is active, referenced by a retained rollback release or awaiting reconciliation; an active production release cannot be removed without explicit replacement or unpublish.
@@ -121,9 +150,9 @@ The following lifecycle operations remain unimplemented:
 - A worker that claims and executes queued jobs, any retry or attempt-limit policy, and isolated source builds.
 - Upload endpoints (REST/MCP) feeding the artifact store, and source upload with its validation.
 - Crash recovery and cleanup of `.staging/` residue, and directory-level fsync.
-- A public listener, TLS and Caddy routing for previews, and any API that creates previews or mints access tokens.
-- Production publish, rollback, deletion, artifact retention and garbage collection.
+- A public listener, TLS and Caddy routing for previews and production sites, and any API that creates previews, mints access tokens, publishes or rolls back.
+- Unpublish, deletion, artifact retention enforcement and garbage collection (only `ReleaseStore.isProtected` is provided for them to call).
 - Caddy routing, runtime health checks and reconciliation.
 - REST/MCP API and dashboard.
 
-The domain model ends at `preview_available`; no production pointer or release record is modelled.
+The domain state machine ends at `preview_available`; releases are modelled only in storage (`ReleaseStore`), not as deployment states.
