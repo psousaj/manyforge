@@ -1,0 +1,14 @@
+{
+  "name": "manyforge",
+  "private": true,
+  "packageManager": "bun@1.4.5",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test packages/domain"
+  },
+  "devDependencies": {
+    "bun-types": "1.4.5",
+    "typescript": "6.0.3"
+  }
+}
