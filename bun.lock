@@ -9,6 +9,9 @@
         "typescript": "6.0.3",
       },
     },
+    "packages/artifacts": {
+      "name": "@manyforge/artifacts",
+    },
     "packages/domain": {
       "name": "@manyforge/domain",
     },
@@ -24,6 +27,8 @@
     },
   },
   "packages": {
+    "@manyforge/artifacts": ["@manyforge/artifacts@workspace:packages/artifacts"],
+
     "@manyforge/domain": ["@manyforge/domain@workspace:packages/domain"],
 
     "@manyforge/sandbox": ["@manyforge/sandbox@workspace:packages/sandbox"],
