@@ -23,9 +23,11 @@ Technical validation continues and the M0 gate remains open. The first foundatio
 - `packages/domain`: immutable deployment-preparation state machine for source and artifact input kinds, with explicit failure and cancellation outcomes.
 - `packages/storage`: local SQLite metadata through Bun SQLite and Drizzle, checksummed migrations, append-only transition audit rows, revision-guarded writes and a durable preparation-job queue with FIFO claims, time-bounded lease tokens, renewal, cancellation and expired-lease recovery.
 - `packages/sandbox`: typed `SandboxRuntime` contract, typed errors and structural create-spec validation; it has no adapter, so it provides no isolation or enforcement.
-- `packages/artifacts`: bounded static artifact manifests, deterministic release digests, and streamed file integrity checks; it does not store or serve files yet.
+- `packages/artifacts`: bounded static artifact manifests, deterministic release digests, streamed file integrity checks, and a private filesystem artifact store. The store validates each file against the manifest as it is streamed into private staging and publishes the complete artifact to the store with one atomic rename. It is an operator-owned local directory, not a served or deployed release.
 
-Job execution by a runner, artifact upload, preview routing, publish/rollback/delete, the REST/MCP API, dashboard, runtime isolation and gateway integration are not implemented. No API, runtime or environment acceptance is provided by this foundation.
+Job execution by a runner, REST/MCP upload endpoints, preview routing, publish/rollback/delete, the dashboard, runtime isolation and gateway integration are not implemented. No API, runtime or environment acceptance is provided by this foundation.
+
+Pending, not configured or provisioned: the operator approved a PostgreSQL platform server used only to provision per-project tenant databases (control-plane state stays in SQLite + Drizzle), plus Better Auth login per project, to be ordered after deploy and preview work. An ADR will record that decision before implementation. The preview target approved for later work is `{deployment-id}.preview.<domain>`, a per-deployment wildcard on an origin separate from management; see [Deployment lifecycle](docs/deployment-lifecycle.md).
 
 ## Local development
 

@@ -4,6 +4,14 @@ export {
   parseArtifactManifest,
   verifyArtifactContent,
 } from "./manifest";
+export { ArtifactStoreError, openArtifactStore } from "./store";
+export type {
+  ArtifactCommitResult,
+  ArtifactDescriptor,
+  ArtifactFileInput,
+  ArtifactStore,
+  ArtifactStoreErrorCode,
+} from "./store";
 export type {
   ArtifactEntry,
   ArtifactLimits,

@@ -59,6 +59,36 @@ Order is FIFO by enqueue sequence (`seq`), not by clock, and a recovered job kee
 
 Malformed arguments (bad duration, token or reason) and an invalid clock reading or nonce throw `RangeError`; unknown jobs, state conflicts and stale or expired leases return typed results and write nothing. `succeeded`, `failed` and `cancelled` are terminal and immutable. The store records job state only: it does not run work, advance the deployment state machine, apply retry or scheduling policy, or prevent a recovered or cancelled worker from having already produced side effects; callers decide what to do with `attempts` and each outcome.
 
+## Artifact store
+
+`packages/artifacts` provides `openArtifactStore({ root, limits })`, a filesystem store for verified static artifacts. It is implemented in the working tree and is not yet wired to HTTP, the job runner, previews or Caddy; nothing is deployed or served by it.
+
+- `root` is an operator-owned, private directory. It must be an existing real directory (not a symlink, with no symlinked ancestors), owned by the current user and not group- or world-writable. Relative, unnormalized, symlinked or file roots are rejected. The store does not defend against another local writer inside `root`.
+- Layout: `.staging/<uuid>/` for in-progress commits; `artifacts/<projectId>/<digest>/manifest.json` for internal metadata; `artifacts/<projectId>/<digest>/serve/<paths>` as the only subtree intended for serving. Directories are created `0700` and files `0600`.
+- `commit` validates the manifest first, then accepts files one at a time from a byte-chunk stream. Each file must match a manifest path exactly; unexpected, duplicate or missing files are rejected. Each file is written with `O_EXCL|O_NOFOLLOW`, and its declared size and SHA-256 are enforced while streaming, so an oversize chunk is refused before it is written. Each chunk is copied before it is hashed and written, so later mutation by the producer cannot change the stored bytes. Cancellation is checked between chunks and once more immediately before the final `rename`; a rename that has already been submitted is not undone.
+- Before any staging is created, the longest entry's absolute staging and final paths must fit Linux `PATH_MAX` (UTF-8 bytes plus NUL ≤ 4096); otherwise the commit fails with `path-too-long`. The limit therefore depends on the length of `root`.
+- Publication is all-or-nothing: the artifact directory is created in staging and moved to `artifacts/<projectId>/<digest>/` with one `rename`. Until that rename, the artifact is not visible through `lookup`. An identical artifact that already exists is never overwritten; the commit still verifies the supplied bytes and returns `created: false`. A commit removes only its own staging directory. If that removal fails, the commit rejects with `cleanup-failed` (keeping the original error as `cause` and the removal error as `cleanupError`), even for a duplicate commit, and that staging directory is left in place.
+- Admission limits gate new uploads only. Stored manifests are read against fixed persisted bounds (10,000 entries, 1,024 path bytes), so tightening admission limits never makes a retained artifact unreadable; `openArtifactStore` throws `TypeError` if admission limits exceed the persisted bounds.
+- `lookup(projectId, digest)` checks the stored manifest against its digest, and each served file for presence, regular-file type, size and symlink-free path. It does not re-hash file bytes, which were verified on write.
+
+Known limits:
+
+- Crash residue in `.staging/` is not scanned or removed; recovery is deferred and no destructive scan is performed.
+- Only file contents are fsynced, not directories, so the final rename is not claimed to be durable across power loss.
+- Staging left behind by a `cleanup-failed` commit is not recovered automatically.
+- A source that never yields a chunk cannot be interrupted by the store; the transport layer must bound it.
+- Stored files are not readable by a separate serving identity yet; granting that access is a later decision.
+
+## Preview target (approved, not implemented)
+
+The operator approved this target for the preview work, which is not implemented:
+
+- Each preview is served at `{deployment-id}.preview.<domain>`, a per-deployment wildcard host.
+- Previews are served from an origin separate from the management interface. Management cookies are host-only.
+- Preview access has an expiry.
+- This approval makes no authentication or public-availability claim. Customer exposure still requires separate owner approval under [ADR 0007](adr/0007-static-artifact-only-mode.md).
+- `/projects/{projectId}` is management and dashboard navigation only. It is not a preview address.
+
 ## Planned operational contract
 
 The lifecycle and job records above are the implemented foundation; the remaining execution, routing and release behavior is not implemented. The remaining flow is expected to obey these constraints:
@@ -76,7 +106,8 @@ The lifecycle and job records above are the implemented foundation; the remainin
 The following lifecycle operations remain unimplemented:
 
 - A worker that claims and executes queued jobs, any retry or attempt-limit policy, and isolated source builds.
-- Upload, checksum and manifest validation, and artifact storage.
+- Upload endpoints (REST/MCP) feeding the artifact store, and source upload with its validation.
+- Crash recovery and cleanup of `.staging/` residue, and directory-level fsync.
 - Preview URLs, routing and expiry.
 - Production publish, rollback, deletion, artifact retention and garbage collection.
 - Caddy routing, runtime health checks and reconciliation.
