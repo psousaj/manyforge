@@ -14,6 +14,7 @@ import {
 import type { ProjectAuthStore, ProjectDataRow, ProjectDataStore } from "@manyforge/storage";
 import { APP_PASSWORD_COLUMN, RT_PASSWORD_COLUMN } from "./columns";
 import { loginWorks } from "./login-probe";
+import { acquireProjectTransactionLock } from "./project-lock";
 import { APP_CONNECTION_LIMIT, RT_CONNECTION_LIMIT } from "./capacity";
 import {
   AUTH_HELPER_SCHEMA,
@@ -122,7 +123,12 @@ export type DataProvisionerOptions = {
   readonly onFailure?: (report: DataProvisionFailureReport) => void;
   /** Layout version to provision to. Defaults to {@link DATA_SCHEMA_VERSION}. */
   readonly schemaVersion?: number;
-  /** Bound on waiting for another run on the same project. Defaults to 60 s. */
+  /**
+   * Bound on waiting for another run on the same project (the maintenance-database lock), in ms: a
+   * finite number, zero or more (zero is one immediate try); anything else throws `RangeError`.
+   * Defaults to 60 s. It is spent once per run. The in-database stages never wait: they try the
+   * project's own lock once and answer `lock_timeout` if it is held.
+   */
   readonly lockWaitMs?: number;
   /** Minimum time between two `recoverCredentials` runs for one project. Defaults to 60 s. */
   readonly recoveryCooldownMs?: number;
@@ -174,7 +180,13 @@ export class DataProvisioner {
     this.#crypto = options.crypto;
     this.#onFailure = options.onFailure;
     this.#schemaVersion = options.schemaVersion ?? DATA_SCHEMA_VERSION;
-    this.#lockWaitMs = options.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS;
+    const lockWaitMs = options.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS;
+    // The wait loop compares a deadline with the clock: NaN would never expire and a negative or infinite
+    // value is not a bound, so none of them is accepted.
+    if (typeof lockWaitMs !== "number" || !Number.isFinite(lockWaitMs) || lockWaitMs < 0) {
+      throw new RangeError("lockWaitMs must be a finite number of milliseconds, zero or more");
+    }
+    this.#lockWaitMs = lockWaitMs;
     this.#recoveryCooldownMs = options.recoveryCooldownMs ?? DEFAULT_RECOVERY_COOLDOWN_MS;
     this.#now = options.now ?? Date.now;
     this.#pool = new Pool({
@@ -709,8 +721,9 @@ export class DataProvisioner {
     // a bare `_own` or `_app` password never exists and the connection budget stays at two.
     await this.#withProjectDatabase(names, async (client) => {
       await this.#stage("schema_failed", async () => {
-        await client.query("BEGIN");
+        await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
         try {
+          await this.#lockProject(client, projectId, "schema_failed");
           await client.query(`SET LOCAL ROLE ${own}`);
           // Before anything is changed: `public` must still belong to its original owner (checked again after, with the rest).
           const { rows: publicOwner } = await client.query(
@@ -736,8 +749,9 @@ export class DataProvisioner {
       });
 
       await this.#stage("grants_failed", async () => {
-        await client.query("BEGIN");
+        await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
         try {
+          await this.#lockProject(client, projectId, "grants_failed");
           await client.query(`SET LOCAL ROLE ${app}`);
           for (const statement of defaultPrivilegesSql(names)) await client.query(statement);
           await assertNoStrangerDefaults(client, names);
@@ -753,6 +767,27 @@ export class DataProvisioner {
       await admin.query(`ALTER ROLE ${app} IN DATABASE ${db} SET search_path = ${PUBLIC_SCHEMA}`);
       await admin.query(`ALTER ROLE ${rt} IN DATABASE ${db} SET search_path = ${PUBLIC_SCHEMA}`);
     });
+  }
+
+  /**
+   * First statement after `BEGIN ISOLATION LEVEL READ COMMITTED` of each in-database transaction: the
+   * project's transaction-scoped advisory lock (see `project-lock.ts`), so this run cannot interleave
+   * with a migration (or another process's in-database stage) on the same project database. The
+   * transaction is the helper's required kind (fresh connection, top level, READ COMMITTED), and its
+   * `COMMIT` or `ROLLBACK` is what releases the lock.
+   *
+   * **One immediate try, no wait.** Runs are already serialised by this provisioner's queue, and each
+   * waits up to `lockWaitMs` for the maintenance-database lock; a project-lock wait on top would add
+   * up to that bound again per stage while the queue (and the maintenance lock) is held, and every
+   * other project would wait behind it. So a held project lock is `lock_timeout` at once: never
+   * recorded on the row (it says nothing about the project), the stage's transaction rolls back, and
+   * a later run converges the rest. Anything else fails the stage with its own reason.
+   */
+  async #lockProject(client: Client, projectId: string, reason: DataProvisionFailureReason): Promise<void> {
+    const lock = await acquireProjectTransactionLock(client, projectId, { waitMs: 0 });
+    if (lock.ok) return;
+    if (lock.code === "project_lock_busy") throw new StageError("lock_timeout", undefined, false);
+    throw new StageError(reason, lock.errorCode);
   }
 
   async #withProjectDatabase<T>(names: DataNames, work: (client: Client) => Promise<T>): Promise<T> {
