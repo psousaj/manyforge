@@ -14,7 +14,18 @@ export function inProcessFetch(env: Env): FetchLike & { readonly requests: { met
   const fn = ((input: string, init?: RequestInit) => {
     const request = new Request(input, init);
     requests.push({ method: request.method, path: new URL(request.url).pathname });
-    return env.server.fetch(request);
+    const work = env.server.fetch(request);
+    const signal = init?.signal;
+    if (signal === undefined || signal === null) return work;
+    // Like a real connection: a timeout or abort ends the caller's wait while the server carries on.
+    work.catch(() => undefined);
+    return Promise.race([
+      work,
+      new Promise<Response>((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }),
+    ]);
   }) as FetchLike & { requests: { method: string; path: string }[] };
   fn.requests = requests;
   return fn;

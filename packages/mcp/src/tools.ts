@@ -29,6 +29,27 @@ const releaseChange = {
   siteUrl: z.string().nullable(),
 };
 
+const AUTH_PROVIDER = z.enum(["google", "github"]).describe("OAuth provider");
+const OAUTH_CLIENT_ID = z
+  .string()
+  .regex(/^[\x21-\x7e]{1,256}$/, "malformed client id")
+  .describe("OAuth client id (1 to 256 printable ASCII characters, no spaces)");
+const OAUTH_CLIENT_SECRET = z
+  .string()
+  .regex(/^[\x21-\x7e]{1,512}$/, "malformed client secret")
+  .describe("OAuth client secret (1 to 512 printable ASCII characters, no spaces)");
+/** Everything `get_auth_config` and the other auth tools return. It never holds a secret. */
+const authConfigShape = {
+  projectId: z.string(),
+  enabled: z.boolean(),
+  state: z.enum(["disabled", "provisioning", "ready", "failed"]),
+  failureReason: z.string().optional().describe("Fixed reason code of the last provisioning failure (only when state is failed)"),
+  emailPassword: z.object({ enabled: z.boolean() }),
+  providers: z.array(z.object({ id: AUTH_PROVIDER, enabled: z.boolean(), clientId: z.string() })),
+  authUrl: z.string().describe("Same-origin auth endpoint of the project's site, for the browser client"),
+  callbackUrls: z.object({ google: z.string(), github: z.string() }).describe("Redirect URI to register with each provider"),
+};
+
 type Shape = Record<string, z.ZodType>;
 type StrictInput = z.ZodObject<Shape, z.core.$strict>;
 export type ToolDefinition<I extends StrictInput = StrictInput, O extends Shape = Shape> = {
@@ -279,6 +300,62 @@ export function createTools({ client, uploadRoot }: ToolsOptions): readonly Tool
       run: async ({ project_id, preview_id }) => {
         await client.deletePreview(project_id, preview_id);
         return { projectId: project_id, previewId: preview_id, deleted: true };
+      },
+    }),
+    defineTool({
+      name: "get_auth_config",
+      title: "Get auth configuration",
+      description:
+        "Read-only. Show a project's ManyForge Auth configuration: whether it is enabled and its provisioning state, the configured OAuth providers (id, enabled flag and client id only; secrets are never returned), the site's auth URL and the callback URL to register with Google or GitHub.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID }),
+      outputSchema: authConfigShape,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id }) => ({ projectId: project_id, ...(await client.getAuth(project_id)) }),
+    }),
+    defineTool({
+      name: "set_auth_enabled",
+      title: "Enable or disable auth",
+      description:
+        "DESTRUCTIVE when enabled is false (the destructive annotation applies to this tool as a whole): disabling stops sign-in and session checks for the project's site immediately; no data is deleted and enabling again restores it. Enabling provisions the project's isolated user store (idempotent, safe to repeat) and enables email/password; it can take several seconds, and a timeout error means provisioning is still running, so call again.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, enabled: z.boolean() }),
+      outputSchema: authConfigShape,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, enabled }) => ({ projectId: project_id, ...(await client.setAuthEnabled(project_id, enabled)) }),
+    }),
+    defineTool({
+      name: "set_auth_provider",
+      title: "Set auth provider",
+      description:
+        "DESTRUCTIVE to the existing configuration: REPLACES any credentials already stored for that provider (the old secret is overwritten and cannot be read back), and with enabled=false turns sign-in with that provider off. Configures Google or GitHub sign-in for a project whose auth is enabled. SECRET HANDLING: client_secret passes through this agent's context and the model provider; use a credential created for this project and never paste it anywhere else. It is stored encrypted on the server, is write-only, and is never returned by any tool (the output has only the client id). Register the callback URL from get_auth_config with the provider first.",
+      inputSchema: z.strictObject({
+        project_id: PROJECT_ID,
+        provider: AUTH_PROVIDER,
+        client_id: OAUTH_CLIENT_ID,
+        client_secret: OAUTH_CLIENT_SECRET,
+        enabled: z.boolean().optional().describe("Default true"),
+      }),
+      outputSchema: authConfigShape,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, provider, client_id, client_secret, enabled }) => ({
+        projectId: project_id,
+        ...(await client.setAuthProvider(project_id, provider, {
+          clientId: client_id,
+          clientSecret: client_secret,
+          ...(enabled !== undefined ? { enabled } : {}),
+        })),
+      }),
+    }),
+    defineTool({
+      name: "remove_auth_provider",
+      title: "Remove auth provider",
+      description:
+        "DESTRUCTIVE: deletes a provider's stored credentials, so sign-in with that provider stops working until they are set again with set_auth_provider. Idempotent; email/password is unaffected.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, provider: AUTH_PROVIDER }),
+      outputSchema: { projectId: z.string(), provider: AUTH_PROVIDER, removed: z.literal(true).describe("The provider is no longer configured") },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, provider }) => {
+        await client.removeAuthProvider(project_id, provider);
+        return { projectId: project_id, provider, removed: true };
       },
     }),
   ];

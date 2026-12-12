@@ -273,6 +273,17 @@ export class AuthInstanceManager implements AuthRoutes {
     }
   }
 
+  /**
+   * Retires the project's instance now (waiting, bounded, for its requests to finish, then ending
+   * its pool). Used after the management API disables auth so the pool does not linger until the
+   * idle sweep. A no-op when there is no instance; the next request rebuilds one if auth is on.
+   */
+  async retire(projectId: string): Promise<void> {
+    const entry = this.#entries.get(projectId);
+    if (entry !== undefined) await this.#retireIfCurrent(entry);
+    else await this.#closing.get(projectId);
+  }
+
   /** Retires every instance idle for longer than the idle limit. Runs on a timer; callable for tests. */
   async sweepIdle(): Promise<number> {
     const cutoff = this.#clock() - this.#idleEvictMs;

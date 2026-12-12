@@ -41,7 +41,7 @@ import {
   TokenStore,
   type Storage,
 } from "@manyforge/storage";
-import { createManagementApp, maxUploadBodyBytes } from "./app";
+import { createManagementApp, maxUploadBodyBytes, type AuthAdmin } from "./app";
 import type { ServerConfig } from "./config";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
@@ -63,6 +63,8 @@ export type CreateServerOptions = TuningOptions & {
   readonly artifacts: ArtifactStore;
   /** ManyForge Auth, mounted at `/api/auth` on site and preview hosts. Without it those paths are 404. */
   readonly auth?: AuthRoutes;
+  /** The management API's side of ManyForge Auth (enable, providers). Without it those routes answer `503 auth_unavailable`. */
+  readonly authAdmin?: AuthAdmin;
   /** IP literals of reverse proxies whose `X-Forwarded-For` may be believed (see docs/auth.md). */
   readonly trustedProxies?: readonly string[];
 };
@@ -118,6 +120,7 @@ export function createServer(options: CreateServerOptions): Server {
     ...authOptions,
   });
   const app = createManagementApp({
+    auth: options.authAdmin,
     mode: config.mode,
     previewBaseDomain: config.previewBaseDomain,
     siteBaseDomain: config.siteBaseDomain,
@@ -200,6 +203,7 @@ async function prepareDataRoot(dataRoot: string): Promise<string> {
 
 type AuthRuntime = {
   readonly manager: AuthInstanceManager;
+  readonly admin: AuthAdmin;
   readonly reconcileInBackground: () => void;
   readonly close: () => Promise<void>;
 };
@@ -254,6 +258,7 @@ async function startAuth(
   }
   return {
     manager,
+    admin: { store, provisioner, crypto, retire: (projectId) => manager.retire(projectId) },
     reconcileInBackground: () => {
       provisioner.reconcile().then(
         (report) => {
@@ -293,7 +298,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       artifacts,
       limits,
       ...(authRuntime !== undefined
-        ? { auth: authRuntime.manager, trustedProxies: config.auth?.trustedProxies ?? [] }
+        ? { auth: authRuntime.manager, authAdmin: authRuntime.admin, trustedProxies: config.auth?.trustedProxies ?? [] }
         : {}),
     });
     listener = Bun.serve({

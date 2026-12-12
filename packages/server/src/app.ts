@@ -13,6 +13,11 @@
  *   exact length, a deadline and bounded concurrency (see `upload.ts`).
  * - Error messages are fixed strings; nothing from a request is echoed back.
  * - There are no source-build, SSR or dynamic routes. The one source endpoint answers 501.
+ * - The `/auth` routes configure ManyForge Auth (ADR 0008). They are authorized like every other
+ *   project route, are not blocked by `MANYFORGE_MODE=disabled` (that switch is about artifacts and
+ *   publications), accept a provider's client secret write-only and never return, log or echo it:
+ *   it is sealed with the provider-specific AAD before it reaches SQLite, and every response and
+ *   error shows fixed codes only.
  */
 import {
   ArtifactManifestError,
@@ -21,11 +26,20 @@ import {
   type ArtifactLimits,
   type ArtifactStore,
 } from "@manyforge/artifacts";
+import {
+  providerSecretColumn,
+  type AuthCrypto,
+  type AuthProvisioner,
+  type ProvisionError,
+} from "@manyforge/auth-service";
 import { createPreviewAccessToken, projectSiteLabel } from "@manyforge/gateway";
 import {
+  AUTH_PROVIDERS,
   MAX_HISTORY_LIMIT,
   MAX_PREVIEW_TTL_MS,
+  type AuthProvider,
   type DeploymentStore,
+  type ProjectAuthStore,
   type PreviewStore,
   type ReleaseChangeError,
   type ReleaseChangeResult,
@@ -52,8 +66,26 @@ const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const JSON_BODY_LIMIT = 16 * 1024;
 const JSON_BODY_TIMEOUT_MS = 10_000;
+/** Printable ASCII without spaces: what real OAuth client ids and secrets are made of. */
+const OAUTH_CLIENT_ID = /^[\x21-\x7e]{1,256}$/;
+const OAUTH_CLIENT_SECRET = /^[\x21-\x7e]{1,512}$/;
+/** How long `PUT /auth {enabled: true}` waits for provisioning before answering 504 (it keeps running). */
+export const DEFAULT_AUTH_PROVISION_TIMEOUT_MS = 30_000;
+
+/** What the management API needs of ManyForge Auth. Absent when auth is not configured on this server. */
+export type AuthAdmin = {
+  readonly store: Pick<ProjectAuthStore, "get" | "setEnabled" | "upsertProvider" | "removeProvider" | "listProviders">;
+  readonly provisioner: Pick<AuthProvisioner, "ensureProvisioned">;
+  readonly crypto: Pick<AuthCrypto, "seal" | "keyVersion">;
+  /** Ends the project's running Better Auth instance (best effort, not awaited by the route). */
+  readonly retire?: (projectId: string) => Promise<void>;
+  /** Defaults to {@link DEFAULT_AUTH_PROVISION_TIMEOUT_MS}. */
+  readonly provisionTimeoutMs?: number;
+};
 
 export type ManagementDeps = {
+  /** ManyForge Auth configuration routes answer `503 auth_unavailable` without it. */
+  readonly auth?: AuthAdmin | undefined;
   /** `disabled` keeps serving and rollback/listing, and refuses new artifacts, previews and publishes. */
   readonly mode: ServerMode;
   readonly previewBaseDomain: string;
@@ -186,6 +218,45 @@ function releaseError(error: ReleaseChangeError): ApiError {
   }
 }
 
+/** Fixed reason codes only: nothing from PostgreSQL or the request. */
+function provisionError(error: ProvisionError): ApiError {
+  switch (error.code) {
+    case "invalid_project_id":
+    case "project_not_found":
+      return notFound();
+    case "auth_disabled":
+      return new ApiError(409, "auth_conflict", "auth was disabled by a concurrent request");
+    case "provisioning_failed":
+      return new ApiError(502, "auth_provisioning_failed", "auth provisioning failed", {
+        details: { reason: error.reason },
+      });
+    case "admin_role_unsafe":
+    case "postgres_unsupported":
+      return new ApiError(502, "auth_provisioning_failed", "auth provisioning failed", {
+        details: { reason: error.code },
+      });
+  }
+}
+
+const TIMED_OUT = Symbol("timed out");
+
+async function withDeadline<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // The work keeps running after a timeout (provisioning is single-flight and idempotent); its
+  // late outcome must not become an unhandled rejection.
+  work.catch(() => undefined);
+  try {
+    return await Promise.race([
+      work,
+      new Promise<typeof TIMED_OUT>((resolve) => {
+        timer = setTimeout(() => resolve(TIMED_OUT), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function uploadError(error: unknown, signal: AbortSignal): unknown {
   if (error instanceof ApiError) return error;
   if (error instanceof UploadAbortedError || signal.reason instanceof UploadAbortedError) {
@@ -227,6 +298,8 @@ export function createManagementApp(deps: ManagementDeps) {
   const bodyCap = maxUploadBodyBytes(limits);
   const uploadsByProject = new Map<string, number>();
   let uploadsTotal = 0;
+  /** The latest enable run per project, so a disable can wait for a first enable that has no row yet. */
+  const provisioning = new Map<string, Promise<unknown>>();
 
   function authenticate(request: Request): TokenScope {
     const secret = parseBearer(request);
@@ -265,6 +338,46 @@ export function createManagementApp(deps: ManagementDeps) {
       if (left <= 0) uploadsByProject.delete(projectId);
       else uploadsByProject.set(projectId, left);
     };
+  }
+
+  /**
+   * Gate shared by the auth routes, after `authorizeProject`. Only canonical `prj_<uuid>` ids can
+   * use auth (the same ids that have a site host), and every other id is the usual 404.
+   */
+  function authAdminFor(projectId: string): { admin: AuthAdmin; siteOrigin: string } {
+    const label = projectSiteLabel(projectId);
+    if (label === undefined) throw notFound();
+    if (deps.auth === undefined) {
+      throw new ApiError(503, "auth_unavailable", "ManyForge Auth is not configured on this server");
+    }
+    return { admin: deps.auth, siteOrigin: `https://${label}.${deps.siteBaseDomain}` };
+  }
+
+  /** The public view of a project's auth: never a secret, only ids and fixed codes. */
+  function authConfig(admin: AuthAdmin, projectId: string, siteOrigin: string) {
+    const row = admin.store.get(projectId);
+    const enabled = row !== undefined && row.enabled;
+    return {
+      enabled,
+      state: enabled ? row.state : "disabled",
+      ...(enabled && row.state === "failed" && row.failureReason !== null ? { failureReason: row.failureReason } : {}),
+      emailPassword: { enabled: true },
+      providers: admin.store.listProviders(projectId).map((provider) => ({
+        id: provider.provider,
+        enabled: provider.enabled,
+        clientId: provider.clientId,
+      })),
+      authUrl: `${siteOrigin}/api/auth`,
+      callbackUrls: Object.fromEntries(
+        AUTH_PROVIDERS.map((provider) => [provider, `${siteOrigin}/api/auth/callback/${provider}`]),
+      ) as Record<AuthProvider, string>,
+    };
+  }
+
+  function providerParam(value: string): AuthProvider {
+    const provider = AUTH_PROVIDERS.find((candidate) => candidate === value);
+    if (provider === undefined) throw new ApiError(404, "provider_not_found", "unsupported auth provider");
+    return provider;
   }
 
   /** Refuses operations that accept new artifacts or new publications while the mode is disabled. */
@@ -519,6 +632,133 @@ export function createManagementApp(deps: ManagementDeps) {
             previousDigest: entry.previousDigest,
           })),
         });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/auth",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const { admin, siteOrigin } = authAdminFor(params.id);
+        return json(200, authConfig(admin, params.id, siteOrigin));
+      },
+      { parse: "none" },
+    )
+
+    .put(
+      "/v1/projects/:id/auth",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const { admin, siteOrigin } = authAdminFor(params.id);
+        const body = await readJsonObject(request, ["enabled"]);
+        if (typeof body.enabled !== "boolean") throw new ApiError(400, "invalid_request", "enabled must be a boolean");
+        const projectId = params.id;
+        const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_AUTH_PROVISION_TIMEOUT_MS;
+        const provisioningTimeout = () =>
+          new ApiError(
+            504,
+            "auth_provisioning_timeout",
+            "auth provisioning is still running; repeat the same request to wait for it",
+            { headers: { "Retry-After": "5" } },
+          );
+        if (!body.enabled) {
+          // A first enable that has not created its row yet would create it *enabled* after this
+          // call (a lost disable), so wait, bounded, for that run before touching the flag. Once the
+          // row exists, flipping the flag is safe at any time: the provisioner re-reads it under its
+          // lock and never re-enables.
+          const waitUntil = Date.now() + timeoutMs;
+          while (admin.store.get(projectId) === undefined) {
+            const running = provisioning.get(projectId);
+            if (running === undefined) break;
+            // The enabling request reports its own failure; here only its end matters.
+            if ((await withDeadline(running.catch(() => undefined), Math.max(0, waitUntil - Date.now()))) === TIMED_OUT) {
+              throw provisioningTimeout();
+            }
+          }
+          // Turn it off and drop nothing. The flag change bumps config_version, and the running
+          // instance (if any) is ended in the background; the gateway answers 404 immediately.
+          // Never creates a row for a project that never had auth.
+          if (admin.store.setEnabled(projectId, false) && admin.retire !== undefined) {
+            admin.retire(projectId).catch(() => undefined);
+          }
+          return json(200, authConfig(admin, projectId, siteOrigin));
+        }
+        // A row left disabled by an earlier PUT is switched back on first (the provisioner refuses
+        // disabled rows); a missing row is created by the provisioner itself. Provisioning is
+        // single-flight per project and idempotent, so concurrent and repeated calls converge.
+        admin.store.setEnabled(projectId, true);
+        const run = (async () => {
+          let outcome = await admin.provisioner.ensureProvisioned(projectId);
+          // A disable that landed during the run, followed by another enable, leaves the row
+          // enabled: that is not a conflict, so drive it once more before reporting one.
+          if (!outcome.ok && outcome.error.code === "auth_disabled" && admin.store.get(projectId)?.enabled === true) {
+            outcome = await admin.provisioner.ensureProvisioned(projectId);
+          }
+          return outcome;
+        })();
+        provisioning.set(projectId, run);
+        const forget = () => {
+          if (provisioning.get(projectId) === run) provisioning.delete(projectId);
+        };
+        run.then(forget, forget);
+        const result = await withDeadline(run, timeoutMs);
+        if (result === TIMED_OUT) throw provisioningTimeout();
+        if (!result.ok) throw provisionError(result.error);
+        return json(200, authConfig(admin, projectId, siteOrigin));
+      },
+      { parse: "none" },
+    )
+
+    .put(
+      "/v1/projects/:id/auth/providers/:provider",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const { admin, siteOrigin } = authAdminFor(params.id);
+        const provider = providerParam(params.provider);
+        const body = await readJsonObject(request, ["clientId", "clientSecret", "enabled"]);
+        const { clientId, clientSecret } = body;
+        if (typeof clientId !== "string" || !OAUTH_CLIENT_ID.test(clientId)) {
+          throw new ApiError(400, "invalid_request", "clientId must be 1 to 256 printable ASCII characters without spaces");
+        }
+        if (typeof clientSecret !== "string" || !OAUTH_CLIENT_SECRET.test(clientSecret)) {
+          throw new ApiError(
+            400,
+            "invalid_request",
+            "clientSecret must be 1 to 512 printable ASCII characters without spaces",
+          );
+        }
+        if (Object.hasOwn(body, "enabled") && typeof body.enabled !== "boolean") {
+          throw new ApiError(400, "invalid_request", "enabled must be a boolean");
+        }
+        const row = admin.store.get(params.id);
+        if (row === undefined || !row.enabled) {
+          throw new ApiError(409, "auth_not_enabled", "enable auth for the project before configuring providers");
+        }
+        admin.store.upsertProvider({
+          projectId: params.id,
+          provider,
+          clientId,
+          clientSecretEnc: admin.crypto.seal(clientSecret, {
+            projectId: params.id,
+            column: providerSecretColumn(provider),
+          }),
+          keyVersion: admin.crypto.keyVersion,
+          enabled: body.enabled !== false,
+        });
+        return json(200, authConfig(admin, params.id, siteOrigin));
+      },
+      { parse: "none" },
+    )
+
+    .delete(
+      "/v1/projects/:id/auth/providers/:provider",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const { admin } = authAdminFor(params.id);
+        // Idempotent: removing a provider that is not configured is still a 204 (and changes nothing).
+        admin.store.removeProvider(params.id, providerParam(params.provider));
+        return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       },
       { parse: "none" },
     )

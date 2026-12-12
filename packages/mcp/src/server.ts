@@ -18,7 +18,7 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        "Hosts compiled static sites. Flow: create_project, then deploy_preview with the local dist directory, share the returned accessUrl with the customer, and call publish only after they approve that digest. rollback and delete_preview are destructive.",
+        "Hosts compiled static sites. Flow: create_project, then deploy_preview with the local dist directory, share the returned accessUrl with the customer, and call publish only after they approve that digest. rollback and delete_preview are destructive. Optional project auth: set_auth_enabled provisions it, set_auth_provider adds Google or GitHub sign-in (the client secret passes through your context; never echo it).",
     },
   );
   for (const tool of createTools(options)) {

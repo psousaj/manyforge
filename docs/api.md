@@ -1,6 +1,6 @@
 # REST API
 
-Management API for the static artifact-only mode ([ADR 0007](adr/0007-static-artifact-only-mode.md)). It lives in `packages/server` (Elysia) and is versioned under `/v1`. It is the agent flow only: create project, upload a compiled artifact, preview, publish an exact digest, roll back. There is no dashboard, source build, SSR or dynamic route. The agent-side SDK and MCP server ([MCP and SDK](mcp.md)) are clients of this API and have no other path. Customer exposure remains unapproved.
+Management API for the static artifact-only mode ([ADR 0007](adr/0007-static-artifact-only-mode.md)). It lives in `packages/server` (Elysia) and is versioned under `/v1`. It is the agent flow only: create project, upload a compiled artifact, preview, publish an exact digest, roll back, and optionally configure the project's [ManyForge Auth](auth.md). There is no dashboard, source build, SSR or dynamic route. The agent-side SDK and MCP server ([MCP and SDK](mcp.md)) are clients of this API and have no other path. Customer exposure remains unapproved.
 
 Planned and not implemented: jobs and logs, domains, audit events, deployment records, pagination beyond release history, `Idempotency-Key`, correlation IDs, OpenAPI generation, project deletion and token revocation or rotation endpoints.
 
@@ -34,11 +34,43 @@ Order of checks on every route: missing, malformed, unknown or revoked token is 
 | `POST /v1/projects/:id/publish` | project/admin | Body `{digest, expectedCurrentDigest}`; `expectedCurrentDigest` is required (`null` for the first publish). `200 {digest, seq, changed, at, siteUrl}`. Publishes the exact stored digest; nothing is rebuilt. |
 | `POST /v1/projects/:id/rollback` | project/admin | Body `{toDigest, expectedCurrentDigest}`. Same response as publish. |
 | `GET /v1/projects/:id/releases` | project/admin | `200 {current, siteUrl, history}`: `current` is `{digest, seq, at}` or `null`; `history` is newest first (`seq`, `digest`, `action`, `at`, `previousDigest`). Optional `limit` (1 to 500, default 50) and `beforeSeq`. |
+| `GET /v1/projects/:id/auth` | project/admin | `200` [auth configuration](#manyforge-auth-configuration). Read-only; never creates state. |
+| `PUT /v1/projects/:id/auth` | project/admin | Body `{enabled}` (boolean). `true` provisions the project's auth (below) and answers `200` with the configuration; `false` turns it off. |
+| `PUT /v1/projects/:id/auth/providers/:provider` | project/admin | `:provider` is `google` or `github` (else `404 provider_not_found`). Body `{clientId, clientSecret, enabled?}` (`enabled` defaults to `true`). `200` with the configuration. `409 auth_not_enabled` unless auth is enabled. |
+| `DELETE /v1/projects/:id/auth/providers/:provider` | project/admin | `204`. Idempotent: removing a provider that is not configured is also `204`. |
 | `POST /v1/projects/:id/sources` | project/admin | Always `501 unsupported_in_static_mode`. |
 
 Release errors map the `ReleaseStore` results: `409 stale_current` (`details.current` is the live digest or `null`), `409 digest_not_publishable` (the digest has no non-deleted preview in this project and was never published; a preview that merely expired still counts until it is deleted), `409 digest_not_published` (rollback target never published), `409 digest_not_retained`. A publish or rollback of the digest that is already live succeeds with `changed: false` even if `expectedCurrentDigest` is stale, so retries are safe. The artifact is looked up in the store before every publish, rollback and preview.
 
 Other error codes: `400 invalid_request | invalid_json | invalid_upload | length_mismatch | truncated_body | trailing_bytes | upload_aborted`, `408 request_timeout | upload_timeout`, `411 length_required`, `413 payload_too_large | artifact_too_large`, `415 unsupported_media_type`, `422 invalid_manifest | artifact_invalid` (`details.reason` is the artifact store or manifest code), `429 too_many_uploads` (`Retry-After: 5`), `500 internal_error`, `503 static_mode_disabled` (see [Modes](#modes)).
+
+## ManyForge Auth configuration
+
+The four `/auth` routes configure the project's [ManyForge Auth](auth.md) ([ADR 0008](adr/0008-project-auth-and-data-baas.md)). They are authorized like every other project route (401, then the non-oracle 404), and a project id that is not the canonical `prj_<uuid>` form is the same `404 project_not_found` (only those ids have a site host). `MANYFORGE_MODE=disabled` does **not** block them: that switch is about accepting artifacts and publications, and ManyForge Auth is configuration of an existing project (see [Modes](#modes)). A server without `MANYFORGE_AUTH_DATABASE_URL`/`MANYFORGE_AUTH_KEY` answers every auth route `503 auth_unavailable` (after authentication and authorization).
+
+The configuration, returned by every route except `DELETE`, never holds a secret:
+
+```json
+{
+  "enabled": true,
+  "state": "ready",
+  "emailPassword": { "enabled": true },
+  "providers": [{ "id": "google", "enabled": true, "clientId": "123.apps.googleusercontent.com" }],
+  "authUrl": "https://prj-<uuid>.<siteBaseDomain>/api/auth",
+  "callbackUrls": {
+    "google": "https://prj-<uuid>.<siteBaseDomain>/api/auth/callback/google",
+    "github": "https://prj-<uuid>.<siteBaseDomain>/api/auth/callback/github"
+  }
+}
+```
+
+`state` is `disabled` (never enabled, or turned off), `provisioning`, `ready` or `failed`; a `failed` row adds `failureReason`, a fixed code such as `database_failed`. `callbackUrls` are the redirect URIs to register with each provider; providers work on the site host only.
+
+- **Enable** (`PUT .../auth {"enabled": true}`) runs the provisioner synchronously with a deadline (30 s) and is idempotent and safe to repeat or run concurrently: it creates the project's isolated database and roles once and converges a partial state. Re-enabling a project that was disabled turns it back on with the same database, secrets and users. Failures: `502 auth_provisioning_failed` with `details.reason` set to the fixed provisioning code only (`postgres_unreachable`, `database_failed`, `migration_failed`, `preexisting_state_unsafe`, `admin_role_unsafe`, `postgres_unsupported`, ...; never a PostgreSQL message, host or credential; the same code is in `failureReason` when it was recorded); `504 auth_provisioning_timeout` (`Retry-After: 5`) when the deadline passed, which means provisioning is still running and repeating the same request waits for it; `409 auth_conflict` when another request disabled auth in the meantime (if the row is enabled again by then, the enable drives it once more instead). Clients should wait longer than 30 s for this call; the SDK does (45 s).
+- **Disable** (`{"enabled": false}`) first waits, bounded by the same 30 s, for an enable of the same project that has not created its row yet (otherwise that enable would create the row *enabled* after the disable and the disable would be lost; `504 auth_provisioning_timeout` if it does not finish in time, changing nothing). Once the row exists it needs no wait. It then sets `enabled` to false, drops nothing (no database, role or user) and bumps `config_version`; the gateway answers `/api/auth/*` with an empty `404` from then on and the running instance and its connection pool are retired. Disabling a project that never had auth creates nothing. Disabling stops all sign-in and session checks for the site.
+- **Providers.** `clientId` is 1 to 256 and `clientSecret` 1 to 512 printable ASCII characters without spaces. The secret is write-only: it is sealed with AES-256-GCM under the provider-specific AAD (`project_auth_providers.client_secret_enc:<provider>`) before it is stored, is never returned, logged or echoed (validation errors have fixed messages), and replacing it overwrites the old one. Every set or remove bumps `config_version`, so the project's running instance is rebuilt with the new providers on its next request.
+
+Error codes added: `404 provider_not_found`, `409 auth_not_enabled | auth_conflict`, `502 auth_provisioning_failed`, `503 auth_unavailable`, `504 auth_provisioning_timeout`.
 
 ## Artifact upload
 
@@ -66,7 +98,7 @@ Admission limits default to 5,000 files, 256 MiB total, 64 MiB per file and 512 
 
 ## Modes
 
-`MANYFORGE_MODE=static-artifact-only` is the working mode. `MANYFORGE_MODE=disabled` is ADR 0007's off switch: the process still starts, both gateways keep serving existing previews and published sites, and rollback, release listing, preview deletion and project creation keep working. Anything that accepts new artifacts or new publications, that is artifact upload, preview creation and publish, returns `503 static_mode_disabled` after authentication and authorization (so an unauthenticated caller still gets 401 or 404). Publication pointers, release history and security gates are never reset by switching modes.
+`MANYFORGE_MODE=static-artifact-only` is the working mode. `MANYFORGE_MODE=disabled` is ADR 0007's off switch: the process still starts, both gateways keep serving existing previews and published sites, and rollback, release listing, preview deletion and project creation keep working. Anything that accepts new artifacts or new publications, that is artifact upload, preview creation and publish, returns `503 static_mode_disabled` after authentication and authorization (so an unauthenticated caller still gets 401 or 404). The `/auth` configuration routes are not affected by the mode (see [ManyForge Auth configuration](#manyforge-auth-configuration)). Publication pointers, release history and security gates are never reset by switching modes.
 
 ## Process and routing
 

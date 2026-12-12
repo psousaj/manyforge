@@ -113,6 +113,20 @@ describe("ProjectAuthStore", () => {
     expect(store.listNeedingReconcile(2).map((r) => r.projectId)).toEqual([a, b, c, d]);
   });
 
+  test("setEnabled bumps the config version only when the flag changes, and never creates a row", () => {
+    const id = project();
+    expect(store.setEnabled(id, false)).toBe(false);
+    expect(store.get(id)).toBeUndefined();
+    store.ensureIntent(id, () => intentFor(id));
+    expect(store.setEnabled(id, true)).toBe(false); // already enabled
+    expect(store.get(id)?.configVersion).toBe(1);
+    expect(store.setEnabled(id, false)).toBe(true);
+    expect(store.get(id)).toMatchObject({ enabled: false, configVersion: 2 });
+    expect(store.setEnabled(id, false)).toBe(false);
+    expect(store.setEnabled(id, true)).toBe(true);
+    expect(store.get(id)).toMatchObject({ enabled: true, configVersion: 3 });
+  });
+
   test("a clock that steps backwards never violates updated_at >= created_at", () => {
     const id = project();
     store.ensureIntent(id, () => intentFor(id));

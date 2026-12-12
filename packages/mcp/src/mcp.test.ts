@@ -7,12 +7,25 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createClient } from "@manyforge/sdk";
 import { BASE_URL, inProcessFetch, makeTree, type TempTree } from "@manyforge/sdk/test-support";
-import { call, setup, siteHost, type Env } from "@manyforge/server/test-support";
+import { call, fakeAuthAdmin, setup, siteHost, type Env } from "@manyforge/server/test-support";
 import { createMcpServer, createTools, loadMcpConfig, McpConfigError, resolveUploadRoot, runTool, UploadRootError } from "./index";
 
 const SITE_V1 = { "index.html": "<h1>one</h1>", "_astro/app.css": "body{}", "logo.png": new Uint8Array([1, 2, 3, 255]) };
 const SITE_V2 = { ...SITE_V1, "index.html": "<h1>two</h1>" };
-const TOOL_NAMES = ["create_project", "delete_preview", "deploy_preview", "get_releases", "publish", "rollback", "upload_artifact"];
+const TOOL_NAMES = [
+  "create_project",
+  "delete_preview",
+  "deploy_preview",
+  "get_auth_config",
+  "get_releases",
+  "publish",
+  "remove_auth_provider",
+  "rollback",
+  "set_auth_enabled",
+  "set_auth_provider",
+  "upload_artifact",
+];
+const SECRET_VALUE = "GOCSPX-mcp-secret-value-0123456789";
 
 let env: Env;
 let trees: TempTree[];
@@ -52,7 +65,7 @@ const use = async (name: string, args: Record<string, unknown>): Promise<Result>
   (await mcp.callTool({ name, arguments: args })) as unknown as Result;
 
 beforeEach(async () => {
-  env = await setup();
+  env = await setup({ authAdmin: fakeAuthAdmin });
   fetcher = inProcessFetch(env);
   trees = [];
   closeAll = async () => undefined;
@@ -83,6 +96,15 @@ describe("tool catalogue", () => {
       expect(byName[name]?.annotations?.destructiveHint).toBe(false);
     }
     expect(byName.get_releases?.annotations?.readOnlyHint).toBe(true);
+    // Auth tools: reads are read-only; disabling and removing are flagged; the secret warning is in the text.
+    expect(byName.get_auth_config?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+    expect(byName.set_auth_enabled?.annotations?.destructiveHint).toBe(true); // not conditional, so always
+    expect(byName.set_auth_enabled?.description).toContain("disabling stops sign-in");
+    expect(byName.remove_auth_provider?.annotations?.destructiveHint).toBe(true);
+    expect(byName.remove_auth_provider?.description).toContain("DESTRUCTIVE");
+    expect(byName.set_auth_provider?.description).toContain("passes through this agent's context");
+    expect(byName.set_auth_provider?.annotations?.destructiveHint).toBe(true); // replaces credentials, may disable a provider
+    expect(byName.set_auth_provider?.description?.startsWith("DESTRUCTIVE to the existing configuration: REPLACES")).toBe(true);
     // No tool takes a shell command or a free-form URL; only `directory` is a local path.
     const params = tools.flatMap((t) => Object.keys((t.inputSchema.properties ?? {}) as object));
     expect(params.filter((p) => /path|command|cmd|shell|url/i.test(p))).toEqual([]);
@@ -134,6 +156,117 @@ describe("agent journey through MCP tools", () => {
   test("create_project returns the one-time project token only on request", async () => {
     const created = await use("create_project", { include_project_token: true });
     expect(created.structuredContent.projectToken).toMatch(/^mfk_/);
+  });
+});
+
+describe("auth tools", () => {
+  const create = async () => (await use("create_project", {})).structuredContent.projectId as string;
+  const everything = (result: Result) => JSON.stringify(result);
+
+  test("enable -> configure providers -> read -> remove -> disable; no output ever holds the secret", async () => {
+    const projectId = await create();
+    const initial = await use("get_auth_config", { project_id: projectId });
+    expect(initial.structuredContent).toMatchObject({ projectId, enabled: false, state: "disabled", providers: [] });
+    const origin = `https://${siteHost(projectId)}`;
+    expect(initial.structuredContent.authUrl).toBe(`${origin}/api/auth`);
+    expect(initial.structuredContent.callbackUrls.google).toBe(`${origin}/api/auth/callback/google`);
+
+    const on = await use("set_auth_enabled", { project_id: projectId, enabled: true });
+    expect(on.structuredContent).toMatchObject({ projectId, enabled: true, state: "ready", emailPassword: { enabled: true } });
+
+    const set = await use("set_auth_provider", {
+      project_id: projectId,
+      provider: "google",
+      client_id: "client-1",
+      client_secret: SECRET_VALUE,
+    });
+    expect(set.structuredContent.providers).toEqual([{ id: "google", enabled: true, clientId: "client-1" }]);
+    expect(everything(set)).not.toContain(SECRET_VALUE);
+    const github = await use("set_auth_provider", {
+      project_id: projectId,
+      provider: "github",
+      client_id: "client-2",
+      client_secret: SECRET_VALUE,
+      enabled: false,
+    });
+    expect(github.structuredContent.providers).toEqual([
+      { id: "github", enabled: false, clientId: "client-2" },
+      { id: "google", enabled: true, clientId: "client-1" },
+    ]);
+    expect(everything(await use("get_auth_config", { project_id: projectId }))).not.toContain(SECRET_VALUE);
+
+    const removed = await use("remove_auth_provider", { project_id: projectId, provider: "google" });
+    expect(removed.structuredContent).toEqual({ projectId, provider: "google", removed: true });
+    expect((await use("remove_auth_provider", { project_id: projectId, provider: "google" })).structuredContent.removed).toBe(true);
+
+    const off = await use("set_auth_enabled", { project_id: projectId, enabled: false });
+    expect(off.structuredContent).toMatchObject({ enabled: false, state: "disabled" });
+    expect(env.internalErrors).toEqual([]);
+  });
+
+  test("a project token is enough, and another project's id is the usual not-found", async () => {
+    const project = (await use("create_project", { include_project_token: true })).structuredContent;
+    const other = (await use("create_project", { include_project_token: true })).structuredContent;
+    const agent = await connect(project.projectToken);
+    const own = (await agent.callTool({ name: "set_auth_enabled", arguments: { project_id: project.projectId, enabled: true } })) as unknown as Result;
+    expect(own.structuredContent.enabled).toBe(true);
+    const foreign = (await agent.callTool({ name: "get_auth_config", arguments: { project_id: other.projectId } })) as unknown as Result;
+    expect(errorOf(foreign)).toMatchObject({ kind: "api", code: "project_not_found", status: 404 });
+  });
+
+  test("typed errors: auth_not_enabled, a failed provisioning and an unconfigured server; never the secret", async () => {
+    const projectId = await create();
+    const early = await use("set_auth_provider", { project_id: projectId, provider: "github", client_id: "id", client_secret: SECRET_VALUE });
+    expect(errorOf(early)).toMatchObject({ kind: "api", code: "auth_not_enabled", status: 409 });
+    expect(everything(early)).not.toContain(SECRET_VALUE);
+
+    env.auth!.failWith = { code: "provisioning_failed", reason: "database_failed" };
+    const failed = await use("set_auth_enabled", { project_id: projectId, enabled: true });
+    expect(errorOf(failed)).toMatchObject({ kind: "api", code: "auth_provisioning_failed", status: 502, details: { reason: "database_failed" } });
+    expect(failed.structuredContent).toBeUndefined();
+
+    const plain = await setup();
+    try {
+      const created = await call(plain.server, "manage.forge.example", "/v1/projects", { method: "POST", token: plain.adminToken });
+      const bare = createMcpServer({
+        client: createClient({ baseUrl: BASE_URL, token: plain.adminToken, fetch: inProcessFetch(plain) }),
+        uploadRoot: null,
+      });
+      const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+      const agent = new Client({ name: "bare", version: "0.0.0" });
+      await Promise.all([bare.connect(serverSide), agent.connect(clientSide)]);
+      const unavailable = (await agent.callTool({ name: "get_auth_config", arguments: { project_id: created.json.id } })) as unknown as Result;
+      expect(errorOf(unavailable)).toMatchObject({ kind: "api", code: "auth_unavailable", status: 503 });
+      await agent.close();
+      await bare.close();
+    } finally {
+      await plain.cleanup();
+    }
+  });
+
+  test("inputs are strict: unknown fields, a bad provider or secret shape never reach the server, and errors do not echo values", async () => {
+    const projectId = await create();
+    await use("set_auth_enabled", { project_id: projectId, enabled: true });
+    const before = fetcher.requests.length;
+    const bad: [string, Record<string, unknown>][] = [
+      ["set_auth_enabled", { project_id: projectId, enabled: true, extra: 1 }],
+      ["set_auth_enabled", { project_id: projectId, enabled: "yes" }],
+      ["set_auth_enabled", { project_id: projectId }],
+      ["get_auth_config", { project_id: projectId, extra: true }],
+      ["set_auth_provider", { project_id: projectId, provider: "facebook", client_id: "id", client_secret: SECRET_VALUE }],
+      ["set_auth_provider", { project_id: projectId, provider: "google", client_id: "id", client_secret: `${SECRET_VALUE} space` }],
+      ["set_auth_provider", { project_id: projectId, provider: "google", client_id: "id", client_secret: "s".repeat(513) }],
+      ["set_auth_provider", { project_id: projectId, provider: "google", client_id: "id", client_secret: SECRET_VALUE, token: "x" }],
+      ["set_auth_provider", { project_id: projectId, provider: "google", client_id: "id" }],
+      ["remove_auth_provider", { project_id: projectId, provider: "google", force: true }],
+      ["remove_auth_provider", { project_id: "bad id", provider: "google" }],
+    ];
+    for (const [name, args] of bad) {
+      const result = await use(name, args);
+      expect(result.isError).toBe(true);
+      expect(everything(result)).not.toContain(SECRET_VALUE);
+    }
+    expect(fetcher.requests.length).toBe(before);
   });
 });
 

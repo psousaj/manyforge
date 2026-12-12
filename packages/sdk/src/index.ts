@@ -1,7 +1,12 @@
 export {
   createClient,
+  DEFAULT_AUTH_ENABLE_TIMEOUT_MS,
   type ArtifactFiles,
   type ArtifactManifestInput,
+  type AuthConfig,
+  type AuthProviderCredentials,
+  type AuthProviderId,
+  type AuthState,
   type ClientOptions,
   type CreatedPreview,
   type CreatedProject,

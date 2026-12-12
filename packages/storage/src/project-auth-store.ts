@@ -1,4 +1,4 @@
-import { and, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
 import type { StorageDb } from "./database";
 import { projectAuth, projectAuthProviders, projects, type AuthProvider, AUTH_PROVIDERS } from "./schema";
 
@@ -147,13 +147,20 @@ export class ProjectAuthStore {
     );
   }
 
-  /** Turns auth on or off for a project. Never drops anything. */
-  setEnabled(projectId: string, enabled: boolean): void {
-    this.#db
-      .update(projectAuth)
-      .set({ enabled, updatedAt: this.#stamp() })
-      .where(eq(projectAuth.projectId, projectId))
-      .run();
+  /**
+   * Turns auth on or off for a project. Never drops anything. A real change (the flag differs)
+   * also bumps `config_version`, so running instances notice and retire; setting the value it
+   * already has changes nothing. Returns whether the flag changed (false too when there is no row).
+   */
+  setEnabled(projectId: string, enabled: boolean): boolean {
+    return (
+      this.#db
+        .update(projectAuth)
+        .set({ enabled, configVersion: sql`${projectAuth.configVersion} + 1`, updatedAt: this.#stamp() })
+        .where(and(eq(projectAuth.projectId, projectId), ne(projectAuth.enabled, enabled)))
+        .returning({ projectId: projectAuth.projectId })
+        .all().length > 0
+    );
   }
 
   /**

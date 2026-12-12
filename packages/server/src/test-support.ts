@@ -3,9 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openArtifactStore, type ArtifactLimits, type ArtifactStore } from "@manyforge/artifacts";
 import { projectSiteLabel } from "@manyforge/gateway";
-import { openStorage, type Storage } from "@manyforge/storage";
+import { createAuthCrypto, type ProvisionError, type ProvisionResult } from "@manyforge/auth-service";
+import { ProjectAuthStore, openStorage, type Storage } from "@manyforge/storage";
+import type { AuthAdmin } from "./app";
+import type { ServerMode } from "./config";
 import { createServer, type Server, type TuningOptions } from "./server";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE } from "./upload-format";
+
+export { DEFAULT_AUTH_PROVISION_TIMEOUT_MS } from "./app";
 
 export const MGMT = "manage.forge.example";
 export const PREVIEW_BASE = "forge-previews.example";
@@ -15,8 +20,131 @@ export const NOW = 1_800_000_000_000;
 
 export const enc = new TextEncoder();
 
+/**
+ * The management API's view of ManyForge Auth with a real store (SQLite) and real encryption but a
+ * provisioner that does not touch PostgreSQL. It mirrors the real one where the API depends on it:
+ * calls for a project are single-flight; quick checks (disabled, already ready) come first; the
+ * intent row is created only after an async window (the real one awaits its preflight there,
+ * `holdProvisioning` opens it on demand); the row is re-read after the window and a disabled row is
+ * refused; a failure after the row exists is recorded as `failed` with its fixed reason, while a
+ * preflight-style failure leaves no row; a `failed` row goes back to `provisioning` before it is
+ * driven again. Tests only; the real provisioner is exercised by `bun run test:pg`.
+ */
+export type FakeAuth = AuthAdmin & {
+  readonly store: ProjectAuthStore;
+  readonly provisionCalls: string[];
+  readonly retired: string[];
+  /**
+   * When set, a run that gets past the quick checks and the hold fails with it. Reasons the real
+   * provisioner reports before it has a row (`postgres_unreachable`, `admin_role_unsafe`,
+   * `postgres_unsupported`) write nothing; any other reason creates the row and records `failed`.
+   */
+  failWith: ProvisionError | undefined;
+  /**
+   * Opens the async window before the intent row is created: runs wait there until `release()`.
+   * `entered` resolves when the first run reaches it.
+   */
+  holdProvisioning(): { readonly release: () => void; readonly entered: Promise<void> };
+  /** Called synchronously right before a run answers `auth_disabled`; lets a test interleave a re-enable. */
+  onDisabledResult: (() => void) | undefined;
+};
+
+export const FAKE_AUTH_KEY = new Uint8Array(32).fill(7);
+
+export function fakeAuthAdmin(storage: Storage, options: { provisionTimeoutMs?: number } = {}): FakeAuth {
+  const store = new ProjectAuthStore(storage.db);
+  const crypto = createAuthCrypto({ masterKey: FAKE_AUTH_KEY });
+  const inflight = new Map<string, Promise<ProvisionResult>>();
+  let hold: { readonly released: Promise<void>; readonly enter: () => void } | undefined;
+
+  const fail = (error: ProvisionError): ProvisionResult => ({ ok: false, error });
+  const disabled = (): ProvisionResult => {
+    fake.onDisabledResult?.();
+    return fail({ code: "auth_disabled" });
+  };
+
+  async function run(projectId: string): Promise<ProvisionResult> {
+    const current = store.get(projectId);
+    if (current !== undefined && !current.enabled) return disabled();
+    if (current?.state === "ready") return { ok: true, projectId, schemaVersion: 1, alreadyReady: true };
+
+    if (hold !== undefined) {
+      hold.enter();
+      await hold.released;
+    }
+    const failure = fake.failWith;
+    if (failure !== undefined && (failure.code === "admin_role_unsafe" || failure.code === "postgres_unsupported")) {
+      return fail(failure);
+    }
+    if (failure?.code === "provisioning_failed" && failure.reason === "postgres_unreachable") return fail(failure);
+
+    const hex = projectId.slice(4).replaceAll("-", "");
+    const intent = store.ensureIntent(projectId, () => ({
+      dbName: `mfa_${hex}`,
+      ownerRole: `mfa_${hex}_own`,
+      runtimeRole: `mfa_${hex}_rt`,
+      rolePasswordEnc: crypto.seal("role-password", { projectId, column: "project_auth.role_password_enc" }),
+      secretEnc: crypto.seal("project-secret", { projectId, column: "project_auth.secret_enc" }),
+      keyVersion: crypto.keyVersion,
+    }));
+    if (!intent.ok) return fail({ code: "project_not_found" });
+    // Fresh read after the window, like the real one under its lock.
+    const fresh = store.get(projectId);
+    if (fresh === undefined) return fail({ code: "project_not_found" });
+    if (!fresh.enabled) return disabled();
+    if (fresh.state === "ready") return { ok: true, projectId, schemaVersion: 1, alreadyReady: true };
+    if (fresh.state === "failed") store.markProvisioning(projectId);
+    if (failure?.code === "provisioning_failed") {
+      if (failure.reason !== "lock_timeout") store.markFailed(projectId, failure.reason);
+      return fail(failure);
+    }
+    if (failure !== undefined) return fail(failure);
+    store.markReady(projectId, 1);
+    return { ok: true, projectId, schemaVersion: 1, alreadyReady: false };
+  }
+
+  const fake: FakeAuth = {
+    store,
+    crypto,
+    provisionCalls: [],
+    retired: [],
+    failWith: undefined,
+    onDisabledResult: undefined,
+    ...(options.provisionTimeoutMs !== undefined ? { provisionTimeoutMs: options.provisionTimeoutMs } : {}),
+    retire: async (projectId) => void fake.retired.push(projectId),
+    holdProvisioning() {
+      let release!: () => void;
+      let enter!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const entered = new Promise<void>((resolve) => (enter = resolve));
+      const mine = { released, enter };
+      hold = mine;
+      return {
+        entered,
+        release: () => {
+          if (hold === mine) hold = undefined;
+          release();
+        },
+      };
+    },
+    provisioner: {
+      ensureProvisioned(projectId) {
+        fake.provisionCalls.push(projectId);
+        const running = inflight.get(projectId);
+        if (running !== undefined) return running; // single-flight, like the real one
+        const started = run(projectId).finally(() => inflight.delete(projectId));
+        inflight.set(projectId, started);
+        return started;
+      },
+    },
+  };
+  return fake;
+}
+
 export type Env = {
   readonly server: Server;
+  /** Present when `setup` was given `authAdmin`. */
+  readonly auth?: FakeAuth;
   readonly storage: Storage;
   readonly artifacts: ArtifactStore;
   readonly workDir: string;
@@ -27,7 +155,10 @@ export type Env = {
   cleanup(): Promise<void>;
 };
 
-export async function setup(tuning: TuningOptions = {}): Promise<Env> {
+export async function setup(
+  tuning: TuningOptions & { readonly authAdmin?: (storage: Storage) => FakeAuth; readonly mode?: ServerMode } = {},
+): Promise<Env> {
+  const { authAdmin: makeAuth, mode = "static-artifact-only", ...serverTuning } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
   const storeRoot = join(workDir, "store");
@@ -42,18 +173,21 @@ export async function setup(tuning: TuningOptions = {}): Promise<Env> {
   const storage = openStorage(":memory:");
   const clock = { now: NOW };
   const internalErrors: unknown[] = [];
+  const auth = makeAuth?.(storage);
   const server = createServer({
-    config: { mode: "static-artifact-only", managementHost: MGMT, previewBaseDomain: PREVIEW_BASE, siteBaseDomain: SITE_BASE, previewSecret: SECRET },
+    config: { mode, managementHost: MGMT, previewBaseDomain: PREVIEW_BASE, siteBaseDomain: SITE_BASE, previewSecret: SECRET },
     storage,
     artifacts,
     clock: () => clock.now,
     onInternalError: (error) => internalErrors.push(error),
-    ...tuning,
+    ...(auth !== undefined ? { authAdmin: auth } : {}),
+    ...serverTuning,
     limits,
   });
   const adminToken = server.tokens.createAdminTokenIfNone() as string;
   return {
     server,
+    ...(auth !== undefined ? { auth } : {}),
     storage,
     artifacts,
     workDir,

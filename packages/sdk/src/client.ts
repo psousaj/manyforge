@@ -24,7 +24,17 @@ export type ClientOptions = {
   readonly requestTimeoutMs?: number;
   /** Timeout for an artifact upload. Default 330 000 ms (the server's own upload deadline is 300 s). */
   readonly uploadTimeoutMs?: number;
+  /**
+   * Timeout for `setAuthEnabled`, which waits for provisioning (or for a first enable to finish
+   * before disabling). Default {@link DEFAULT_AUTH_ENABLE_TIMEOUT_MS}: the server's 30 s deadline
+   * plus 15 s, so the caller sees the server's typed `auth_provisioning_timeout` rather than a
+   * local `network_error` timeout.
+   */
+  readonly authEnableTimeoutMs?: number;
 };
+
+/** The server answers `504 auth_provisioning_timeout` after 30 s; the client waits 15 s longer than that. */
+export const DEFAULT_AUTH_ENABLE_TIMEOUT_MS = 45_000;
 
 export type RequestOptions = { readonly signal?: AbortSignal };
 
@@ -44,6 +54,28 @@ export type ReleaseList = {
   siteUrl: string | null;
   history: ReleaseHistoryEntry[];
 };
+export type AuthProviderId = "google" | "github";
+export type AuthState = "disabled" | "provisioning" | "ready" | "failed";
+/** A project's ManyForge Auth configuration. It never contains a secret, only ids and fixed codes. */
+export type AuthConfig = {
+  enabled: boolean;
+  state: AuthState;
+  /** Fixed reason code of the last provisioning failure; present only when `state` is `failed`. */
+  failureReason?: string;
+  emailPassword: { enabled: boolean };
+  providers: { id: AuthProviderId; enabled: boolean; clientId: string }[];
+  /** Same-origin auth endpoint of the project's site, for the browser client. */
+  authUrl: string;
+  /** Redirect URI to register with each provider. */
+  callbackUrls: Record<AuthProviderId, string>;
+};
+/** The OAuth client credentials of one provider. `clientSecret` is write-only: it is never returned or put in an error. */
+export type AuthProviderCredentials = {
+  readonly clientId: string;
+  readonly clientSecret: string;
+  /** Default true. */
+  readonly enabled?: boolean;
+};
 export type ArtifactManifestInput = { readonly version: 1; readonly entries: readonly ArtifactEntry[] };
 /** In-memory files by path, or a function streaming the bytes of one manifest entry. */
 export type ArtifactFiles = Readonly<Record<string, string | Uint8Array>> | ArtifactFileSource;
@@ -51,6 +83,8 @@ export type ArtifactFiles = Readonly<Record<string, string | Uint8Array>> | Arti
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PREVIEW_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const OAUTH_CLIENT_ID = /^[\x21-\x7e]{1,256}$/;
+const OAUTH_CLIENT_SECRET = /^[\x21-\x7e]{1,512}$/;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_TTL_SECONDS = 604_800;
 
@@ -64,6 +98,10 @@ const invalidResponse = (what: string): never => {
 function projectSegment(projectId: string): string {
   if (typeof projectId !== "string" || !PROJECT_ID.test(projectId)) invalidArgument("projectId is malformed");
   return encodeURIComponent(projectId);
+}
+function authProviderArg(value: unknown): AuthProviderId {
+  if (value !== "google" && value !== "github") invalidArgument("provider must be google or github");
+  return value as AuthProviderId;
 }
 function digestArg(value: unknown, name: string): string {
   if (typeof value !== "string" || !SHA256_HEX.test(value)) invalidArgument(`${name} must be 64 lowercase hex characters`);
@@ -146,6 +184,7 @@ export function createClient(options: ClientOptions) {
   const fetchImpl: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
   const uploadTimeoutMs = options.uploadTimeoutMs ?? 330_000;
+  const authEnableTimeoutMs = options.authEnableTimeoutMs ?? DEFAULT_AUTH_ENABLE_TIMEOUT_MS;
 
   async function send(
     method: string,
@@ -192,9 +231,15 @@ export function createClient(options: ClientOptions) {
     );
   }
 
-  const json = (method: string, path: string, body: unknown, opts: RequestOptions | undefined) =>
+  const json = (
+    method: string,
+    path: string,
+    body: unknown,
+    opts: RequestOptions | undefined,
+    timeoutMs: number = requestTimeoutMs,
+  ) =>
     send(method, path, {
-      timeoutMs: requestTimeoutMs,
+      timeoutMs,
       signal: opts?.signal,
       ...(body !== undefined
         ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
@@ -346,6 +391,58 @@ export function createClient(options: ClientOptions) {
       return releaseChange((await json("POST", `/v1/projects/${segment}/rollback`, body, opts)).json);
     },
 
+    /** Reads the project's ManyForge Auth configuration. Never returns a secret. */
+    async getAuth(projectId: string, opts?: RequestOptions): Promise<AuthConfig> {
+      const segment = projectSegment(projectId);
+      return authConfig((await send("GET", `/v1/projects/${segment}/auth`, { timeoutMs: requestTimeoutMs, signal: opts?.signal })).json);
+    },
+
+    /**
+     * Turns ManyForge Auth on (provisioning the project's isolated user store, idempotently) or off.
+     * Disabling stops sign-in at once; nothing is deleted, and enabling again restores it. A
+     * `504 auth_provisioning_timeout` (the typed error; the call waits `authEnableTimeoutMs`, 45 s by default, longer than the server's 30 s deadline) means provisioning is still running: call again to wait for it.
+     */
+    async setAuthEnabled(projectId: string, enabled: boolean, opts?: RequestOptions): Promise<AuthConfig> {
+      const segment = projectSegment(projectId);
+      if (typeof enabled !== "boolean") invalidArgument("enabled must be a boolean");
+      return authConfig((await json("PUT", `/v1/projects/${segment}/auth`, { enabled }, opts, authEnableTimeoutMs)).json);
+    },
+
+    /**
+     * Sets (or replaces) a provider's OAuth credentials. The client secret is sent once, stored
+     * encrypted, and never returned or logged; it does pass through the caller's memory, so do not
+     * log it either. Auth must already be enabled (`auth_not_enabled`).
+     */
+    async setAuthProvider(
+      projectId: string,
+      provider: AuthProviderId,
+      credentials: AuthProviderCredentials,
+      opts?: RequestOptions,
+    ): Promise<AuthConfig> {
+      const segment = projectSegment(projectId);
+      authProviderArg(provider);
+      if (typeof credentials?.clientId !== "string" || !OAUTH_CLIENT_ID.test(credentials.clientId)) {
+        invalidArgument("clientId must be 1 to 256 printable ASCII characters without spaces");
+      }
+      if (typeof credentials.clientSecret !== "string" || !OAUTH_CLIENT_SECRET.test(credentials.clientSecret)) {
+        invalidArgument("clientSecret must be 1 to 512 printable ASCII characters without spaces");
+      }
+      if (credentials.enabled !== undefined && typeof credentials.enabled !== "boolean") invalidArgument("enabled must be a boolean");
+      const body = {
+        clientId: credentials.clientId,
+        clientSecret: credentials.clientSecret,
+        ...(credentials.enabled !== undefined ? { enabled: credentials.enabled } : {}),
+      };
+      return authConfig((await json("PUT", `/v1/projects/${segment}/auth/providers/${provider}`, body, opts)).json);
+    },
+
+    /** Destructive: sign-in with this provider stops working. Idempotent. */
+    async removeAuthProvider(projectId: string, provider: AuthProviderId, opts?: RequestOptions): Promise<void> {
+      const segment = projectSegment(projectId);
+      authProviderArg(provider);
+      await json("DELETE", `/v1/projects/${segment}/auth/providers/${provider}`, undefined, opts);
+    },
+
     async listReleases(
       projectId: string,
       query: { readonly limit?: number; readonly beforeSeq?: number } = {},
@@ -382,6 +479,29 @@ export function createClient(options: ClientOptions) {
         }),
       };
     },
+  };
+}
+
+const AUTH_STATES: readonly string[] = ["disabled", "provisioning", "ready", "failed"];
+
+function authConfig(value: unknown): AuthConfig {
+  const o = rec(value, "auth config");
+  const state = str(o, "state");
+  if (!AUTH_STATES.includes(state)) invalidResponse("state");
+  if (!Array.isArray(o.providers)) invalidResponse("providers");
+  const callbacks = rec(o.callbackUrls, "callbackUrls");
+  const emailPassword = rec(o.emailPassword, "emailPassword");
+  return {
+    enabled: bool(o, "enabled"),
+    state: state as AuthState,
+    ...(typeof o.failureReason === "string" ? { failureReason: o.failureReason } : {}),
+    emailPassword: { enabled: bool(emailPassword, "enabled") },
+    providers: (o.providers as unknown[]).map((raw) => {
+      const p = rec(raw, "provider");
+      return { id: authProviderArg(p.id), enabled: bool(p, "enabled"), clientId: str(p, "clientId") };
+    }),
+    authUrl: str(o, "authUrl"),
+    callbackUrls: { google: str(callbacks, "google"), github: str(callbacks, "github") },
   };
 }
 

@@ -3,9 +3,10 @@ import { existsSync, readdirSync, readlinkSync } from "node:fs";
 import { appendFile, link, mkdir, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { encodeArtifactUpload } from "@manyforge/artifacts";
-import { call, setup, siteHost, type Env } from "@manyforge/server/test-support";
+import { call, DEFAULT_AUTH_PROVISION_TIMEOUT_MS, fakeAuthAdmin, setup, siteHost, type Env } from "@manyforge/server/test-support";
 import {
   createClient,
+  DEFAULT_AUTH_ENABLE_TIMEOUT_MS,
   ManyForgeApiError,
   ManyForgeClientError,
   scanArtifactDirectory,
@@ -36,7 +37,7 @@ const tree = async (files: Record<string, string | Uint8Array>) => {
 const clientFor = (token: string) => createClient({ baseUrl: BASE_URL, token, fetch: fetcher });
 
 beforeEach(async () => {
-  env = await setup();
+  env = await setup({ authAdmin: fakeAuthAdmin });
   trees = [];
   fetcher = inProcessFetch(env);
   admin = clientFor(env.adminToken);
@@ -514,5 +515,122 @@ describe("error mapping", () => {
     expect(() => createClient({ baseUrl: "http://127.0.0.1:8080", token: "t" })).not.toThrow();
     expect(() => createClient({ baseUrl: BASE_URL, token: "" })).toThrow(ManyForgeClientError);
     expect(() => createClient({ baseUrl: BASE_URL, token: "has space" })).toThrow(ManyForgeClientError);
+  });
+});
+
+describe("auth", () => {
+  const SECRET_VALUE = "GOCSPX-sdk-secret-value-0123456789";
+
+  test("enable, configure, read and remove a provider; the secret never comes back", async () => {
+    const project = await admin.createProject();
+    const forge = clientFor(project.token);
+    const origin = `https://${siteHost(project.id)}`;
+    expect(await forge.getAuth(project.id)).toEqual({
+      enabled: false,
+      state: "disabled",
+      emailPassword: { enabled: true },
+      providers: [],
+      authUrl: `${origin}/api/auth`,
+      callbackUrls: { google: `${origin}/api/auth/callback/google`, github: `${origin}/api/auth/callback/github` },
+    });
+    expect(await forge.setAuthEnabled(project.id, true)).toMatchObject({ enabled: true, state: "ready" });
+    expect(await forge.setAuthEnabled(project.id, true)).toMatchObject({ enabled: true, state: "ready" }); // idempotent
+    const configured = await forge.setAuthProvider(project.id, "google", { clientId: "c1", clientSecret: SECRET_VALUE });
+    expect(configured.providers).toEqual([{ id: "google", enabled: true, clientId: "c1" }]);
+    expect(JSON.stringify(configured)).not.toContain(SECRET_VALUE);
+    const second = await forge.setAuthProvider(project.id, "github", { clientId: "c2", clientSecret: SECRET_VALUE, enabled: false });
+    expect(second.providers.map((p) => [p.id, p.enabled])).toEqual([["github", false], ["google", true]]);
+    expect(await forge.removeAuthProvider(project.id, "google")).toBeUndefined();
+    expect((await forge.getAuth(project.id)).providers.map((p) => p.id)).toEqual(["github"]);
+    expect(await forge.setAuthEnabled(project.id, false)).toMatchObject({ enabled: false, state: "disabled" });
+  });
+
+  test("API failures are typed ManyForgeApiErrors with their code, and never carry the secret", async () => {
+    const project = await admin.createProject();
+    const forge = clientFor(project.token);
+    const early = await expectRejects(
+      forge.setAuthProvider(project.id, "github", { clientId: "id", clientSecret: SECRET_VALUE }),
+      ManyForgeApiError,
+    );
+    expect(early).toMatchObject({ status: 409, code: "auth_not_enabled" });
+    expect(`${early.message}${JSON.stringify(early.details ?? {})}`).not.toContain(SECRET_VALUE);
+
+    env.auth!.failWith = { code: "provisioning_failed", reason: "migration_failed" };
+    const failed = await expectRejects(forge.setAuthEnabled(project.id, true), ManyForgeApiError);
+    expect(failed).toMatchObject({ status: 502, code: "auth_provisioning_failed", details: { reason: "migration_failed" } });
+    env.auth!.failWith = undefined;
+
+    const other = await admin.createProject();
+    expect(await expectRejects(clientFor(other.token).getAuth(project.id), ManyForgeApiError)).toMatchObject({ status: 404, code: "project_not_found" });
+    expect(await expectRejects(clientFor("mfk_unknown").getAuth(project.id), ManyForgeApiError)).toMatchObject({ status: 401, code: "unauthorized" });
+  });
+
+  test("setAuthEnabled waits longer than the server's provisioning deadline, so the caller sees the typed 504", async () => {
+    // The default leaves 15 s of room above the server's default deadline.
+    expect(DEFAULT_AUTH_ENABLE_TIMEOUT_MS).toBeGreaterThanOrEqual(DEFAULT_AUTH_PROVISION_TIMEOUT_MS + 15_000);
+    // Scaled down: the server gives up at 600 ms; the ordinary request timeout (200 ms) is shorter
+    // than that, as the 30 s default is shorter than 45 s. Enabling must still get the server's answer.
+    const slow = await setup({ authAdmin: (storage) => fakeAuthAdmin(storage, { provisionTimeoutMs: 600 }) });
+    try {
+      const forge = createClient({ baseUrl: BASE_URL, token: slow.adminToken, fetch: inProcessFetch(slow), requestTimeoutMs: 200 });
+      const project = await forge.createProject();
+      const hold = slow.auth!.holdProvisioning();
+      const error = await expectRejects(forge.setAuthEnabled(project.id, true), ManyForgeApiError);
+      expect(error).toMatchObject({ status: 504, code: "auth_provisioning_timeout" });
+      // Other calls keep the short request timeout: the same hold would make this one fail locally.
+      const short = createClient({
+        baseUrl: BASE_URL,
+        token: slow.adminToken,
+        fetch: inProcessFetch(slow),
+        requestTimeoutMs: 200,
+        authEnableTimeoutMs: 100,
+      });
+      expect(await expectRejects(short.setAuthEnabled(project.id, true), ManyForgeClientError)).toMatchObject({ code: "network_error" });
+      hold.release();
+      expect(await forge.setAuthEnabled(project.id, true)).toMatchObject({ enabled: true, state: "ready" }); // a repeat joins the finished run
+    } finally {
+      await slow.cleanup();
+    }
+  });
+
+  test("an unconfigured server answers auth_unavailable", async () => {
+    const plain = await setup();
+    try {
+      const forge = createClient({ baseUrl: BASE_URL, token: plain.adminToken, fetch: inProcessFetch(plain) });
+      const project = await forge.createProject();
+      expect(await expectRejects(forge.getAuth(project.id), ManyForgeApiError)).toMatchObject({ status: 503, code: "auth_unavailable" });
+    } finally {
+      await plain.cleanup();
+    }
+  });
+
+  test("arguments are validated locally before anything is sent, without echoing the secret", async () => {
+    const project = await admin.createProject();
+    const before = fetcher.requests.length;
+    const attempts: Promise<unknown>[] = [
+      admin.setAuthEnabled(project.id, "yes" as never),
+      admin.setAuthProvider(project.id, "facebook" as never, { clientId: "id", clientSecret: SECRET_VALUE }),
+      admin.setAuthProvider(project.id, "google", { clientId: "", clientSecret: SECRET_VALUE }),
+      admin.setAuthProvider(project.id, "google", { clientId: "id", clientSecret: `${SECRET_VALUE} with space` }),
+      admin.setAuthProvider(project.id, "google", { clientId: "id", clientSecret: "s".repeat(513) }),
+      admin.setAuthProvider(project.id, "google", { clientId: "id", clientSecret: SECRET_VALUE, enabled: "no" as never }),
+      admin.removeAuthProvider(project.id, "gitlab" as never),
+      admin.getAuth("bad id"),
+    ];
+    for (const attempt of attempts) {
+      const error = await expectRejects(attempt, ManyForgeClientError);
+      expect(error.code).toBe("invalid_argument");
+      expect(error.message).not.toContain(SECRET_VALUE);
+    }
+    expect(fetcher.requests.length).toBe(before);
+  });
+
+  test("a malformed server reply is invalid_response", async () => {
+    const forge = createClient({
+      baseUrl: BASE_URL,
+      token: "mfk_x",
+      fetch: async () => new Response(JSON.stringify({ enabled: true, state: "weird" }), { status: 200 }),
+    });
+    expect(await expectRejects(forge.getAuth("prj_00000000-0000-4000-8000-000000000000"), ManyForgeClientError)).toMatchObject({ code: "invalid_response" });
   });
 });
