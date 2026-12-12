@@ -99,3 +99,15 @@ export const preparationJobs = sqliteTable("preparation_jobs", {
   failureReason: text("failure_reason"),
   cancelledWhileLeased: integer("cancelled_while_leased").notNull(),
 });
+
+/** Preview id -> stored artifact. Only the SHA-256 of the opaque id is stored. Times are epoch milliseconds. */
+export const previews = sqliteTable("previews", {
+  idHash: text("id_hash").primaryKey(),
+  projectId: text("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  digest: text("digest").notNull(),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  deletedAt: integer("deleted_at"),
+});

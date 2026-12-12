@@ -1,0 +1,12 @@
+{
+  "name": "@manyforge/gateway",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@manyforge/artifacts": "workspace:*",
+    "@manyforge/storage": "workspace:*"
+  }
+}

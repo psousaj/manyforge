@@ -21,11 +21,12 @@ TypeScript control plane, Elysia API, Astro dashboard, SQLite/Drizzle metadata, 
 Technical validation continues and the M0 gate remains open. The first foundation packages are implemented:
 
 - `packages/domain`: immutable deployment-preparation state machine for source and artifact input kinds, with explicit failure and cancellation outcomes.
-- `packages/storage`: local SQLite metadata through Bun SQLite and Drizzle, checksummed migrations, append-only transition audit rows, revision-guarded writes and a durable preparation-job queue with FIFO claims, time-bounded lease tokens, renewal, cancellation and expired-lease recovery.
+- `packages/storage`: local SQLite metadata through Bun SQLite and Drizzle, checksummed migrations, append-only transition audit rows, hashed-id preview records with explicit bounded expiry, revision-guarded writes and a durable preparation-job queue with FIFO claims, time-bounded lease tokens, renewal, cancellation and expired-lease recovery.
 - `packages/sandbox`: typed `SandboxRuntime` contract, typed errors and structural create-spec validation; it has no adapter, so it provides no isolation or enforcement.
 - `packages/artifacts`: bounded static artifact manifests, deterministic release digests, streamed file integrity checks, and a private filesystem artifact store. The store validates each file against the manifest as it is streamed into private staging and publishes the complete artifact to the store with one atomic rename. It is an operator-owned local directory, not a served or deployed release.
+- `packages/gateway`: a Bun `fetch(Request) => Response` handler that serves one stored artifact per `{previewId}.preview.<base domain>` from its verified manifest only, behind a signed token and host-only cookie. It has no listener, TLS or Caddy configuration and is not exposed to anyone.
 
-Job execution by a runner, REST/MCP upload endpoints, preview routing, publish/rollback/delete, the dashboard, runtime isolation and gateway integration are not implemented. No API, runtime or environment acceptance is provided by this foundation.
+Job execution by a runner, REST/MCP upload endpoints, public preview exposure, publish/rollback/delete, the dashboard, runtime isolation and gateway integration are not implemented. No API, runtime or environment acceptance is provided by this foundation.
 
 Pending, not configured or provisioned: the operator approved a PostgreSQL platform server used only to provision per-project tenant databases (control-plane state stays in SQLite + Drizzle), plus Better Auth login per project, to be ordered after deploy and preview work. An ADR will record that decision before implementation. The preview target approved for later work is `{deployment-id}.preview.<domain>`, a per-deployment wildcard on an origin separate from management; see [Deployment lifecycle](docs/deployment-lifecycle.md).
 

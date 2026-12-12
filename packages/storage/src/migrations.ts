@@ -147,6 +147,49 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0002_previews",
+    sql: `
+CREATE TABLE previews (
+  id_hash TEXT PRIMARY KEY NOT NULL CHECK (length(id_hash) = 64 AND id_hash NOT GLOB '*[^0-9a-f]*'),
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  expires_at INTEGER NOT NULL,
+  deleted_at INTEGER CHECK (deleted_at IS NULL OR deleted_at >= 0),
+  CHECK (expires_at > created_at AND expires_at - created_at <= 604800000),
+  CHECK (expires_at - created_at >= 1000),
+  CHECK (deleted_at IS NULL OR deleted_at >= created_at)
+) STRICT;
+
+CREATE INDEX previews_artifact ON previews (project_id, digest);
+
+CREATE TRIGGER previews_no_replace
+BEFORE INSERT ON previews
+WHEN EXISTS (SELECT 1 FROM previews WHERE id_hash = NEW.id_hash)
+BEGIN
+  SELECT RAISE(ABORT, 'previews rows are never replaced');
+END;
+
+CREATE TRIGGER previews_no_delete
+BEFORE DELETE ON previews
+BEGIN
+  SELECT RAISE(ABORT, 'previews rows are never deleted');
+END;
+
+CREATE TRIGGER previews_guard_update
+BEFORE UPDATE ON previews
+WHEN OLD.deleted_at IS NOT NULL
+  OR NEW.id_hash <> OLD.id_hash
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.digest <> OLD.digest
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+BEGIN
+  SELECT RAISE(ABORT, 'previews: only deletion may be recorded');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

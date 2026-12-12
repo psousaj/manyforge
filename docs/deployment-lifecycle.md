@@ -1,6 +1,6 @@
 # Deployment lifecycle
 
-`packages/domain` implements the deployment-preparation state machine and `packages/storage` persists its state, plus a durable preparation job per deployment, in local SQLite. The foundation ends at preparation and durable job records; job execution by a runner, preview serving, publish, rollback and deletion are not implemented. This page records the implemented foundation; the remaining lifecycle is planned in [Requirements](requirements.md) and [Roadmap](../ROADMAP.md).
+`packages/domain` implements the deployment-preparation state machine and `packages/storage` persists its state, plus a durable preparation job per deployment, in local SQLite. The foundation ends at preparation and durable job records; job execution by a runner, public preview exposure, publish, rollback and deletion are not implemented. This page records the implemented foundation; the remaining lifecycle is planned in [Requirements](requirements.md) and [Roadmap](../ROADMAP.md).
 
 ## Preparation state machine
 
@@ -39,6 +39,7 @@ Migrations are explicit ordered SQL with SHA-256 checksums recorded in `schema_m
 - `deployments`: `id`, `project_id` (foreign key to `projects`, restricted delete), `idempotency_key`, `kind` (`source` or `artifact`), `status`, `during`, `failure_reason`, `revision`, `created_at`, `updated_at`; unique `(project_id, idempotency_key)`.
 - `deployment_transitions`: `deployment_id`, `seq` (1-based), `from_status`, `to_status`, `event`, `at`; primary key `(deployment_id, seq)`; triggers reject `INSERT OR REPLACE`, `UPDATE` and `DELETE`.
 - `preparation_jobs`: `seq` (autoincrement, FIFO order), `deployment_id` (unique, foreign key to `deployments`, restricted delete), `state` (`queued`, `leased`, `succeeded`, `failed` or `cancelled`), `enqueued_at`, `attempts`, `lease_token` (`mf1.<seq>.<attempts>.<nonce>`), `leased_at`, `lease_expires_at`, `finished_at`, `failure_reason`, `cancelled_while_leased`; checks mirror the lease, terminal, token and bound invariants below, partial indexes order queued rows and index lease expiry, and an update trigger rejects terminal rewrites and changes to job identity or decreasing `attempts`.
+- `previews` (migration 0002): `id_hash` (SHA-256 of the opaque preview id; the id itself is never stored), `project_id` (foreign key to `projects`, restricted delete), `digest`, `created_at`, `expires_at` (epoch ms; lifetime 1 s to 7 days enforced by `CHECK`), `deleted_at` (never before `created_at`). Triggers permit only recording a deletion once and reject `INSERT OR REPLACE` and `DELETE`, so a preview id can never be re-pointed, extended or erased. `PreviewStore.create` requires an explicit `ttlMs` and returns the random 128-bit id once; `resolve` returns the target only for a known, unexpired, undeleted preview; `delete` is idempotent. It does not check that the artifact exists.
 - `schema_migrations`: `id`, `checksum`.
 
 `during` is set only for `failed` and `cancelled` deployments, recording the preparation stage in which they stopped; `failure_reason` is set only for `failed`. `revision` equals the number of persisted transitions and is the optimistic-concurrency token. `applyEvent` validates the event with the domain state machine and writes the deployment row and transition row in one immediate transaction; stale revisions and invalid transitions write nothing.
@@ -79,15 +80,27 @@ Known limits:
 - A source that never yields a chunk cannot be interrupted by the store; the transport layer must bound it.
 - Stored files are not readable by a separate serving identity yet; granting that access is a later decision.
 
-## Preview target (approved, not implemented)
+## Preview serving core
 
-The operator approved this target for the preview work, which is not implemented:
+The operator approved this target for previews:
 
-- Each preview is served at `{deployment-id}.preview.<domain>`, a per-deployment wildcard host.
+- Each preview is served at `{previewId}.preview.<base domain>`, a per-preview wildcard host. The label is the opaque id returned by `PreviewStore.create`, not the deployment id.
 - Previews are served from an origin separate from the management interface. Management cookies are host-only.
 - Preview access has an expiry.
-- This approval makes no authentication or public-availability claim. Customer exposure still requires separate owner approval under [ADR 0007](adr/0007-static-artifact-only-mode.md).
+- This approval makes no public-availability claim. Customer exposure still requires separate owner approval under [ADR 0007](adr/0007-static-artifact-only-mode.md).
 - `/projects/{projectId}` is management and dashboard navigation only. It is not a preview address.
+
+`packages/gateway` implements the request handler only: `createPreviewGateway({ baseDomain, secret, previews, artifacts, now? })` returns `{ fetch(Request): Promise<Response> }`. There is no listener, TLS or Caddy configuration, and nothing creates previews from the REST API or publish flow yet.
+
+- Host: exactly one 32-hex label under `.preview.<baseDomain>`, case-insensitive, port stripped; anything else (extra labels, trailing dot, userinfo, other domains) is an empty 404.
+- Method: only GET and HEAD; anything else is 405 with `Allow`.
+- Access: an HMAC-SHA256 token (`createPreviewAccessToken`, `?mf_token=`) bound to the preview id and an expiry is exchanged for a `__Host-mf_preview` cookie (host-only, `Path=/`, `HttpOnly`, `Secure`, `SameSite=Lax`, signed with the earlier of the token and preview expiries) and a 303 that strips the token. The secret (at least 32 bytes) is trusted configuration. Without a valid token or cookie the response is an empty 404 before the preview is looked up, so unknown and unauthorized previews are indistinguishable. The preview id alone grants nothing.
+- Expiry: an unknown, expired or deleted preview is an empty 404 (for holders of valid credentials).
+- Paths: the raw request target is decoded once; NUL, control characters, backslash, encoded `/` `\` or NUL, dot segments and empty segments return an empty 400. Resolution uses only the verified manifest: `/` is `index.html`, `dir/` is `dir/index.html`, an exact path wins, and an extension-less last segment may map to `path.html` then `path/index.html`. Otherwise `404.html` is served with status 404 if the manifest has it, else an empty 404. Files on disk that the manifest does not list are never served.
+- Headers: fixed extension-to-type map with `application/octet-stream` fallback, `X-Content-Type-Options: nosniff`, `X-Robots-Tag: noindex`, ETag from the entry SHA-256 (with `304` on `If-None-Match`), `private, max-age=31536000, immutable` for `_astro/` and `private, no-cache` otherwise, `no-store` for error responses.
+- Integrity: `lookup` is cached per `(projectId, digest)` (64 entries, misses and failures are not cached). Each served file is also `lstat`ed for type and declared size immediately before streaming with `Bun.file`; a mismatch evicts the cache entry and returns an empty 500.
+
+Known limits: no range requests; the check between `lstat` and the read is not atomic against a hostile writer inside the store root (outside the store's trust model); stored files are `0600`, so the serving process must run as the store owner until a serving identity is decided; tokens are credentials in URLs until they expire.
 
 ## Planned operational contract
 
@@ -108,7 +121,7 @@ The following lifecycle operations remain unimplemented:
 - A worker that claims and executes queued jobs, any retry or attempt-limit policy, and isolated source builds.
 - Upload endpoints (REST/MCP) feeding the artifact store, and source upload with its validation.
 - Crash recovery and cleanup of `.staging/` residue, and directory-level fsync.
-- Preview URLs, routing and expiry.
+- A public listener, TLS and Caddy routing for previews, and any API that creates previews or mints access tokens.
 - Production publish, rollback, deletion, artifact retention and garbage collection.
 - Caddy routing, runtime health checks and reconciliation.
 - REST/MCP API and dashboard.

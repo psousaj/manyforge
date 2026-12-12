@@ -756,7 +756,7 @@ describe("migration 0001", () => {
       .map((r) => r.name);
 
   test("0001 is registered after 0000", () => {
-    expect(MIGRATIONS.map((m) => m.id)).toEqual(["0000_projects_deployments", "0001_preparation_jobs"]);
+    expect(MIGRATIONS.slice(0, 2).map((m) => m.id)).toEqual(["0000_projects_deployments", "0001_preparation_jobs"]);
   });
 
   test("upgrades a database holding real 0000 data and keeps every row and audit entry", () => {

@@ -31,4 +31,5 @@ Remove the opt-in flag or stop accepting artifacts. Existing published digests r
 - Authentication, per-project authorization, quotas, immutability, and deletion guards are verified by tests.
 - Preview is served from digest X; publishing digest X serves identical bytes; rollback restores the prior digest. Each step is evidenced.
 - Source-build, SSR and dynamic requests are rejected as unsupported in this mode.
+- Previews are served from a dedicated registrable domain that is neither an ancestor of nor a sibling under the management host, preferably listed on the Public Suffix List, so tenant pages cannot set cookies on each other or on management. The gateway refuses a management host under the preview base domain.
 - Exposure to customers remains unapproved until the owner approves it separately.

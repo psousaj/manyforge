@@ -15,6 +15,13 @@
     "packages/domain": {
       "name": "@manyforge/domain",
     },
+    "packages/gateway": {
+      "name": "@manyforge/gateway",
+      "dependencies": {
+        "@manyforge/artifacts": "workspace:*",
+        "@manyforge/storage": "workspace:*",
+      },
+    },
     "packages/sandbox": {
       "name": "@manyforge/sandbox",
     },
@@ -30,6 +37,8 @@
     "@manyforge/artifacts": ["@manyforge/artifacts@workspace:packages/artifacts"],
 
     "@manyforge/domain": ["@manyforge/domain@workspace:packages/domain"],
+
+    "@manyforge/gateway": ["@manyforge/gateway@workspace:packages/gateway"],
 
     "@manyforge/sandbox": ["@manyforge/sandbox@workspace:packages/sandbox"],
 
