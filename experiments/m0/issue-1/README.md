@@ -1,0 +1,168 @@
+# M0 #1 diagnostic fixture (not production code)
+
+Pinned: Bun 1.4.5 (linux-x64, glibc), `@boxlite-ai/boxlite` 0.16.4 (exact, integrity-locked in `bun.lock`).
+Guest image: `alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`
+(alpine 3.22.8 OCI index; see `src/constants.ts`).
+
+## Real-KVM lifecycle probe (for a hosted/ephemeral Linux x64 runner)
+
+```sh
+cd experiments/m0/issue-1
+bun install --frozen-lockfile --ignore-scripts
+bun run kvm          # no arguments, no required environment variables
+```
+
+`bun run kvm` is `bash scripts/pidns-launch.sh bun src/kvm-lifecycle.ts`: the supervisor runs as **PID 1 of a
+fresh, unprivileged PID namespace** with a namespace-local `/proc`:
+
+```sh
+unshare --user --map-current-user --pid --fork --mount-proc --kill-child=SIGKILL -- <exe> ...
+```
+
+Reason: pinned BoxLite 0.16.4 signals numeric PIDs (`src/boxlite/src/vmm/controller/shim.rs`,
+`graceful_stop` calls `libc::kill(pid, ..)`, force-remove path included). Outside a private PID namespace a
+reused PID could reach an unrelated host process. Inside it, only processes of this run exist for the SDK.
+No `sudo`, no sysctl/AppArmor/permission/firewall change is made for this. The existing scoped
+`setfacl` on `/dev/kvm` in the workflow (ephemeral hosted runner only) is unrelated and unchanged.
+
+Preflight (exit **2**, no fallback, never runs on the host instead): the PID-namespace facts below, Linux x64,
+Bun == 1.4.5, SDK == 0.16.4, `/dev/kvm` openable `O_RDWR` by the current user. Namespace facts
+(`src/pidns.ts`): supervisor is PID 1; `readlink /proc/self` and `NSpid` show only namespace-local ids;
+launcher-recorded outer namespace (`MF1_OUTER_PIDNS`) differs from ours; `/proc` holds exactly PID 1; no effective
+capabilities; `uid_map` is a single-uid mapping. Any unreadable fact fails. `bun run pidns:check` verifies
+just this (no SDK, no KVM).
+
+Reproducible commands (from `experiments/m0/issue-1`):
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run test            # pure decision/static tests, no microVM, no namespace
+bun run pidns:check     # namespace gating only
+bun run kvm             # real BoxLite lifecycle, source mode
+bun run kvm:compiled    # builds out/kvm-lifecycle-compiled, runs it through the same launcher
+```
+
+The only automated runner is `.github/workflows/m0-kvm.yml` (manual `workflow_dispatch`, `contents: read`, one
+`kvm` job on `ubuntu-24.04`, no environments/secrets): `gh workflow run m0-kvm.yml` (dispatch is the human
+owner's decision; it has not been dispatched).
+
+Evidence report (what ran, what did not): [`docs/validation/m0-issue-1.md`](../../../docs/validation/m0-issue-1.md).
+Pinned upstream sources relied on (v0.16.4):
+[`box_impl.rs#L3264-L3309`](https://github.com/boxlite-ai/boxlite/blob/v0.16.4/src/boxlite/src/litebox/box_impl.rs#L3264-L3309),
+[`rt_impl.rs#L1321-L1374`](https://github.com/boxlite-ai/boxlite/blob/v0.16.4/src/boxlite/src/runtime/rt_impl.rs#L1321-L1374),
+[`runtime/lock.rs`](https://github.com/boxlite-ai/boxlite/blob/v0.16.4/src/boxlite/src/runtime/lock.rs),
+[`tests/copy.rs`](https://github.com/boxlite-ai/boxlite/blob/v0.16.4/src/boxlite/tests/copy.rs).
+
+Why phases: `JsBoxlite.close()` is a no-op and a BoxLite home is guarded by an exclusive `flock`,
+so a second runtime exists only after the first process exited. The supervisor runs each phase as an
+**owned child process**, signals only that child (SIGKILL on its single timeout), and starts another
+phase only after `close` (or a confirmed spawn failure). Phase children take only `--phase <name> <dir>`
+plus `MF1_RUN_ID` and refuse anything but a supervisor-issued, owned `0700` non-symlink run directory.
+`run.json` binds the run to the supervisor's PID namespace id, PID 1 start time and a random handshake key.
+Before the native SDK is imported (and before any evidence file is written) a phase child must (a) repeat the
+namespace-local procfs / `NSpid` / single-uid `uid_map` / no-capabilities / bound-namespace / parent==PID 1
+checks and (b) complete a bounded IPC challenge over the channel the supervisor spawned it with
+(`src/handshake.ts`: supervisor hello+MAC, child MAC, supervisor go, all HMAC-SHA256 over run id, phase,
+namespace id, the child's namespace pid and a fresh challenge; 5 s bounds; the child closes the channel
+before the SDK loads so a detached VM cannot inherit it). A hand-started or adopted (reparented to PID 1)
+`--phase` has no live supervisor channel and exits 2; outside a real PID namespace it fails the checks in (a).
+This is an accident/adoption guard; a hostile actor with the same UID who can read the private run directory or
+alter the code is not a security boundary here.
+
+1. `create` - digest-pinned image, detached box, loopback-only auto-allocated host port. The box
+   id is written durably to `ev/owned.json` as soon as it is known, then pid/`startedAt`, then the
+   host port. Published ports come from the **started handle's** `box.info()` (unresolved for an
+   unattached handle upstream). Exec ok / exact exit 7 / guest-shell 127, copyIn/copyOut under `/root`
+   with sha256, `/bin/busybox nc` responder serving a per-run token. Exits **without** shutdown.
+2. `reattach` - new process: before any exec, runtime metadata (`getInfo` pid + `startedAt`), the saved
+   port's real `/proc/net/tcp{,6}` loopback listener and the served token must match; only then
+   `get`/exec, after which `b.info()` must show the same published port. Missing box: `get()==null`,
+   `remove()` -> `not_found`. Exits without shutdown.
+3. `remove` - same instance after two generations; stop + non-force remove. After the worker exited, the
+   **supervisor** independently requires: the recorded VM pid gone (an inert zombie counts as gone, as in
+   upstream `is_process_alive`; PID 1 does not reap orphans), no listener on the recorded port, and **no
+   process left in the private namespace** besides itself (polled up to 10 s, read-only), plus an
+   unmodified worker `verified: true`. Never the DB row, never only the launcher pid. The worker's exit code
+   is only a claim: `PASS remove` is printed (and the run can pass) only after this independent check; this
+   is the **primary** verdict.
+4. `cleanup` - only if removal was not verified. SDK `stop` + **non-force** `remove` of the recorded box only
+   (the force-remove fallback was deleted); refuses unknown boxes; then the same independent check. Anything
+   unverifiable (unknown identity, live pid, listener, residual process, unreadable `/proc`) preserves the
+   private run directory (`$TMPDIR/mf1-*`) and reports its path. This **recovery** verdict is kept separate:
+   `remove` unverified + `cleanup` verified still exits **1**; JSON `cleanup.nature` is `primary-verified`,
+   `recovery-verified` or `unverified`, with `primaryRemove` and `recoveryCleanup` problems listed apart.
+
+Containment is not cleanup: if processes remain, the result says `containedByNamespaceTeardown: true` with
+`residualProcesses` (`pid:comm:state`, no command lines) and exit is **1**; the namespace teardown that kills
+them when the supervisor exits is never counted as SDK cleanup success. Nothing outside the owned phase
+children is ever signalled.
+
+Loopback reads of the published port use `fetch(..., { redirect: "error" })` (`src/loopback-http.ts`); a 3xx
+from the guest is a failure and its destination is never contacted.
+
+Exit codes: 0 pass (only an independently verified primary remove), 1 failure / unverified cleanup, 2 preflight (incl. PID-namespace isolation), 130/143
+interrupted. Phase bounds: create 8 min, others 2 min. Result JSON (`schema .../4`, incl. `isolation` facts):
+stdout and `out/kvm-lifecycle-result.json` (`KVM_RESULT_PATH` overrides), written on every outcome incl.
+mismatches. No host-wide process scanning, no command-line logging; `/proc/net/tcp` read/parse errors are
+failures, never an empty table (only an absent `tcp6` is accepted).
+
+Compiled variant: `bun run kvm:compiled` (the workflow runs it after the source run, through the same
+launcher) builds `out/kvm-lifecycle-compiled` with the addon embedded; it re-invokes itself for phases.
+Result file: `out/kvm-lifecycle-compiled-result.json`, `"mode": "compiled"`. Not a clean-host proof.
+
+### Real vs. test-double
+
+* **Real BoxLite lifecycle checks** (only when the workflow/KVM run executes): everything in phases
+  `create`/`reattach`/`remove`/`cleanup` and the `/proc` population + listener checks in the supervisor.
+* **Pure tests with fabricated facts / in-memory channels / loopback synthetic responders** (`bun run test`:
+  `pidns`, `verdict`, `handshake`, `loopback-http`, `static-contract`): namespace gating, `/proc` parsing,
+  zombie/residual classification, the removal verdict and primary-vs-recovery exit decision, handshake
+  accept/reject (incl. no supervisor / foreign key / wrong pid or phase), 302 not followed (a second loopback
+  responder is never hit), and static properties of the launcher/workflow/package scripts. They create no
+  namespace and no microVM and are **not** KVM or hardware evidence. They run locally only: the Actions
+  workflow is deliberately KVM-only and has no unit-test step.
+
+### Status and limits
+
+**No VM phase and no PID namespace has ever been run for this fixture** (the dev host has no usable KVM
+and nothing here was executed locally). Static validation actually run (Bun 1.4.5, frozen lockfile, no
+microVM/namespace): `bun run typecheck` clean; `bun test src` 46 pass / 0 fail (5 files; fabricated facts, in-memory channels, loopback responders);
+`bash -n scripts/pidns-launch.sh` ok; `actionlint` 1.7.12 on `.github/workflows/m0-kvm.yml` clean (shellcheck
+integration not available, so inline shell is not shellcheck-linted); `bun run build:kvm-compiled` compiles
+(23 modules, built only, not executed); repo root `bun run test` 102 pass and `bun run typecheck` clean.
+Empirical unknowns the first workflow run must settle:
+
+* whether `ubuntu-24.04` hosted runners allow the unprivileged user+PID+mount namespace (AppArmor
+  `kernel.apparmor_restrict_unprivileged_userns`, `user.max_user_namespaces`). If not, the job fails closed at
+  `pidns:check`; host controls are deliberately not edited and nothing falls back;
+* whether BoxLite 0.16.4's own jailer (it references bubblewrap/cgroup reaping, `jailer::reap_box`) and the
+  libkrun shim work inside that nested unprivileged namespace, and whether `/dev/kvm` access (ACL) still works in it;
+* whether `readdir /proc` shows only helper processes the SDK is expected to have (anything else left after
+  `remove` is, by design, a failure);
+* first-run assumptions: detached box survives creator exit, `box.info()` resolves the port on the started
+  handle and on `b.info()` after attach, `busybox nc -ll -e` under `setsid` keeps serving.
+
+Known limits (fail closed): socket identity is not recorded. The launcher uses a separate mount namespace
+for its local `/proc` but shares the host network and does not isolate the rest of the filesystem. This is
+signal/PID containment, not tenant isolation; teardown of residual processes is a reported failure.
+
+## Import / compiled-executable diagnostics (no KVM needed)
+
+```sh
+bun run typecheck
+bun run build:probe            # compiled, addon NOT embedded
+bun run build:probe-embedded   # compiled, addon embedded via `with { type: "file" }`
+```
+
+Observed with Bun 1.4.5 / SDK 0.16.4 (see the evidence report for exact results):
+
+1. `bun build --compile` fails unless `--external playwright-core` is passed (lazy optional peer
+   import in `browserbox.js`).
+2. The compiled `native-probe` does **not** embed the `.node` (napi loader uses `createRequire`),
+   so import fails in a clean userland: "Cannot find native binding".
+3. `native-probe-embedded` embeds the 98 MB `.node`; Bun extracts it to
+   `$TMPDIR/.bun-<uid>-<hash>.node` (persists after exit) and dlopens it. `$TMPDIR` must allow
+   exec mappings (Docker `--tmpfs` defaults to `noexec` and fails with
+   "failed to map segment from shared object").
+4. Import succeeds without KVM; constructing `JsBoxlite` does not
+   (`unsupported: KVM could not be opened.` / `KVM is not available on this host.`).

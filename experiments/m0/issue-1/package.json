@@ -1,0 +1,27 @@
+{
+  "name": "manyforge-m0-issue-1",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "M0 #1 diagnostic fixture. Not production code; never imported by ManyForge.",
+  "engines": {
+    "bun": "1.4.5"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "bun test src",
+    "pidns:check": "bash scripts/pidns-launch.sh bun src/pidns-check.ts",
+    "build:probe": "bun build --compile --target=bun-linux-x64 --external playwright-core --outfile=out/native-probe src/native-probe.ts",
+    "build:probe-embedded": "bun build --compile --target=bun-linux-x64 --external playwright-core --outfile=out/native-probe-embedded src/native-probe-embedded.ts",
+    "kvm": "bash scripts/pidns-launch.sh bun src/kvm-lifecycle.ts",
+    "build:kvm-compiled": "bun build --compile --target=bun-linux-x64 --external playwright-core --outfile=out/kvm-lifecycle-compiled src/kvm-compiled.ts",
+    "kvm:compiled": "bun run build:kvm-compiled && bash scripts/pidns-launch.sh out/kvm-lifecycle-compiled"
+  },
+  "dependencies": {
+    "@boxlite-ai/boxlite": "0.16.4"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
+  }
+}

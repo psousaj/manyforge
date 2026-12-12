@@ -1,0 +1,179 @@
+name: M0 KVM validation
+
+# Manual-only gate for the M0 hardware-isolation experiments (issue #1).
+# GitHub-hosted runners are disposable VMs; this workflow never runs on
+# pull_request/push/schedule, uses no secrets and has no write permissions.
+# KVM availability is NOT assumed: the preflight below is authoritative and
+# fails closed. There is no host-execution fallback.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m0-kvm
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kvm:
+    name: kvm (ubuntu-24.04 x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUN_VERSION: "1.4.5"
+    steps:
+      - name: Check out repository
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Bun
+        # oven-sh/setup-bun v2.2.0
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.4.5"
+          no-cache: true
+
+      - name: Record environment and verify toolchain
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          echo "runner_environment=${RUNNER_ENVIRONMENT:-unknown} os=${RUNNER_OS:-?} arch=${RUNNER_ARCH:-?}"
+          echo "image=${ImageOS:-?} ${ImageVersion:-?}"
+          uname -srvm
+          echo "runner_user=$(id -un) $(id)"
+          grep -m1 'model name' /proc/cpuinfo || true
+          grep -c -E '(vmx|svm)' /proc/cpuinfo | sed 's/^/cpu_virt_flag_lines=/' || true
+          ls -l /dev/kvm || echo "/dev/kvm: not present"
+          [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] || { echo "::error::expected a GitHub-hosted runner"; exit 1; }
+          [ "${RUNNER_ARCH:-}" = "X64" ] || { echo "::error::expected x64 runner"; exit 1; }
+          actual="$(bun --version)"
+          echo "bun=${actual}"
+          [ "${actual}" = "${BUN_VERSION}" ] || { echo "::error::expected Bun ${BUN_VERSION}, got ${actual}"; exit 1; }
+
+      - name: KVM preflight (open, API version 12, KVM_CREATE_VM)
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          probe="${RUNNER_TEMP}/kvm_probe.py"
+          cat > "${probe}" <<'PY'
+          import errno, fcntl, os, sys
+
+          KVM_GET_API_VERSION = 0xAE00  # _IO(0xAE, 0x00)
+          KVM_CREATE_VM = 0xAE01        # _IO(0xAE, 0x01)
+
+          try:
+              fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+          except OSError as e:
+              print(f"kvm_probe: open(/dev/kvm) failed: errno={e.errno} ({errno.errorcode.get(e.errno)}): {e.strerror}")
+              sys.exit(3 if e.errno in (errno.EACCES, errno.EPERM) else 2)
+          try:
+              ver = fcntl.ioctl(fd, KVM_GET_API_VERSION)
+              print(f"kvm_probe: KVM_GET_API_VERSION={ver}")
+              if ver != 12:
+                  print("kvm_probe: unexpected API version (need 12)")
+                  sys.exit(4)
+              try:
+                  vm = fcntl.ioctl(fd, KVM_CREATE_VM, 0)
+              except OSError as e:
+                  print(f"kvm_probe: KVM_CREATE_VM failed: errno={e.errno} ({errno.errorcode.get(e.errno)}): {e.strerror}")
+                  sys.exit(5)
+              os.close(vm)
+              print("kvm_probe: KVM_CREATE_VM ok")
+          finally:
+              os.close(fd)
+          PY
+
+          rc=0
+          python3 "${probe}" || rc=$?
+
+          if [ "${rc}" -eq 3 ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ -c /dev/kvm ]; then
+            # Device exists but the runner user may not open it. This is a
+            # disposable GitHub-hosted VM: grant only this user rw via a scoped
+            # ACL entry (no chmod 0666, nothing runs as root besides setfacl).
+            runner_user="$(id -un)"
+            echo "/dev/kvm present but not openable by ${runner_user}; adding scoped ACL"
+            command -v setfacl >/dev/null || { echo "::error::setfacl unavailable; failing closed"; exit 1; }
+            sudo setfacl -m "u:${runner_user}:rw" /dev/kvm
+            getfacl /dev/kvm || true
+            rc=0
+            python3 "${probe}" || rc=$?
+          fi
+
+          if [ "${rc}" -ne 0 ]; then
+            echo "::error::KVM preflight failed (code ${rc}); hardware validation cannot proceed. No host fallback."
+            exit 1
+          fi
+          ls -l /dev/kvm
+
+      - name: Unprivileged PID-namespace preflight (fails closed)
+        # Pinned BoxLite 0.16.4 signals numeric PIDs, so both supervisors must be PID 1 of a fresh unprivileged
+        # PID namespace with a namespace-local /proc. This only creates and inspects such a namespace: no sudo,
+        # no sysctl, no AppArmor/permission/firewall change. If the runner forbids it (e.g. AppArmor's
+        # unprivileged-userns restriction), the job FAILS here; whether ubuntu-24.04 permits it is an open
+        # empirical question until this step has run. Nothing falls back to running without isolation.
+        working-directory: experiments/m0/issue-1
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          unshare --version || true
+          for k in kernel/apparmor_restrict_unprivileged_userns user/max_user_namespaces kernel/unprivileged_userns_clone; do
+            if [ -r "/proc/sys/${k}" ]; then echo "${k}=$(cat "/proc/sys/${k}")"; else echo "${k}=(absent)"; fi
+          done
+          bun run pidns:check
+
+      - name: Install experiment dependencies
+        working-directory: experiments/m0/issue-1
+        timeout-minutes: 5
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: "Run M0 #1 KVM experiment (source, PID 1 of a private PID namespace)"
+        # `bun run kvm` = scripts/pidns-launch.sh bun src/kvm-lifecycle.ts
+        working-directory: experiments/m0/issue-1
+        timeout-minutes: 20
+        run: bun run kvm
+
+      - name: "Run M0 #1 compiled KVM lifecycle (embedded addon)"
+        # Runs only after the source-mode KVM lifecycle passed. The build is a
+        # prerequisite to the real compiled KVM run, never a standalone check.
+        # The executable is copied to a private directory with no node_modules
+        # (and none in any parent) and run from there. Derived output (result
+        # JSON, Bun's extracted addon, BoxLite homes) stays in that directory.
+        # This is NOT a clean-userland proof: the build and runner still have
+        # Bun, Node and the installed fixture on the host.
+        working-directory: experiments/m0/issue-1
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          fixture="${PWD}"
+          bun run build:kvm-compiled
+
+          # Short path: BoxLite uses unix sockets under $TMPDIR (108-byte limit).
+          iso="$(mktemp -d "${RUNNER_TEMP}/mf1c.XXXXXX")"
+          chmod 0700 "${iso}"
+          mkdir "${iso}/run" "${iso}/tmp"
+          install -m 0700 "${fixture}/out/kvm-lifecycle-compiled" "${iso}/run/kvm-lifecycle-compiled"
+
+          d="${iso}/run"
+          while [ "${d}" != "/" ]; do
+            [ ! -e "${d}/node_modules" ] || { echo "::error::node_modules visible at ${d}"; exit 1; }
+            d="$(dirname "${d}")"
+          done
+
+          result="${iso}/run/kvm-lifecycle-compiled-result.json"
+          show_result() {
+            echo "--- compiled KVM result (${result})"
+            if [ -f "${result}" ]; then cat "${result}"; else echo "no result file produced"; fi
+          }
+          trap show_result EXIT
+
+          cd "${iso}/run"
+          # The compiled supervisor is PID 1 of its own fresh unprivileged PID namespace, like the source run.
+          TMPDIR="${iso}/tmp" KVM_RESULT_PATH="${result}" bash "${fixture}/scripts/pidns-launch.sh" ./kvm-lifecycle-compiled
