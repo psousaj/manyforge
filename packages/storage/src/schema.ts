@@ -152,6 +152,9 @@ export const apiTokens = sqliteTable("api_tokens", {
 });
 
 export const PROJECT_AUTH_STATES = ["provisioning", "ready", "failed"] as const;
+/** Why a project's Data is held out of service (migration 0007's CHECK lists exactly these). */
+export const PROJECT_DATA_HOLD_REASONS = ["preexisting_state_unsafe", "admin_role_unsafe"] as const;
+export type ProjectDataHoldReason = (typeof PROJECT_DATA_HOLD_REASONS)[number];
 export const AUTH_PROVIDERS = ["google", "github"] as const;
 export type AuthProvider = (typeof AUTH_PROVIDERS)[number];
 
@@ -222,4 +225,6 @@ export const projectData = sqliteTable("project_data", {
   configVersion: integer("config_version").notNull(),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
+  /** Migration 0007. NULL: not held. Otherwise why the project is held out of service. */
+  holdReason: text("hold_reason", { enum: PROJECT_DATA_HOLD_REASONS }),
 });

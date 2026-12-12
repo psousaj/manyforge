@@ -506,6 +506,18 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0007_project_data_hold",
+    // Appended (0000-0006 are untouched). Records why a project's Data is held out of service after a
+    // refused re-drive (docs/data.md, "Requirements for Block 2", item 6). NULL means no hold. ADD COLUMN
+    // keeps every existing row, its rowid and the three project_data triggers as they are; the new
+    // column is mutable on purpose (the identity/version guard does not name it).
+    sql: `
+ALTER TABLE project_data ADD COLUMN hold_reason TEXT CHECK (
+  hold_reason IS NULL OR hold_reason IN ('preexisting_state_unsafe', 'admin_role_unsafe')
+);
+`,
+  },
 ];
 
 export class MigrationError extends Error {
