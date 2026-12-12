@@ -1,18 +1,23 @@
 # M0 issue #1 — runtime probe validation
 
-Status: evidence recorded 2026-12-12 against HEAD `2585447`. Issue #1 and the M0 gate remain
-open. In the current revision both lifecycle entries are gated on a private PID namespace; each
-phase child must also complete a bounded supervisor handshake before the SDK is imported. The
-PID-namespace gate, a KVM VM, a GitHub Actions run and a clean-host VM were **not** executed for
-this revision. Earlier WSL2 and Docker addon observations are retained at the end of this report
-as prior-probe history.
+Status: local preparation evidence recorded 2026-12-12 against HEAD `2585447`; the first GitHub
+Actions dispatch ran commit `d92cd7d` (`d92cd7da6ec1141fe72ebab63c7abcef1be8e753`) the same day.
+Issue #1 and the M0 gate remain open. In the current revision both lifecycle entries are gated on
+a private PID namespace; each phase child must also complete a bounded supervisor handshake
+before the SDK is imported. The first dispatch (run
+[49003053762](https://github.com/psousaj/manyforge/actions/runs/49003053762)) passed the real-KVM
+preflight on the hosted Ubuntu 24.04 x64 runner but failed to create the unprivileged PID
+namespace, so both lifecycle steps were skipped. No VM, SDK lifecycle or clean-host VM ran.
+Earlier WSL2 and Docker addon observations are retained at the end of this report as prior-probe
+history.
 
 ## Scope
 
 - Fixture: `experiments/m0/issue-1` (diagnostic fixture, not production code).
 - Workflow: `.github/workflows/m0-kvm.yml` (manual-only).
-- Current baseline: HEAD `2585447`. The historical evidence below was recorded before this
-  revision and is not attributed to this baseline.
+- Current baseline: HEAD `d92cd7d`, the commit the first dispatch ran. The local preparation
+  checks were recorded against the earlier HEAD `2585447`. The historical evidence below was
+  recorded before this revision and is not attributed to this baseline.
 - Pinned inputs: Bun 1.4.5 (linux-x64, glibc), `@boxlite-ai/boxlite` 0.16.4, guest
   `alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`
   (alpine 3.22.8 OCI index).
@@ -59,8 +64,9 @@ preflight and only then starts the lifecycle.
 
 ## Current revision: local final preparation checks
 
-Run from `experiments/m0/issue-1`; `actionlint` runs from the repository root. These are local
-static/unit/build checks: no PID namespace, microVM, KVM device or GitHub runner was used.
+Run from `experiments/m0/issue-1`; `actionlint` runs from the repository root. These local
+static/unit/build checks used no PID namespace, microVM, KVM device or GitHub runner; the hosted
+dispatch is recorded below.
 
 | Command | Result |
 |---|---|
@@ -83,10 +89,11 @@ Separately, at the repository root, `bun run typecheck` and `bun run test` (102 
 earlier. They are not part of this fixture's final preparation and were not re-run for this
 report.
 
-## Workflow status
+## Workflow status and first dispatch
 
 `.github/workflows/m0-kvm.yml` is `workflow_dispatch` only, with `contents: read`, no environments
-or secrets and pinned action revisions. It has one `kvm` job on `ubuntu-24.04` and:
+or secrets and pinned action revisions. It has one `kvm` job on `ubuntu-22.04` for one next
+attempt (the first dispatch used `ubuntu-24.04`; see below) and:
 
 1. verifies the GitHub-hosted x64 runner and Bun 1.4.5;
 2. runs the real-KVM Python preflight (open `/dev/kvm`, `KVM_GET_API_VERSION` 12,
@@ -97,12 +104,35 @@ or secrets and pinned action revisions. It has one `kvm` job on `ubuntu-24.04` a
 6. builds the compiled lifecycle, copies it into a fresh private directory with no `node_modules`
    at that path or any parent, and runs it through the launcher.
 
+The first real dispatch ran on 2026-12-12 against `d92cd7d`:
+<https://github.com/psousaj/manyforge/actions/runs/49003053762> (job 150724140097, elapsed 10 s).
+It used the GitHub-hosted Ubuntu 24.04 x64 image (`ImageOS=ubuntu24`,
+`ImageVersion=20261129.29.1`) with Bun 1.4.5.
+
+- The toolchain step passed: the runner reported `github-hosted`, `X64` and Bun 1.4.5.
+- The real-KVM preflight passed on the runner: `/dev/kvm` opened read-write,
+  `KVM_GET_API_VERSION` returned 12, and `KVM_CREATE_VM` succeeded. This is real-KVM evidence
+  for the workflow preflight only, not for the SDK lifecycle.
+- The PID-namespace step failed while creating the unprivileged namespace: `unshare: write
+  failed /proc/self/uid_map: Operation not permitted` (util-linux 2.39.3). The step also observed
+  `kernel.apparmor_restrict_unprivileged_userns=1`,
+  `kernel.unprivileged_userns_clone=1` and `user.max_user_namespaces=55554`. The run reports the
+  permission failure; it does not establish a causal mechanism beyond that.
+- The source and compiled lifecycle steps were skipped, so no SDK lifecycle, VM or compiled run
+  occurred.
+
+The job failed closed at the PID-namespace step: nothing relaxed isolation, and no sysctl or
+AppArmor change was made to enable the namespace. The next attempt moves the job to
+`ubuntu-22.04` with identical guards, no host control change and no relaxed isolation, to test
+whether that image permits the unprivileged namespace. Ubuntu 22.04 is a supported hosted label
+but is queued for deprecation (`actions/runner-images` issue #14254); it is not a product target,
+and the workflow does not assume the next attempt will pass. The next attempt has not run.
+
 Unit tests are local only; the workflow has no unit-test step. The isolated compiled directory
 avoids fixture `node_modules` ancestry, but the runner still has Bun and Node installed. That is
 not a clean-host proof.
 
-The workflow has not been dispatched or published, and no GitHub run exists. Commands for a later
-dispatch, when the owner decides to run it:
+Commands for a later dispatch:
 
 ```sh
 gh workflow run m0-kvm.yml
@@ -112,9 +142,10 @@ gh run watch <run-id>
 
 ## Limits and open items
 
-- No current-revision environment test ran: no PID namespace, no KVM VM, no GitHub runner and no
-  clean-host VM. The current-revision evidence is limited to the local static/unit/build checks
-  above and the code they inspect.
+- One GitHub Actions run was made, but it stopped at the PID-namespace preflight: no PID
+  namespace was created, no VM phase ran and no clean-host VM was used. The lifecycle evidence is
+  limited to the failed preflight plus the local static/unit/build checks above and the code they
+  inspect. The next attempt on `ubuntu-22.04` has not run.
 - Source and compiled modes are designed to run as PID 1 of a private, unprivileged PID namespace
   with no `sudo` or sysctl change. The launcher records the outer namespace and the supervisor
   requires a different one; nothing changes the host namespace. The private namespace has a
@@ -264,4 +295,6 @@ an executable tmpfs because Bun extracts the embedded `.node` there.
   `experiments/m0/issue-1/out/kvm-lifecycle-compiled-result.json` (schema `.../3`, prior
   revision)
 - Workflow: `.github/workflows/m0-kvm.yml`
+- First GitHub Actions dispatch: <https://github.com/psousaj/manyforge/actions/runs/49003053762>
+  (job 150724140097, commit `d92cd7d`)
 - This report: `docs/validation/m0-issue-1.md`

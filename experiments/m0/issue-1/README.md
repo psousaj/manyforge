@@ -43,8 +43,12 @@ bun run kvm:compiled    # builds out/kvm-lifecycle-compiled, runs it through the
 ```
 
 The only automated runner is `.github/workflows/m0-kvm.yml` (manual `workflow_dispatch`, `contents: read`, one
-`kvm` job on `ubuntu-24.04`, no environments/secrets): `gh workflow run m0-kvm.yml` (dispatch is the human
-owner's decision; it has not been dispatched).
+`kvm` job, no environments/secrets): `gh workflow run m0-kvm.yml`. It was first dispatched on 2026-12-12 against
+commit `d92cd7d` on hosted `ubuntu-24.04`; the real-KVM preflight passed but the PID-namespace preflight failed
+closed, so both lifecycle steps were skipped ([run 49003053762](https://github.com/psousaj/manyforge/actions/runs/49003053762),
+job 150724140097, 10 s). The job now targets `ubuntu-22.04` for one next attempt, with identical guards and no host
+control change or relaxed isolation. Ubuntu 22.04 is a supported hosted label but is queued for deprecation
+(`actions/runner-images` issue #14254), not a product target. The next attempt has not run.
 
 Evidence report (what ran, what did not): [`docs/validation/m0-issue-1.md`](../../../docs/validation/m0-issue-1.md).
 Pinned upstream sources relied on (v0.16.4):
@@ -124,19 +128,30 @@ Result file: `out/kvm-lifecycle-compiled-result.json`, `"mode": "compiled"`. Not
 
 ### Status and limits
 
-**No VM phase and no PID namespace has ever been run for this fixture** (the dev host has no usable KVM
-and nothing here was executed locally). Static validation actually run (Bun 1.4.5, frozen lockfile, no
-microVM/namespace): `bun run typecheck` clean; `bun test src` 46 pass / 0 fail (5 files; fabricated facts, in-memory channels, loopback responders);
+**No VM phase has run and no complete PID namespace has been entered for this fixture.** The dev host
+has no usable KVM (prior WSL2 observation in the evidence report). The first workflow
+dispatch ([run 49003053762](https://github.com/psousaj/manyforge/actions/runs/49003053762), `ubuntu-24.04`) passed
+the real-KVM preflight (`/dev/kvm` open, `KVM_GET_API_VERSION=12`, `KVM_CREATE_VM` ok) but failed to create the
+unprivileged PID namespace: `unshare: write failed /proc/self/uid_map: Operation not permitted` (util-linux
+2.39.3). The step observed `kernel.apparmor_restrict_unprivileged_userns=1`,
+`kernel.unprivileged_userns_clone=1` and `user.max_user_namespaces=55554`; the run reports the permission failure
+and not a causal mechanism beyond it. Both lifecycle steps (source and compiled) were skipped. Static validation
+actually run locally (Bun 1.4.5, frozen lockfile, no microVM/namespace): `bun run typecheck` clean; `bun test src`
+46 pass / 0 fail (5 files; fabricated facts, in-memory channels, loopback responders);
 `bash -n scripts/pidns-launch.sh` ok; `actionlint` 1.7.12 on `.github/workflows/m0-kvm.yml` clean (shellcheck
 integration not available, so inline shell is not shellcheck-linted); `bun run build:kvm-compiled` compiles
 (23 modules, built only, not executed); repo root `bun run test` 102 pass and `bun run typecheck` clean.
-Empirical unknowns the first workflow run must settle:
 
-* whether `ubuntu-24.04` hosted runners allow the unprivileged user+PID+mount namespace (AppArmor
-  `kernel.apparmor_restrict_unprivileged_userns`, `user.max_user_namespaces`). If not, the job fails closed at
-  `pidns:check`; host controls are deliberately not edited and nothing falls back;
+The next attempt uses `ubuntu-22.04`, with identical guards and no host control change or relaxed isolation.
+Empirical unknowns:
+
+* whether the hosted runner image permits the unprivileged user+PID+mount namespace. On `ubuntu-24.04` (image
+  `ubuntu24` `20261129.29.1`) it did not: `unshare` failed at `uid_map` with `Operation not permitted` and the job
+  failed closed at `pidns:check`. Whether `ubuntu-22.04` permits it is the open question for the next attempt;
+  host controls are deliberately not edited and nothing falls back;
 * whether BoxLite 0.16.4's own jailer (it references bubblewrap/cgroup reaping, `jailer::reap_box`) and the
-  libkrun shim work inside that nested unprivileged namespace, and whether `/dev/kvm` access (ACL) still works in it;
+  libkrun shim work inside that nested unprivileged namespace, and whether `/dev/kvm` access (ACL) still works in
+  it. Not reached yet: the first run stopped at namespace creation;
 * whether `readdir /proc` shows only helper processes the SDK is expected to have (anything else left after
   `remove` is, by design, a failure);
 * first-run assumptions: detached box survives creator exit, `box.info()` resolves the port on the started

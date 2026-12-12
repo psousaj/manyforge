@@ -21,8 +21,8 @@ defaults:
 
 jobs:
   kvm:
-    name: kvm (ubuntu-24.04 x64)
-    runs-on: ubuntu-24.04
+    name: kvm (ubuntu-22.04 x64)
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
       BUN_VERSION: "1.4.5"
@@ -117,8 +117,8 @@ jobs:
         # Pinned BoxLite 0.16.4 signals numeric PIDs, so both supervisors must be PID 1 of a fresh unprivileged
         # PID namespace with a namespace-local /proc. This only creates and inspects such a namespace: no sudo,
         # no sysctl, no AppArmor/permission/firewall change. If the runner forbids it (e.g. AppArmor's
-        # unprivileged-userns restriction), the job FAILS here; whether ubuntu-24.04 permits it is an open
-        # empirical question until this step has run. Nothing falls back to running without isolation.
+        # unprivileged-userns restriction), the job FAILS here. Nothing falls back to running without
+        # isolation. Ubuntu 24.04 denied uid_map on run 49003053762; the next probe uses 22.04 unchanged.
         working-directory: experiments/m0/issue-1
         timeout-minutes: 2
         run: |
