@@ -53,10 +53,22 @@ job 150726518628) ran on hosted `ubuntu-22.04` (`20261207.385.1`, kernel `6.8.0-
 was created (PID 1, uid map `1001→1001`, `CapEff=0`, namespace-local `/proc`), the outside KVM probe passed
 (API 12, `KVM_CREATE_VM`), and the frozen install passed, but the source lifecycle preflight inside the namespace
 failed `open(/dev/kvm)` with `EACCES` (node `0660`, `uid/gid 65534` as mapped) and exited 2. The compiled step
-was skipped; no SDK boot or lifecycle ran. The current revision probes KVM inside the same launcher (outside is
+was skipped; no SDK boot or lifecycle ran. A third dispatch ([run 49005487621](https://github.com/psousaj/manyforge/actions/runs/49005487621),
+job 150731962766) also ran on hosted `ubuntu-22.04`: the namespace preflight passed, the outside probe also failed
+`EACCES` (diagnostic), the inside Python probe first failed `EACCES`, the workflow then added the scoped named-user
+ACL (`getfacl` showed `user:runner:rw-`, mask `rw-`) and the retried inside probe returned `KVM_GET_API_VERSION=12`
+and `KVM_CREATE_VM ok`; the runner groups were `[4, 100, 101, 126, 1001]`, excluding the device GID `109`. The
+frozen install passed, but the source lifecycle's Bun supervisor still failed `open(/dev/kvm)` with `EACCES` and
+exited 2, and the compiled step was skipped. The ACL made real KVM access work inside the Python probe at that
+instant; the preflight's final `ls -l /dev/kvm` showed the ACL indicator `+`, but the run does not show that the ACL
+persisted until the later Bun open or why that open failed. The workflow now records read-only `/dev/kvm` snapshots
+(numeric `stat` inode/mode/uid/gid/ctime and `getfacl -n`) after a successful KVM preflight and before the source
+run, and again after a source failure; on failure it also runs a Python open-only diagnostic through the same
+launcher (no ioctl, no VM) with a trap that preserves the original exit. These steps add no ACL and make no host
+change. A fourth dispatch has not been made. The current revision probes KVM inside the same launcher (outside is
 diagnostic) and retries only an `EACCES`/`EPERM` open after a scoped runner-user ACL; other failures fail closed.
-Ubuntu 22.04 is a supported hosted label but is queued for deprecation (`actions/runner-images` issue #14254),
-not a product target. The third attempt has not started.
+Ubuntu 22.04 is a supported hosted label but is queued for deprecation (`actions/runner-images` issue #14254), not a
+product target.
 
 Evidence report (what ran, what did not): [`docs/validation/m0-issue-1.md`](../../../docs/validation/m0-issue-1.md).
 Pinned upstream sources relied on (v0.16.4):
@@ -157,18 +169,41 @@ microVM/namespace): `bun run typecheck` clean; `bun test src` 46 pass / 0 fail (
 in-memory channels, loopback responders); `bash -n scripts/pidns-launch.sh` ok; `actionlint` 1.7.12 on
 `.github/workflows/m0-kvm.yml` clean (shellcheck integration not available, so inline shell is not
 shellcheck-linted); `bun run build:kvm-compiled` compiles (23 modules, built only, not executed); repo root
-`bun run test` 102 pass and `bun run typecheck` clean. For the current probe/ACL change, coordinator checks passed
-`actionlint` and the 13 static-contract tests; those tests read text only and are not KVM or hardware evidence.
+`bun run test` 102 pass and `bun run typecheck` clean. For the probe/ACL change at the base revision, coordinator
+checks passed `actionlint` and the 13 static-contract tests then in the suite. For the added Bun-failure
+diagnostics, `actionlint` and all 14 static-contract tests passed. Those tests read text only and are not KVM or hardware evidence.
 
-The third attempt has not started. Empirical unknowns:
+A third dispatch ([run 49005487621](https://github.com/psousaj/manyforge/actions/runs/49005487621), job
+150731962766, `ubuntu-22.04`) passed the PID-namespace preflight as on the second run. Its outside probe also
+failed `open(/dev/kvm)` with `EACCES` (diagnostic); its inside Python probe first failed `EACCES`; the workflow
+applied the scoped named-user ACL (`getfacl` showed `user:runner:rw-` and mask `rw-`) and the retried inside probe
+returned `KVM_GET_API_VERSION=12` and `KVM_CREATE_VM ok`. The probe reported runner groups
+`[4, 100, 101, 126, 1001]`, which do not include the device GID `109`. The frozen install passed. The source
+lifecycle (`bun run kvm`) then still failed its preflight at `open(/dev/kvm)` with `EACCES` and exited 2, and the
+compiled step was skipped. No SDK lifecycle, VM or compiled run occurred. The ACL enabled real KVM access inside
+the Python probe at that instant, and the preflight's final `ls -l /dev/kvm` showed the ACL indicator `+`, but the
+run does not establish that the ACL persisted until the Bun step or why the subsequent Bun open failed; no cause is
+assumed.
+
+The workflow now records read-only `/dev/kvm` snapshots (numeric `stat` inode/mode/uid/gid/ctime and `getfacl -n`)
+after a successful KVM preflight and before the source run, and again after a source failure. On a source failure
+it also runs a Python open-only diagnostic through the same launcher (`after-bun`); that diagnostic issues no ioctl
+and creates no VM, and a trap preserves the original exit status. These steps add no ACL and make no host change. A
+fourth dispatch has not been made.
+
+Empirical unknowns:
 
 * whether the hosted image lets the unprivileged namespace open `/dev/kvm`. On `ubuntu-24.04` (image `ubuntu24`
   `20261129.29.1`) namespace creation failed at `uid_map`; on `ubuntu-22.04` (`20261207.385.1`) the namespace was
-  created but `open(/dev/kvm)` failed `EACCES` inside it. The current scoped-ACL retry has not been exercised;
-  host controls are deliberately not edited and nothing falls back;
+  created but the source lifecycle's `open(/dev/kvm)` failed `EACCES` inside it. On the third run the outside
+  probe also failed `EACCES`, the scoped ACL made the inside Python probe pass (API 12, `KVM_CREATE_VM`) even
+  though the runner groups `[4, 100, 101, 126, 1001]` excluded the device GID `109`, yet the source `bun run
+  kvm` open still failed `EACCES`; why the ACL did not carry to that open is unknown. Host controls are
+  deliberately not edited and nothing falls back;
 * whether BoxLite 0.16.4's own jailer (it references bubblewrap/cgroup reaping, `jailer::reap_box`) and the
   libkrun shim work inside that nested unprivileged namespace, and whether `/dev/kvm` access (ACL) still works in
-  it. Not reached yet: the second run stopped at the source preflight;
+  it. Not reached: every run stopped before the SDK lifecycle (the first at namespace creation, the second and
+  third at the source preflight);
 * whether `readdir /proc` shows only helper processes the SDK is expected to have (anything else left after
   `remove` is, by design, a failure);
 * first-run assumptions: detached box survives creator exit, `box.info()` resolves the port on the started

@@ -103,6 +103,14 @@ describe("workflow", () => {
     expect(workflowCode).not.toMatch(/bun run test|bun test|bun run typecheck/);
   });
 
+  test("Bun failure diagnostics preserve the status and never create another VM", () => {
+    const step = workflow.slice(workflow.indexOf('- name: "Run M0 #1 KVM experiment'), workflow.indexOf('- name: "Run M0 #1 compiled'));
+    expect(step.indexOf("kvm_snapshot before-bun")).toBeLessThan(step.lastIndexOf("bun run kvm"));
+    expect(step).toContain('bash scripts/pidns-launch.sh python3 "${RUNNER_TEMP}/kvm_probe.py" after-bun || true');
+    expect(step).toContain('exit "${rc}"');
+    expect(workflow).toMatch(/if ctx == "after-bun":\n[^\n]+\n\s+sys\.exit\(0\)\n\s+ver = fcntl\.ioctl/);
+  });
+
   test("both runs launch through the PID-namespace launcher", () => {
     expect(workflow).toContain("bun run pidns:check");
     expect(workflow).toContain("bun run kvm\n");

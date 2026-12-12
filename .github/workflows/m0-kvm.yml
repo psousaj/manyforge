@@ -103,6 +103,9 @@ jobs:
               print(f"{tag}: open(/dev/kvm) failed: errno={e.errno} ({errno.errorcode.get(e.errno)}): {e.strerror}")
               sys.exit(3 if e.errno in (errno.EACCES, errno.EPERM) else 2)
           try:
+              if ctx == "after-bun":
+                  print(f"{tag}: open(/dev/kvm) ok (diagnostic only; no ioctl)")
+                  sys.exit(0)
               ver = fcntl.ioctl(fd, KVM_GET_API_VERSION)
               print(f"{tag}: KVM_GET_API_VERSION={ver}")
               if ver != 12:
@@ -164,7 +167,8 @@ jobs:
             echo "::error::KVM preflight failed inside the namespace (code ${rc}); hardware validation cannot proceed. No host fallback."
             exit 1
           fi
-          ls -l /dev/kvm
+          stat -c 'kvm_node[post-preflight] ino=%i mode=%a uid=%u gid=%g ctime=%z' /dev/kvm
+          getfacl -n /dev/kvm || true
 
       - name: Install experiment dependencies
         working-directory: experiments/m0/issue-1
@@ -175,7 +179,23 @@ jobs:
         # `bun run kvm` = scripts/pidns-launch.sh bun src/kvm-lifecycle.ts
         working-directory: experiments/m0/issue-1
         timeout-minutes: 20
-        run: bun run kvm
+        run: |
+          set -euo pipefail
+          kvm_snapshot() {
+            stat -c "kvm_node[$1] ino=%i mode=%a uid=%u gid=%g ctime=%z" /dev/kvm || true
+            getfacl -n /dev/kvm || true
+          }
+          on_exit() {
+            local rc=$?
+            if [ "${rc}" -ne 0 ]; then
+              kvm_snapshot after-bun
+              bash scripts/pidns-launch.sh python3 "${RUNNER_TEMP}/kvm_probe.py" after-bun || true
+            fi
+            exit "${rc}"
+          }
+          trap on_exit EXIT
+          kvm_snapshot before-bun
+          bun run kvm
 
       - name: "Run M0 #1 compiled KVM lifecycle (embedded addon)"
         # Runs only after the source-mode KVM lifecycle passed. The build is a
