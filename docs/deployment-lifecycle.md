@@ -50,10 +50,13 @@ Idempotency is scoped to `(project_id, idempotency_key)`. A replay with the same
 
 The lifecycle above is the implemented foundation. The remaining flow is expected to obey these constraints; none are implemented yet:
 
-- A retry starts a new attempt with its own logs; the earlier attempt and its logs are not mutated.
-- Publish promotes the exact approved artifact. Publish and rollback never rebuild.
-- Deletion is refused while a deployment is active, referenced by a retained rollback release or awaiting reconciliation.
-- Artifacts are accepted only after checksum validation, previews expire, dynamic releases are health-checked before routing, and failed or orphaned resources are cleaned up.
+- A retry starts a new attempt with its own logs; earlier attempts and their logs are not mutated.
+- Uploads are validated by checksum and manifest; jobs are allocated under an idempotency key, and source builds run in a disposable sandbox whose validated output is persisted atomically.
+- Production is a project/service pointer to a ready immutable release, not a mutable build state. Publish switches it to the exact approved artifact without rebuilding; rollback selects a retained release.
+- Previews use a unique deployment ID and configurable expiry; dynamic releases require health before being exposed. A failed route update reconciles to the previous safe state.
+- Intent is persisted before external mutations and reconciled after restart. Logs carry correlation IDs and transitions are audited.
+- Deletion removes the preview route and runtime. It is refused while a deployment is active, referenced by a retained rollback release or awaiting reconciliation; an active production release cannot be removed without explicit replacement or unpublish.
+- Retained artifacts are reference-counted, active jobs are protected and cleanup is retryable.
 
 ## Not implemented
 
