@@ -9,9 +9,9 @@
     "start": "bun run src/main.ts"
   },
   "dependencies": {
+    "@manyforge/mcp-tools": "workspace:*",
     "@manyforge/sdk": "workspace:*",
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "zod": "4.6.7"
+    "@modelcontextprotocol/sdk": "1.32.2"
   },
   "devDependencies": {
     "@manyforge/server": "workspace:*"

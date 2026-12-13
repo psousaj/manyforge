@@ -61,6 +61,17 @@
     "packages/mcp": {
       "name": "@manyforge/mcp",
       "dependencies": {
+        "@manyforge/mcp-tools": "workspace:*",
+        "@manyforge/sdk": "workspace:*",
+        "@modelcontextprotocol/sdk": "1.32.2",
+      },
+      "devDependencies": {
+        "@manyforge/server": "workspace:*",
+      },
+    },
+    "packages/mcp-tools": {
+      "name": "@manyforge/mcp-tools",
+      "dependencies": {
         "@manyforge/sdk": "workspace:*",
         "@modelcontextprotocol/sdk": "1.32.2",
         "zod": "4.6.7",
@@ -142,6 +153,8 @@
     "@manyforge/gateway": ["@manyforge/gateway@workspace:packages/gateway"],
 
     "@manyforge/mcp": ["@manyforge/mcp@workspace:packages/mcp"],
+
+    "@manyforge/mcp-tools": ["@manyforge/mcp-tools@workspace:packages/mcp-tools"],
 
     "@manyforge/sandbox": ["@manyforge/sandbox@workspace:packages/sandbox"],
 

@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createClient, type ManyForgeClient } from "@manyforge/sdk";
-import { resolveUploadRoot, type McpConfig } from "./config";
-import { createTools, runTool } from "./tools";
+import { createTools, registerTools, resolveUploadRoot } from "@manyforge/mcp-tools";
+import type { McpConfig } from "./config";
 
 export const SERVER_NAME = "manyforge";
 export const SERVER_VERSION = "0.1.0";
@@ -21,19 +21,7 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
         "Hosts compiled static sites. Flow: create_project, then deploy_preview with the local dist directory, share the returned accessUrl with the customer, and call publish only after they approve that digest. rollback and delete_preview are destructive. Optional project auth: set_auth_enabled provisions it, set_auth_provider adds Google or GitHub sign-in (the client secret passes through your context; never echo it).",
     },
   );
-  for (const tool of createTools(options)) {
-    server.registerTool(
-      tool.name,
-      {
-        title: tool.title,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-        outputSchema: tool.outputSchema,
-        annotations: tool.annotations,
-      },
-      async (input: unknown) => runTool(tool, input),
-    );
-  }
+  registerTools(server, createTools({ client: options.client, surface: "local", localUploads: { uploadRoot: options.uploadRoot } }));
   return server;
 }
 

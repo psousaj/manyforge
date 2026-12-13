@@ -1,12 +1,13 @@
 /**
- * The MCP tool surface. Every tool is a thin call into `@manyforge/sdk`, which only speaks the
- * public REST API: there is no shell, no database, no filesystem access beyond reading the one
- * directory the agent names for an upload, and no local path ever reaches the server.
+ * The MCP tool surface, shared by the stdio server (`surface: "local"`, on the agent's machine) and
+ * the remote Streamable HTTP server (`surface: "remote"`). Every tool is a thin call into
+ * `@manyforge/sdk`, which only speaks the public REST API: there is no shell, no database, and no
+ * local path ever reaches the server. Only the local surface reads a directory the agent names, and
+ * only inside its upload root; the remote surface has no local-path tools at all.
  */
-import { realpath } from "node:fs/promises";
-import { resolve, sep } from "node:path";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ManyForgeApiError, ManyForgeClientError, type ManyForgeClient } from "@manyforge/sdk";
-import { resolveUploadRoot, UploadRootError } from "./config";
+import { confineDirectory, UploadRootError, type LocalUploads } from "./uploads";
 import { z } from "zod";
 
 const PROJECT_ID = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "malformed project id").describe("Project id, for example prj_...");
@@ -124,31 +125,26 @@ export function errorResult(error: unknown): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(structured) }], isError: true };
 }
 
-export type ToolsOptions = {
-  readonly client: ManyForgeClient;
-  /**
-   * Confines every `directory` argument: its real path must be inside this directory's real path.
-   * `null` lifts the confinement and must be an explicit decision (see `MANYFORGE_UPLOAD_ROOT_UNRESTRICTED`).
-   */
-  readonly uploadRoot: string | null;
-};
+type BaseOptions = { readonly client: ManyForgeClient };
+export type ToolsOptions =
+  | (BaseOptions & {
+      readonly surface: "local";
+      /** Local-directory uploads (`upload_artifact`, `deploy_preview`). */
+      readonly localUploads: LocalUploads;
+      /** Not used by the local surface. */
+      readonly guide?: string;
+    })
+  | (BaseOptions & {
+      readonly surface: "remote";
+      /** Usage guide returned by the `get_guide` tool: remote agents have no local README. */
+      readonly guide: string;
+      /** Upload tools supplied by the remote server itself (the tools cannot read the agent's disk). */
+      readonly remoteUploads?: readonly ToolDefinition[];
+    });
 
-export function createTools({ client, uploadRoot }: ToolsOptions): readonly ToolDefinition[] {
-  async function localDirectory(directory: string): Promise<string> {
-    if (uploadRoot === null) return directory;
-    const root = await resolveUploadRoot(uploadRoot); // a root that went bad is reported as a root error, not a directory error
-    let real: string;
-    try {
-      real = await realpath(resolve(directory));
-    } catch (error) {
-      const errno = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : "error";
-      throw new ManyForgeClientError("invalid_directory", `artifact directory is not readable (${errno})`);
-    }
-    if (real !== root && !real.startsWith(root.endsWith(sep) ? root : root + sep)) {
-      throw new ManyForgeClientError("invalid_directory", "directory is outside the upload root");
-    }
-    return real;
-  }
+export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
+  const { client } = options;
+  const uploadRoot = options.surface === "local" ? options.localUploads.uploadRoot : null;
 
   const uploadShape = {
     projectId: z.string(),
@@ -159,7 +155,8 @@ export function createTools({ client, uploadRoot }: ToolsOptions): readonly Tool
   };
 
   return [
-    defineTool({
+    options.surface === "local"
+      ? defineTool({
       name: "create_project",
       title: "Create project",
       description:
@@ -181,46 +178,85 @@ export function createTools({ client, uploadRoot }: ToolsOptions): readonly Tool
           ...(include_project_token === true ? { projectToken: project.token } : {}),
         };
       },
-    }),
-    defineTool({
-      name: "upload_artifact",
-      title: "Upload artifact",
+    })
+      : defineTool({
+      name: "create_project",
+      title: "Create project",
       description:
-        "Upload a compiled static site from a local directory (for example an Astro dist/) as an immutable artifact. Reads regular files only, refuses symlinks and special files, bounds entry count and size before sending, and streams one file at a time. Returns the artifact digest. Does not make anything public.",
-      inputSchema: z.strictObject({ project_id: PROJECT_ID, directory: DIRECTORY }),
-      outputSchema: uploadShape,
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-      run: async ({ project_id, directory }) => {
-        const uploaded = await client.uploadArtifactFromDirectory(project_id, await localDirectory(directory));
-        return { projectId: project_id, ...uploaded };
+        "Create a hosting project (requires an admin grant). Returns the project id and its production site URL. Project-scoped tokens are never returned on this surface; the grant already works for the project.",
+      inputSchema: z.strictObject({}),
+      outputSchema: { projectId: z.string(), siteUrl: z.string().nullable(), createdAt: timestamp },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      run: async () => {
+        const project = await client.createProject();
+        return { projectId: project.id, siteUrl: project.siteUrl, createdAt: project.createdAt };
       },
     }),
+    ...(options.surface === "local" ? [
     defineTool({
-      name: "deploy_preview",
-      title: "Deploy preview",
+        name: "upload_artifact",
+        title: "Upload artifact",
+        description:
+          "Upload a compiled static site from a local directory (for example an Astro dist/) as an immutable artifact. Reads regular files only, refuses symlinks and special files, bounds entry count and size before sending, and streams one file at a time. Returns the artifact digest. Does not make anything public.",
+        inputSchema: z.strictObject({ project_id: PROJECT_ID, directory: DIRECTORY }),
+        outputSchema: uploadShape,
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+        run: async ({ project_id, directory }) => {
+          const uploaded = await client.uploadArtifactFromDirectory(project_id, await confineDirectory(uploadRoot, directory));
+          return { projectId: project_id, ...uploaded };
+        },
+      }),
+      defineTool({
+        name: "deploy_preview",
+        title: "Deploy preview",
+        description:
+          "Upload a compiled static site from a local directory and create a time-limited preview of it. Returns the digest, preview id, the preview URL and the access URL. The access URL carries a signed token: treat it as a credential until expiresAt and share it only with the customer who should review the site.",
+        inputSchema: z.strictObject({
+          project_id: PROJECT_ID,
+          directory: DIRECTORY,
+          ttl_seconds: z.number().int().min(1).max(604_800).optional().describe("Preview lifetime in seconds (default 3600, max 604800)"),
+        }),
+        outputSchema: {
+          ...uploadShape,
+          previewId: z.string().describe("Needed to delete the preview; only returned here"),
+          url: z.string(),
+          accessUrl: z.string().describe("Signed link; a credential until expiresAt"),
+          expiresAt: timestamp,
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        run: async ({ project_id, directory, ttl_seconds }) => {
+          const uploaded = await client.uploadArtifactFromDirectory(project_id, await confineDirectory(uploadRoot, directory));
+          try {
+            const preview = await client.createPreview(project_id, uploaded.digest, ttl_seconds ?? 3600);
+            return { projectId: project_id, ...uploaded, previewId: preview.previewId, url: preview.url, accessUrl: preview.accessUrl, expiresAt: preview.expiresAt };
+          } catch (error) {
+            throw new PartialFailure(error, { uploadedArtifact: uploaded });
+          }
+        },
+      }),
+    ] : []),
+    defineTool({
+      name: "create_preview",
+      title: "Create preview",
       description:
-        "Upload a compiled static site from a local directory and create a time-limited preview of it. Returns the digest, preview id, the preview URL and the access URL. The access URL carries a signed token: treat it as a credential until expiresAt and share it only with the customer who should review the site.",
+        "Create a time-limited preview of an artifact digest that is already uploaded to the project. Returns the preview id, the preview URL and the access URL. The access URL carries a signed token: treat it as a credential until expiresAt and share it only with the customer who should review the site.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
-        directory: DIRECTORY,
+        digest: DIGEST.describe("Digest of an artifact already uploaded to this project"),
         ttl_seconds: z.number().int().min(1).max(604_800).optional().describe("Preview lifetime in seconds (default 3600, max 604800)"),
       }),
       outputSchema: {
-        ...uploadShape,
+        projectId: z.string(),
+        digest: DIGEST,
         previewId: z.string().describe("Needed to delete the preview; only returned here"),
         url: z.string(),
         accessUrl: z.string().describe("Signed link; a credential until expiresAt"),
         expiresAt: timestamp,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      run: async ({ project_id, directory, ttl_seconds }) => {
-        const uploaded = await client.uploadArtifactFromDirectory(project_id, await localDirectory(directory));
-        try {
-          const preview = await client.createPreview(project_id, uploaded.digest, ttl_seconds ?? 3600);
-          return { projectId: project_id, ...uploaded, previewId: preview.previewId, url: preview.url, accessUrl: preview.accessUrl, expiresAt: preview.expiresAt };
-        } catch (error) {
-          throw new PartialFailure(error, { uploadedArtifact: uploaded });
-        }
+      run: async ({ project_id, digest, ttl_seconds }) => {
+        const preview = await client.createPreview(project_id, digest, ttl_seconds ?? 3600);
+        return { projectId: project_id, digest: preview.digest, previewId: preview.previewId, url: preview.url, accessUrl: preview.accessUrl, expiresAt: preview.expiresAt };
       },
     }),
     defineTool({
@@ -358,6 +394,20 @@ export function createTools({ client, uploadRoot }: ToolsOptions): readonly Tool
         return { projectId: project_id, provider, removed: true };
       },
     }),
+    ...(options.surface === "remote"
+      ? [
+          defineTool({
+            name: "get_guide",
+            title: "Get usage guide",
+            description: "Read-only. Returns the ManyForge usage guide: the deployment flow, which tools are destructive, and how uploads work on this connection.",
+            inputSchema: z.strictObject({}),
+            outputSchema: { guide: z.string() },
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+            run: async () => ({ guide: options.guide }),
+          }),
+          ...(options.remoteUploads ?? []),
+        ]
+      : []),
   ];
 }
 
@@ -367,5 +417,22 @@ export async function runTool(tool: ToolDefinition, input: unknown): Promise<Too
     return ok(await tool.run(input as never));
   } catch (error) {
     return errorResult(error);
+  }
+}
+
+/** Registers tools on an MCP server; the transport is attached by the caller. */
+export function registerTools(server: McpServer, tools: readonly ToolDefinition[]): void {
+  for (const tool of tools) {
+    server.registerTool(
+      tool.name,
+      {
+        title: tool.title,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        outputSchema: tool.outputSchema,
+        annotations: tool.annotations,
+      },
+      async (input: unknown) => runTool(tool, input),
+    );
   }
 }

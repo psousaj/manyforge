@@ -1,0 +1,16 @@
+{
+  "name": "@manyforge/mcp-tools",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@manyforge/sdk": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@manyforge/server": "workspace:*"
+  }
+}

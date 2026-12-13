@@ -8,11 +8,13 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createClient } from "@manyforge/sdk";
 import { BASE_URL, inProcessFetch, makeTree, type TempTree } from "@manyforge/sdk/test-support";
 import { call, fakeAuthAdmin, setup, siteHost, type Env } from "@manyforge/server/test-support";
-import { createMcpServer, createTools, loadMcpConfig, McpConfigError, resolveUploadRoot, runTool, UploadRootError } from "./index";
+import { createTools, runTool } from "@manyforge/mcp-tools";
+import { createMcpServer, loadMcpConfig, McpConfigError, resolveUploadRoot, UploadRootError } from "./index";
 
 const SITE_V1 = { "index.html": "<h1>one</h1>", "_astro/app.css": "body{}", "logo.png": new Uint8Array([1, 2, 3, 255]) };
 const SITE_V2 = { ...SITE_V1, "index.html": "<h1>two</h1>" };
 const TOOL_NAMES = [
+  "create_preview",
   "create_project",
   "delete_preview",
   "deploy_preview",
@@ -302,7 +304,8 @@ describe("typed errors", () => {
     const up = (await use("upload_artifact", { project_id: projectId, directory: clean.dist })).structuredContent;
     // Preview of an unreachable project: the upload cannot partially succeed here, so simulate a failing second step.
     const failing = createTools({
-      uploadRoot: null,
+      surface: "local",
+      localUploads: { uploadRoot: null },
       client: {
         ...createClient({ baseUrl: BASE_URL, token: env.adminToken, fetch: fetcher }),
         createPreview: async () => {
@@ -355,7 +358,7 @@ describe("typed errors", () => {
     expect(everything).not.toContain("Z".repeat(43));
     expect(everything).not.toContain(env.adminToken);
     const internal = await runTool(
-      { ...createTools({ client: createClient({ baseUrl: BASE_URL, token: "mfk_s3cret" }), uploadRoot: null })[0]!, run: async () => { throw new Error("boom mfk_s3cret"); } },
+      { ...createTools({ client: createClient({ baseUrl: BASE_URL, token: "mfk_s3cret" }), surface: "local", localUploads: { uploadRoot: null } })[0]!, run: async () => { throw new Error("boom mfk_s3cret"); } },
       {},
     );
     expect(JSON.stringify(internal)).not.toContain("mfk_s3cret");

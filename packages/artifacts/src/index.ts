@@ -3,6 +3,7 @@ export {
   DEFAULT_ARTIFACT_LIMITS,
   ArtifactManifestError,
   parseArtifactManifest,
+  validateArtifactPath,
   verifyArtifactContent,
 } from "./manifest";
 export { ArtifactStoreError, openArtifactStore } from "./store";

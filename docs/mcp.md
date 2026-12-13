@@ -63,7 +63,7 @@ The token is sent only in the `Authorization` header of requests to `baseUrl`; r
 
 ## MCP server
 
-`packages/mcp` is a stdio server using `@modelcontextprotocol/sdk` 1.32.2 (exact pin) and `zod` 4.6.7.
+`packages/mcp` is a stdio server using `@modelcontextprotocol/sdk` 1.32.2 (exact pin). The tool definitions live in `packages/mcp-tools` (`@manyforge/mcp-tools`, `zod` 4.6.7), shared with the planned remote Streamable HTTP server: `createTools({ client, surface, ... })` with `surface: "local"` (stdio: local-directory uploads, optional `include_project_token`) or `surface: "remote"` (no local-path tools, no project token, plus `get_guide`).
 
 | Variable | Meaning |
 | --- | --- |
@@ -86,6 +86,7 @@ All inputs are validated with strict `zod` objects: unknown fields are rejected 
 | --- | --- | --- | --- |
 | `create_project` | `include_project_token?` | `projectId`, `siteUrl`, `createdAt`, `projectToken?` | Admin token. The one-time project token is a secret and is returned only when asked for. |
 | `upload_artifact` | `project_id`, `directory` | `projectId`, `digest`, `created`, `fileCount`, `totalBytes` | Local directory the agent owns; nothing becomes public. |
+| `create_preview` | `project_id`, `digest`, `ttl_seconds?` (default 3600, max 604800) | `projectId`, `digest`, `previewId`, `url`, `accessUrl`, `expiresAt` | Previews an artifact that is already uploaded; `accessUrl` is a signed credential until `expiresAt`. |
 | `deploy_preview` | `project_id`, `directory`, `ttl_seconds?` (default 3600, max 604800) | upload fields plus `previewId`, `url`, `accessUrl`, `expiresAt` | `accessUrl` is a signed credential until `expiresAt`. If the upload succeeded but the preview failed, the error carries `completed.uploadedArtifact`. |
 | `get_releases` | `project_id`, `limit?`, `before_seq?` | `projectId`, `current`, `siteUrl`, `history[]` | Read-only. |
 | `publish` | `project_id`, `digest`, `expected_current_digest` (`null` for the first publish) | `projectId`, `digest`, `seq`, `changed`, `at`, `siteUrl` | Changes the live site; call only after the customer approved that digest's preview. Stale expectation fails with `stale_current`. |

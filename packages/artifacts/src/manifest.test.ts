@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   ArtifactManifestError,
   parseArtifactManifest,
+  validateArtifactPath,
   verifyArtifactContent,
   type ArtifactLimits,
 } from "./index";
@@ -374,5 +375,68 @@ describe("verifyArtifactContent", () => {
       ok: false,
       reason: "invalid-chunk",
     });
+  });
+});
+
+describe("validateArtifactPath", () => {
+  const corpus: unknown[] = [
+    "index.html",
+    "_astro/index.a1B2-c3_d4.css",
+    "assets/img/logo.min.v2.svg",
+    "50%.txt",
+    "café.html",
+    "a".repeat(200),
+    "a".repeat(201),
+    "é".repeat(101),
+    "/etc/passwd",
+    "dir/",
+    "a//b",
+    "./a.html",
+    "a/./b",
+    "../a.html",
+    "a/../../b",
+    "a\\b.html",
+    "a\u0000b",
+    "a\nb",
+    "a\u007fb",
+    "a\u0085b",
+    "a%2fb",
+    "%2e%2e/a",
+    "a%25b",
+    "a\uD800b",
+    "é.html",
+    "",
+    1,
+    null,
+    undefined,
+    {},
+    ["a"],
+  ];
+  const wide = { ...limits, maxPathBytes: 1000 };
+
+  test("agrees with parseArtifactManifest on every path in the manifest corpus", () => {
+    for (const l of [limits, wide]) {
+      for (const path of [...corpus, "a".repeat(255), "a".repeat(256)]) {
+        const viaManifest = codeOf(() => parse(manifest({ path, size: 1, sha256: sha("a") }), l));
+        const viaPath = codeOf(() => validateArtifactPath(path, l));
+        expect(viaPath).toBe(viaManifest);
+      }
+    }
+  });
+
+  test("returns the path unchanged and has no entry index in its message", () => {
+    expect(validateArtifactPath("a/b.html", limits)).toBe("a/b.html");
+    try {
+      validateArtifactPath("../x", limits);
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect(e).toBeInstanceOf(ArtifactManifestError);
+      expect((e as ArtifactManifestError).index).toBeUndefined();
+      expect((e as ArtifactManifestError).message).not.toContain("entry");
+    }
+  });
+
+  test("rejects invalid limits like the manifest parser", () => {
+    expect(codeOf(() => validateArtifactPath("a", { ...limits, maxPathBytes: 0 }))).toBe("invalid-limits");
   });
 });

@@ -6,7 +6,8 @@
  */
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ManyForgeClientError } from "@manyforge/sdk";
-import { loadMcpConfig, McpConfigError, UploadRootError } from "./config";
+import { UploadRootError } from "@manyforge/mcp-tools";
+import { loadMcpConfig, McpConfigError } from "./config";
 import { createMcpServerFromConfig } from "./server";
 
 try {

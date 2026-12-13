@@ -147,7 +147,7 @@ interface PreparedPath {
   readonly bytes: Uint8Array;
 }
 
-function preparePath(value: unknown, limits: ArtifactLimits, index: number): PreparedPath {
+function preparePath(value: unknown, limits: ArtifactLimits, index: number | undefined): PreparedPath {
   if (typeof value !== "string" || value.length === 0) {
     fail("invalid-path", "path must be a non-empty string", index);
   }
@@ -175,6 +175,16 @@ function preparePath(value: unknown, limits: ArtifactLimits, index: number): Pre
     }
   }
   return { path: value, bytes };
+}
+
+/**
+ * Public wrapper around the manifest's path rules, for callers that see paths one at a time (for
+ * example a streaming upload). It applies exactly the checks `parseArtifactManifest` applies to each
+ * entry's path and returns the path unchanged. Throws `ArtifactManifestError`.
+ */
+export function validateArtifactPath(path: unknown, limits: ArtifactLimits): string {
+  checkLimits(limits);
+  return preparePath(path, limits, undefined).path;
 }
 
 function compareBytes(a: Uint8Array, b: Uint8Array): number {
