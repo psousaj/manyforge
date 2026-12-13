@@ -1,0 +1,15 @@
+# Keep the build context to what the image build reads: root manifests and packages/.
+**
+!package.json
+!bun.lock
+!tsconfig.json
+!packages/**
+
+# Never send these into a build context, even inside packages/.
+**/node_modules
+**/.git
+**/.cache
+**/*.db
+**/*.db-*
+**/.env
+**/.env.*
