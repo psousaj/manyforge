@@ -14,6 +14,9 @@ import {
 } from "@manyforge/gateway";
 import { HOSTING_ENV_NAMES, HostingConfigError, readHostingConfig, type HostingConfig } from "@manyforge/hosting";
 import { isAcceptableOperatorPasswordHash } from "./operator-password";
+import { DOMAIN_ENV_NAMES, readDomains, type DomainsConfig } from "./domains/config";
+
+export { DOMAIN_ENV_NAMES, type DomainsConfig } from "./domains/config";
 
 /** The only active mode this build implements (ADR 0007). Activation is an explicit opt-in. */
 export const STATIC_MODE = "static-artifact-only";
@@ -201,6 +204,8 @@ export type ServerConfig = {
   readonly secretsKey?: SecretsKeyConfig;
   /** The hosting runtime; present exactly in `artifact-hosting` mode (ADR 0012). */
   readonly runtime?: RuntimeConfig;
+  /** Customer-owned domains (issue #15); absent means the feature is off (the domain routes answer `503 domains_unavailable`). */
+  readonly domains?: DomainsConfig;
 };
 
 /** Where the hosting runtime keeps its state under the data root (ADR 0012). Both stay on the data volume. */
@@ -266,6 +271,8 @@ const KNOWN = new Set([
   ...BLOB_ENV_NAMES,
   // Owned and validated here (`readSecretsKey`).
   ...SECRETS_ENV_NAMES,
+  // Owned and validated by `readDomains` (domains/config.ts).
+  ...DOMAIN_ENV_NAMES,
 ]);
 
 const ACME_EMAIL = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
@@ -809,6 +816,12 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     }
   }
 
+  const domains = readDomains(
+    env,
+    { siteBaseDomain, managementHost, tlsConfigured: tls !== undefined },
+    problems,
+  );
+
   if (
     problems.length > 0 ||
     hostLayout === undefined ||
@@ -839,5 +852,6 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     ...(blobStore !== undefined ? { blobStore } : {}),
     ...(secretsKey !== undefined ? { secretsKey } : {}),
     ...(runtime !== undefined ? { runtime } : {}),
+    ...(domains !== undefined ? { domains } : {}),
   };
 }
