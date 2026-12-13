@@ -464,11 +464,34 @@ describe("cache bounds", () => {
       const { cachedBytes, reservedBytes } = small.cacheStats();
       peak = Math.max(peak, cachedBytes + reservedBytes);
     }, 5);
-    const texts = await Promise.all([A, B, C, A, B, C].map((body) => read(body)));
-    clearInterval(watch);
+    // Six readers over a budget that holds two blobs: a waiting fetch evicts the oldest entry as soon as an
+    // earlier fetch completes, and that entry's reader may not have opened its file yet. ADR 0011 documents this
+    // residual race: that one read fails with ENOENT (never with wrong bytes) and the client reads again. The
+    // reader below does exactly that, for that error only, so the outcome no longer depends on scheduling; every
+    // assertion about the budget is unchanged.
+    let retried = 0;
+    const readAgainOnEviction = async (body: string): Promise<string> => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await read(body);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= 50) throw error;
+          retried++;
+        }
+      }
+    };
+    let texts: string[];
+    try {
+      texts = await Promise.all([A, B, C, A, B, C].map((body) => readAgainOnEviction(body)));
+    } finally {
+      clearInterval(watch);
+    }
     expect(texts).toEqual([A, B, C, A, B, C]);
+    expect(retried).toBeLessThan(50); // a rare event, not the mechanism
     expect(peak).toBeLessThanOrEqual(BUDGET);
-    expect(small.cacheStats().reservedBytes).toBe(0);
+    const stats = small.cacheStats();
+    expect(stats.reservedBytes).toBe(0);
+    expect(stats.cachedBytes).toBeLessThanOrEqual(BUDGET);
   });
 
   test("a restart evicts an over-budget cache down to the budget, oldest first", async () => {
