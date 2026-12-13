@@ -108,7 +108,7 @@ The operator approved this target for previews:
 - This approval makes no public-availability claim. Customer exposure still requires separate owner approval under [ADR 0007](adr/0007-static-artifact-only-mode.md).
 - `/projects/{projectId}` is management and dashboard navigation only. It is not a preview address.
 
-`packages/gateway` implements the request handler only: `createPreviewGateway({ baseDomain, secret, previews, artifacts, now? })` returns `{ fetch(Request): Promise<Response> }`. The handler itself has no listener, TLS or Caddy configuration; `packages/server` mounts it and its REST API creates previews and mints the access tokens.
+`packages/gateway` implements the request handler only: `createPreviewGateway({ baseDomain, secret, previews, artifacts, now? })` returns `{ fetch(Request): Promise<Response> }`. The handler itself has no listener, TLS or Caddy configuration of its own; `packages/server` mounts it and its REST API creates previews and mints the access tokens.
 
 - Host: exactly one 32-hex label under `.preview.<baseDomain>`, case-insensitive, port stripped; anything else (extra labels, trailing dot, userinfo, other domains) is an empty 404.
 - Method: only GET and HEAD; anything else is 405 with `Allow`.
@@ -151,9 +151,9 @@ The following lifecycle operations remain unimplemented:
 - A worker that claims and executes queued jobs, any retry or attempt-limit policy, and isolated source builds.
 - Source upload with its validation. (A REST upload of compiled artifacts, previews, publish and rollback exist in `packages/server`, see [REST API](api.md); the agent-side SDK and the stdio MCP server that call it exist in `packages/sdk` and `packages/mcp`, see [MCP and SDK](mcp.md).)
 - Crash recovery and cleanup of `.staging/` residue, and directory-level fsync.
-- TLS and Caddy routing for previews and production sites. (`packages/server` binds one plain-HTTP listener, loopback by default, that routes management, preview and site hosts; customer exposure is unapproved.)
+- Caddy routing beyond the static flow and any real deployment of TLS. (`packages/server` binds one plain-HTTP listener, loopback by default, that routes management, preview and site hosts. In front of it, a generated Caddy configuration terminates TLS with on-demand certificates approved by a loopback `ask` endpoint, verified against the real Caddy and its internal CA on loopback only; see [TLS and Caddy](tls.md). No real CA, DNS or public exposure has been exercised, direct file serving by Caddy is deferred, and customer exposure is unapproved.)
 - Unpublish, deletion, artifact retention enforcement and garbage collection (only `ReleaseStore.isProtected` is provided for them to call).
-- Caddy routing, runtime health checks and reconciliation.
+- Managed-route reconciliation, runtime health checks and reconciliation.
 - Dashboard, MCP tools beyond the static flow (`get_deployment`, `get_job`, `get_logs`, domains, `delete_project`), job/log/domain/audit REST resources, token revocation endpoints and per-project storage quotas.
 
 The domain state machine ends at `preview_available`; releases are modelled only in storage (`ReleaseStore`), not as deployment states.

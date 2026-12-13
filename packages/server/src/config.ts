@@ -2,7 +2,12 @@ import { isIP } from "node:net";
 import { isAbsolute, resolve } from "node:path";
 import { AUTH_ENV_NAMES, AuthConfigError, loadAuthConfig, type AuthConfig } from "@manyforge/auth-service";
 import { DATA_ENV_NAMES, readDataEnabled } from "@manyforge/data-service";
-import { assertManagementHostSeparate, assertSiteDomainSeparate, normalizeBaseDomain } from "@manyforge/gateway";
+import {
+  assertManagementHostSeparate,
+  assertSiteDomainSeparate,
+  canonicalIp,
+  normalizeBaseDomain,
+} from "@manyforge/gateway";
 
 /** The only active mode this build implements (ADR 0007). Activation is an explicit opt-in. */
 export const STATIC_MODE = "static-artifact-only";
@@ -13,6 +18,37 @@ export const STATIC_MODE = "static-artifact-only";
 export const DISABLED_MODE = "disabled";
 export type ServerMode = typeof STATIC_MODE | typeof DISABLED_MODE;
 export const DEFAULT_LISTEN_ADDRESS = "127.0.0.1";
+
+/** Certificate authority the generated Caddy configuration asks (ADR 0004). */
+export const TLS_CAS = ["letsencrypt", "letsencrypt-staging", "internal"] as const;
+export type TlsCa = (typeof TLS_CAS)[number];
+
+/**
+ * TLS in front of the listener. Caddy terminates TLS and proxies to the loopback listener; ManyForge
+ * answers Caddy's on-demand `ask` on a second loopback-only listener. Present only when
+ * `MANYFORGE_TLS_ASK_PORT` is set.
+ */
+export type TlsConfig = {
+  /** Port of the loopback-only listener that answers Caddy's `ask` requests. */
+  readonly askPort: number;
+  readonly ca: TlsCa;
+  /** ACME account email; required for the Let's Encrypt CAs. */
+  readonly acmeEmail?: string;
+  /** Ports Caddy listens on (the generated configuration only). */
+  readonly httpPort: number;
+  readonly httpsPort: number;
+  /** Absolute directory for Caddy's certificate storage; absent means Caddy's own default. */
+  readonly caddyStorage?: string;
+};
+
+export const TLS_ENV_NAMES = [
+  "MANYFORGE_TLS_ASK_PORT",
+  "MANYFORGE_TLS_CA",
+  "MANYFORGE_TLS_ACME_EMAIL",
+  "MANYFORGE_TLS_HTTP_PORT",
+  "MANYFORGE_TLS_HTTPS_PORT",
+  "MANYFORGE_TLS_CADDY_STORAGE",
+] as const;
 
 export type ServerConfig = {
   readonly mode: ServerMode;
@@ -35,6 +71,8 @@ export type ServerConfig = {
    * identity comes from auth, and it raises the PostgreSQL connection requirement.
    */
   readonly dataEnabled?: true;
+  /** TLS termination by Caddy; absent means plain HTTP on the listener only. */
+  readonly tls?: TlsConfig;
 };
 
 export class ConfigError extends Error {
@@ -59,7 +97,77 @@ const KNOWN = new Set([
   ...AUTH_ENV_NAMES,
   // Owned and validated by @manyforge/data-service (`readDataEnabled`).
   ...DATA_ENV_NAMES,
+  // Owned and validated here (`readTls`).
+  ...TLS_ENV_NAMES,
 ]);
+
+const ACME_EMAIL = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+/** Characters allowed in the Caddy storage path, so it can never break out of its quoted string. */
+const SAFE_STORAGE_PATH = /^\/[A-Za-z0-9._/-]{1,200}$/;
+
+function readTls(
+  env: Readonly<Record<string, string | undefined>>,
+  problems: string[],
+): TlsConfig | undefined {
+  const set = TLS_ENV_NAMES.filter((name) => env[name] !== undefined && env[name] !== "");
+  if (set.length === 0) return undefined;
+  const before = problems.length;
+  const port = (name: (typeof TLS_ENV_NAMES)[number], fallback?: number): number | undefined => {
+    const text = env[name];
+    if (text === undefined || text === "") {
+      if (fallback === undefined) problems.push(`${name} is required`);
+      return fallback;
+    }
+    const value = /^[0-9]{1,5}$/.test(text) ? Number(text) : NaN;
+    if (!(value >= 1 && value <= 65535)) {
+      problems.push(`${name} must be an integer from 1 to 65535`);
+      return undefined;
+    }
+    return value;
+  };
+  if (env.MANYFORGE_TLS_ASK_PORT === undefined || env.MANYFORGE_TLS_ASK_PORT === "") {
+    problems.push("MANYFORGE_TLS_ASK_PORT is required when any MANYFORGE_TLS_* setting is used");
+  }
+  const askPort = env.MANYFORGE_TLS_ASK_PORT === undefined || env.MANYFORGE_TLS_ASK_PORT === "" ? undefined : port("MANYFORGE_TLS_ASK_PORT");
+  const httpPort = port("MANYFORGE_TLS_HTTP_PORT", 80);
+  const httpsPort = port("MANYFORGE_TLS_HTTPS_PORT", 443);
+
+  const caText = env.MANYFORGE_TLS_CA === undefined || env.MANYFORGE_TLS_CA === "" ? "letsencrypt" : env.MANYFORGE_TLS_CA;
+  const ca = (TLS_CAS as readonly string[]).includes(caText) ? (caText as TlsCa) : undefined;
+  if (ca === undefined) problems.push(`MANYFORGE_TLS_CA must be one of: ${TLS_CAS.join(", ")}`);
+
+  let acmeEmail: string | undefined;
+  const emailText = env.MANYFORGE_TLS_ACME_EMAIL;
+  if (emailText !== undefined && emailText !== "") {
+    if (!ACME_EMAIL.test(emailText)) problems.push("MANYFORGE_TLS_ACME_EMAIL must be a plain email address");
+    else acmeEmail = emailText;
+  } else if (ca !== undefined && ca !== "internal") {
+    problems.push("MANYFORGE_TLS_ACME_EMAIL is required for the Let's Encrypt CAs");
+  }
+
+  let caddyStorage: string | undefined;
+  const storageText = env.MANYFORGE_TLS_CADDY_STORAGE;
+  if (storageText !== undefined && storageText !== "") {
+    if (!SAFE_STORAGE_PATH.test(storageText) || resolve(storageText) !== storageText) {
+      problems.push("MANYFORGE_TLS_CADDY_STORAGE must be a normalized absolute path of [A-Za-z0-9._/-]");
+    } else caddyStorage = storageText;
+  }
+
+  if (httpPort !== undefined && httpsPort !== undefined && httpPort === httpsPort) {
+    problems.push("MANYFORGE_TLS_HTTP_PORT and MANYFORGE_TLS_HTTPS_PORT must differ");
+  }
+  if (problems.length > before || askPort === undefined || httpPort === undefined || httpsPort === undefined || ca === undefined) {
+    return undefined;
+  }
+  return {
+    askPort,
+    ca,
+    httpPort,
+    httpsPort,
+    ...(acmeEmail !== undefined ? { acmeEmail } : {}),
+    ...(caddyStorage !== undefined ? { caddyStorage } : {}),
+  };
+}
 
 /**
  * Strict configuration from environment variables. Everything is required except
@@ -170,6 +278,30 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     );
   }
 
+  const tls = readTls(env, problems);
+  if (tls !== undefined) {
+    // Caddy is the only client of the listener; it must not be reachable from anywhere else. Only
+    // the two exact loopback literals are accepted: the kernel picks the connection's source
+    // address from the route, not from the destination (a client of 127.0.0.2 or 127.5.5.5 is seen
+    // as 127.0.0.1), so any other address would make the trusted proxy differ from the real peer.
+    const loopback = listenAddress === "127.0.0.1" || listenAddress === "::1";
+    if (!loopback) problems.push('MANYFORGE_LISTEN_ADDRESS must be exactly "127.0.0.1" or "::1" when TLS is configured');
+    if (listenPort !== undefined && tls.askPort === listenPort) {
+      problems.push("MANYFORGE_TLS_ASK_PORT must differ from MANYFORGE_LISTEN_PORT");
+    }
+    if (
+      loopback &&
+      auth !== undefined &&
+      !auth.trustedProxies.some((proxy) => canonicalIp(proxy) === listenAddress)
+    ) {
+      // Caddy connects from this exact address; without trusting it, every rate limit would key on
+      // it instead of the real client.
+      problems.push(
+        "MANYFORGE_TRUSTED_PROXIES must include the MANYFORGE_LISTEN_ADDRESS (the address Caddy connects from) when TLS and ManyForge Auth are configured",
+      );
+    }
+  }
+
   if (
     problems.length > 0 ||
     dataRoot === undefined ||
@@ -192,5 +324,6 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     listenPort,
     ...(auth !== undefined ? { auth } : {}),
     ...(data.enabled ? { dataEnabled: true as const } : {}),
+    ...(tls !== undefined ? { tls } : {}),
   };
 }

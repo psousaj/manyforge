@@ -7,7 +7,8 @@
     "./test-support": "./src/test-support.ts"
   },
   "scripts": {
-    "start": "bun run src/main.ts"
+    "start": "bun run src/main.ts",
+    "caddyfile": "bun run src/caddyfile-main.ts"
   },
   "dependencies": {
     "@manyforge/artifacts": "workspace:*",

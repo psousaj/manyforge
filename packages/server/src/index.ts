@@ -1,5 +1,20 @@
 export { ApiError } from "./errors";
-export { ConfigError, DEFAULT_LISTEN_ADDRESS, loadConfig, STATIC_MODE, type ServerConfig } from "./config";
+export {
+  ConfigError,
+  DEFAULT_LISTEN_ADDRESS,
+  loadConfig,
+  STATIC_MODE,
+  TLS_ENV_NAMES,
+  type ServerConfig,
+  type TlsConfig,
+} from "./config";
+export { generateCaddyfile, HSTS_VALUE, tlsWarnings } from "./caddyfile";
+export {
+  ASK_LISTEN_ADDRESS,
+  createAskHandler,
+  createCertificateDecider,
+  type CertificateDecision,
+} from "./certificate-ask";
 export { createManagementApp, maxManifestBytes, maxUploadBodyBytes, type ManagementDeps } from "./app";
 export {
   createServer,

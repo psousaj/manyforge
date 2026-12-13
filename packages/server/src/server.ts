@@ -48,6 +48,12 @@ import {
   type Storage,
 } from "@manyforge/storage";
 import { createManagementApp, maxUploadBodyBytes, type AuthAdmin } from "./app";
+import {
+  ASK_LISTEN_ADDRESS,
+  createAskHandler,
+  createCertificateDecider,
+  type CertificateDecision,
+} from "./certificate-ask";
 import type { ServerConfig } from "./config";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
@@ -81,6 +87,11 @@ export type Server = {
   readonly tokens: TokenStore;
   /** Largest request body any route accepts; use as the transport-level cap. */
   readonly maxRequestBodyBytes: number;
+  /**
+   * Whether a TLS certificate may be issued for a name: only for the management host, an existing
+   * project's site host and a live preview's host (Caddy's on-demand `ask`, see `certificate-ask.ts`).
+   */
+  readonly decideCertificate: (name: string) => CertificateDecision;
 };
 
 const empty = (status: number) =>
@@ -161,6 +172,13 @@ export function createServer(options: CreateServerOptions): Server {
   return {
     tokens,
     maxRequestBodyBytes: maxUploadBodyBytes(limits),
+    decideCertificate: createCertificateDecider({
+      managementHost: config.managementHost,
+      previewBaseDomain: config.previewBaseDomain,
+      siteBaseDomain: config.siteBaseDomain,
+      projects,
+      previews,
+    }),
     fetch: async (request, peer) => {
       try {
         return await route(request, peer);
@@ -331,6 +349,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   const storeRoot = await prepareDataRoot(config.dataRoot);
   const storage = openStorage(join(config.dataRoot, "manyforge.db"));
   let listener: ReturnType<typeof Bun.serve> | undefined;
+  let askListener: ReturnType<typeof Bun.serve> | undefined;
   let authRuntime: AuthRuntime | undefined;
   let dataRuntime: DataRuntime | undefined;
   try {
@@ -355,6 +374,16 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       // Bun passes its server as the second argument; it tells the gateways who is connected.
       fetch: server.fetch,
     });
+    if (config.tls !== undefined) {
+      // Caddy's on-demand `ask`: loopback only, never the public listener, no other route.
+      askListener = Bun.serve({
+        hostname: ASK_LISTEN_ADDRESS,
+        port: config.tls.askPort,
+        maxRequestBodySize: 1024,
+        idleTimeout: 10,
+        fetch: createAskHandler({ port: config.tls.askPort, decide: server.decideCertificate }),
+      });
+    }
     authRuntime?.reconcileInBackground();
     dataRuntime?.reconcileInBackground();
     const adminToken = server.tokens.createAdminTokenIfNone();
@@ -376,6 +405,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       }
     }
   } catch (error) {
+    await askListener?.stop(true);
     await listener?.stop(true);
     await dataRuntime?.close();
     await authRuntime?.close();
@@ -383,12 +413,14 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     throw error;
   }
   const bound = listener;
+  const ask = askListener;
   const runtime = authRuntime;
   const data = dataRuntime;
   return {
     hostname: bound.hostname ?? config.listenAddress,
     port: bound.port ?? config.listenPort,
     stop: async () => {
+      await ask?.stop(true);
       await bound.stop(true);
       await data?.close();
       await runtime?.close();

@@ -31,7 +31,7 @@ Technical validation continues and the M0 gate remains open. The first foundatio
 - `packages/sdk`: the agent-side TypeScript client (`createClient`) for the REST API, including streaming upload of a local compiled `dist/` (regular files only, bounded, symlinks refused) and typed errors carrying the API error code.
 - `packages/mcp`: a stdio MCP server on top of the SDK (`create_project`, `upload_artifact`, `deploy_preview`, `get_releases`, `publish`, `rollback`, `delete_preview`). It runs on the agent's machine and only calls the REST API. See [MCP and SDK](docs/mcp.md).
 
-Job execution by a runner, source builds, public preview and production exposure, deletion and garbage collection, the dashboard, runtime isolation, TLS and Caddy integration are not implemented. Customer exposure remains unapproved (ADR 0007), and no runtime or environment acceptance is provided by this foundation.
+Job execution by a runner, source builds, public preview and production exposure, deletion and garbage collection, the dashboard and runtime isolation are not implemented. TLS in front of the listener through Caddy (generated configuration, on-demand certificates approved by a loopback `ask`) is implemented and was exercised against the real Caddy v2.11.9 on loopback with its internal CA only (`bun run test:caddy`; the command, versions and result are recorded in [TLS and Caddy](docs/tls.md#recorded-run)); no real CA, DNS or public deployment has been exercised. Customer exposure remains unapproved (ADR 0007), and no runtime or environment acceptance is provided by this foundation.
 
 Pending, not configured or provisioned: the operator approved a PostgreSQL platform server used only to provision per-project tenant databases (control-plane state stays in SQLite + Drizzle), plus Better Auth login per project, to be ordered after deploy and preview work. An ADR will record that decision before implementation. The preview target approved for later work is `{deployment-id}.preview.<domain>`, a per-deployment wildcard on an origin separate from management; see [Deployment lifecycle](docs/deployment-lifecycle.md).
 
@@ -63,7 +63,7 @@ export MANYFORGE_LISTEN_PORT=8080
 bun run packages/server/src/main.ts
 ```
 
-On the first start it prints one admin token to stdout; save it, it is not stored. Use it with `POST /v1/projects` to create a project and its token. `MANYFORGE_MODE=disabled` keeps serving and rollback but refuses new artifacts, previews and publishes. TLS is external: put a reverse proxy in front for `https://` and wildcard hosts. The socket is plain HTTP and binds to loopback unless you set `MANYFORGE_LISTEN_ADDRESS`; do not expose it to customers before the owner approves exposure.
+On the first start it prints one admin token to stdout; save it, it is not stored. Use it with `POST /v1/projects` to create a project and its token. `MANYFORGE_MODE=disabled` keeps serving and rollback but refuses new artifacts, previews and publishes. TLS is external: put Caddy in front, using the Caddyfile that `bun run --cwd packages/server caddyfile` generates from the same environment ([TLS and Caddy](docs/tls.md), including what a real server still needs). The socket is plain HTTP and binds to loopback unless you set `MANYFORGE_LISTEN_ADDRESS` (it must stay loopback when TLS is configured); do not expose it to customers before the owner approves exposure.
 
 ### Using it from an agent (MCP)
 

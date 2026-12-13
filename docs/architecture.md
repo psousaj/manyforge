@@ -2,11 +2,11 @@
 
 ## Boundaries
 
-Agents -> authenticated REST/MCP -> TypeScript control plane -> job scheduler -> artifact store / sandbox runtime / gateway adapter. Public traffic -> Caddy -> static release directory or private dynamic endpoint. SQLite + Drizzle owns desired state and job metadata. Caddy admin API and runtime management are private. Dashboard: Astro. API: Elysia. Bun + native BoxLite SDK + compiled executable is the accepted target. Integration, isolation and distribution remain unvalidated; alternatives require a new ADR. Cloudflare is optional.
+Agents -> authenticated REST/MCP -> TypeScript control plane -> job scheduler -> artifact store / sandbox runtime / gateway adapter. Public traffic -> Caddy (TLS, reverse proxy; implemented for the static flow, see [TLS and Caddy](tls.md)) -> the ManyForge loopback listener, whose gateways serve static releases; direct file serving by Caddy and private dynamic endpoints are later. SQLite + Drizzle owns desired state and job metadata. Caddy admin API and runtime management are private. Dashboard: Astro. API: Elysia. Bun + native BoxLite SDK + compiled executable is the accepted target. Integration, isolation and distribution remain unvalidated; alternatives require a new ADR. Cloudflare is optional.
 
 ## Workloads
 
-- Astro SSG: prebuilt artifact upload or source built in disposable microVM; validated output copied to immutable release directory; VM destroyed. Caddy serves directly, no dedicated runtime.
+- Astro SSG: prebuilt artifact upload or source built in disposable microVM; validated output copied to immutable release directory; VM destroyed. No dedicated runtime; today the ManyForge gateways serve the release behind Caddy, direct serving by Caddy is deferred.
 - Astro SSR and Elysia: build isolated, package immutable runtime artifact, boot microVM, healthcheck, register private upstream. Runtime compatibility including Astro adapter must be validated.
 - A project may contain multiple services later; start with explicit workload type per deployment.
 

@@ -1,3 +1,4 @@
+import { tlsWarnings } from "./caddyfile";
 import { ConfigError, loadConfig } from "./config";
 import { startServer } from "./server";
 
@@ -19,6 +20,10 @@ const running = await startServer(config).catch((error: unknown) => {
 console.error(
   `manyforge (static artifact-only mode) listening on ${running.hostname}:${running.port}; management host ${config.managementHost}`,
 );
+if (config.tls !== undefined) {
+  console.error(`manyforge: certificate ask endpoint on 127.0.0.1:${config.tls.askPort} (loopback only, for Caddy)`);
+  for (const warning of tlsWarnings(config.tls)) console.error(`manyforge: warning: ${warning}`);
+}
 
 let stopping = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
