@@ -1,9 +1,19 @@
 # ManyForge on Coolify (Docker Compose build pack). See docs/deploy-docker.md.
 #
 # Hardened container: non-root (image user 65532), no capabilities, read-only root filesystem,
-# no Docker socket, no privileged mode. /dev/kvm plus the host's kvm group are present so the
-# BoxLite runtime (MANYFORGE_MODE=artifact-hosting, ADR 0012) can start tenant microVMs later;
-# in static-artifact-only mode they are unused. KVM_GID must equal `stat -c %g /dev/kvm` on the host.
+# no Docker socket, no privileged mode. /dev/kvm plus the host's kvm group let the BoxLite runtime
+# (MANYFORGE_MODE=artifact-hosting, ADR 0012) start tenant microVMs; in static-artifact-only mode they are
+# unused and nothing of BoxLite is initialised. KVM_GID must equal `stat -c %g /dev/kvm` on the host.
+#
+# artifact-hosting additionally needs MANYFORGE_SECRETS_KEY, MANYFORGE_RUNTIME_JAILER=off and
+# MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES (the host's public IPv4 addresses). The process refuses to start,
+# naming what failed, when /dev/kvm cannot be opened, the data volume is noexec or not writable, free
+# memory or disk is under its floor, or another manyforge holds the runtime lock.
+#
+# RUN ONE CONTAINER AT A TIME. BoxLite's home and the sandbox state on /data belong to one process: a second
+# container on the same volume (a rolling update that starts the new container before the old one stops) fails
+# closed at startup and never serves. In Coolify turn rolling updates off for this service (or accept a short
+# gap on each deploy): stop the old container, then start the new one.
 #
 # Configuration comes from Coolify environment variables. Only the variables listed here reach
 # the container; leave optional ones empty in Coolify rather than deleting them (empty = unset).
@@ -29,6 +39,8 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=16m
     mem_limit: 1100m
+    # Closing the supervisor and the VMs takes a few seconds; do not SIGKILL before they are done.
+    stop_grace_period: 40s
     environment:
       MANYFORGE_MODE: "${MANYFORGE_MODE:-static-artifact-only}"
       MANYFORGE_HOST_LAYOUT: "${MANYFORGE_HOST_LAYOUT}"
@@ -43,6 +55,15 @@ services:
       MANYFORGE_S3_ACCESS_KEY_ID: "${MANYFORGE_S3_ACCESS_KEY_ID:-}"
       MANYFORGE_S3_SECRET_ACCESS_KEY: "${MANYFORGE_S3_SECRET_ACCESS_KEY:-}"
       MANYFORGE_BLOB_CACHE_BYTES: "${MANYFORGE_BLOB_CACHE_BYTES:-}"
+      # artifact-hosting only (empty = unset; refused in other modes when set)
+      MANYFORGE_SECRETS_KEY: "${MANYFORGE_SECRETS_KEY:-}"
+      MANYFORGE_RUNTIME_JAILER: "${MANYFORGE_RUNTIME_JAILER:-}"
+      MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES: "${MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES:-}"
+      MANYFORGE_RUNTIME_MAX_INSTANCES: "${MANYFORGE_RUNTIME_MAX_INSTANCES:-}"
+      MANYFORGE_RUNTIME_MAX_MEMORY_MIB: "${MANYFORGE_RUNTIME_MAX_MEMORY_MIB:-}"
+      MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB: "${MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB:-}"
+      MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB: "${MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB:-}"
+      MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "${MANYFORGE_RUNTIME_MAX_REQUEST_BYTES:-}"
 
 volumes:
   manyforge-data:

@@ -44,6 +44,36 @@ new Elysia()
       { headers: { "content-type": "text/event-stream" } },
     );
   })
+  // What the deployment's isolation check asks of the tenant's own code: can this guest open a TCP connection to
+  // host:port? ("open" or "blocked"; three seconds.) Test fixture only.
+  .get("/__probe", ({ query }) => {
+    const host = String(query.host ?? "");
+    const port = Number(query.port ?? 0);
+    if (!/^[0-9a-fA-F:.]{2,45}$/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) return { error: "bad target" };
+    return new Promise<{ host: string; port: number; result: string }>((resolve) => {
+      const done = (result: string) => {
+        clearTimeout(timer);
+        resolve({ host, port, result });
+      };
+      const timer = setTimeout(() => done("blocked"), 3000);
+      Bun.connect({
+        hostname: host,
+        port,
+        socket: {
+          open(socket) {
+            socket.end();
+            done("open");
+          },
+          data() {},
+          close() {},
+          error() {},
+          connectError() {
+            done("blocked");
+          },
+        },
+      }).catch(() => done("blocked"));
+    });
+  })
   .get("/__cookies", () => {
     const headers = new Headers({ "content-type": "text/plain" });
     headers.append("set-cookie", "app=1; Path=/; HttpOnly");

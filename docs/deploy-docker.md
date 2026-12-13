@@ -1,6 +1,8 @@
-# Deploying the OCI image (static artifact-only mode)
+# Deploying the OCI image (static and dynamic hosting)
 
 The root `Dockerfile` packages ManyForge in `MANYFORGE_MODE=static-artifact-only` ([ADR 0007](adr/0007-static-artifact-only-mode.md)) for a platform such as Coolify (Dockerfile build pack, public GitHub repository) behind an **external TLS-terminating proxy**: a Cloudflare Tunnel or a reverse proxy on the host. ManyForge itself speaks plain HTTP on one port; do not set any `MANYFORGE_TLS_*` variable (that mode is for the built-in Caddy setup and forces a loopback-only listener).
+
+The same image runs in two modes. **Static** (`MANYFORGE_MODE=static-artifact-only`, the default) needs no privileges and never initialises BoxLite. **Dynamic** (`MANYFORGE_MODE=artifact-hosting`, [ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md)) runs Astro SSR and Elysia apps in BoxLite microVMs started by this process: it needs `/dev/kvm` and extra settings, described in [Dynamic hosting](#dynamic-hosting-artifact-hosting-mode).
 
 Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before pointing any public DNS at this.
 
@@ -8,7 +10,7 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 
 - **Build:** multi-stage. Both base images are pinned by digest: `oven/bun:1.4.5-debian` (the Bun version in `package.json`) to build, `gcr.io/distroless/cc-debian13:nonroot` to run. They must stay on the same Debian release (glibc compatibility of the compiled executable). Dependencies come from `bun install --frozen-lockfile --ignore-scripts`.
 - **Executable:** compiled with `bun build --compile` into one file, `/usr/local/bin/manyforge`, built for the architecture of the build host (the image is not multi-arch unless you build it that way). The entry is a small wrapper generated inside the Dockerfile that either runs the unmodified `packages/server/src/main.ts` or, with the argument `healthcheck`, probes the listener. No source file is changed.
-- **Runtime user:** uid/gid 65532, no shell, no package manager. The image needs no Docker socket, no added capabilities, no privileged mode and no `/dev/kvm`. It also ran with `--read-only --cap-drop=ALL --security-opt no-new-privileges` (plus a `--tmpfs /tmp`) during verification; the only writable path it needs is `/data`.
+- **Runtime user:** uid/gid 65532, no shell, no package manager. The image needs no Docker socket, no added capabilities and no privileged mode; `/dev/kvm` only in dynamic mode. It also ran with `--read-only --cap-drop=ALL --security-opt no-new-privileges` (plus a `--tmpfs /tmp`) during verification; the only writable path it needs is `/data`.
 - **Data:** `MANYFORGE_DATA_ROOT=/data`, declared as a `VOLUME`. The directory is created in the image owned by 65532 with mode `0700`, which ManyForge requires (it refuses a data root that is not owned by its user or is accessible by group/others), so a new Docker **named volume** works as is. A host **bind mount** must be prepared by you: `chown 65532:65532` and `chmod 0700`.
 - **Port:** only `8080` (`MANYFORGE_LISTEN_PORT`) is exposed. There is no second listener (the TLS `ask` listener exists only when `MANYFORGE_TLS_*` is set).
 - **Listen address:** the image sets `MANYFORGE_LISTEN_ADDRESS=0.0.0.0`. The current configuration allows a non-loopback address unless TLS is configured; no code change was needed. Inside the container that is the container network only; do not publish the port to a public interface of the host (see [Network](#network)).
@@ -33,6 +35,13 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_MCP_ALLOWED_ORIGINS` | no | no | Browser `Origin` values allowed at `/mcp`; leave empty unless a browser-based MCP client needs it. |
 | `MANYFORGE_MCP_ALLOW_STATIC_TOKENS` | no | no | Exactly `1` lets `/mcp` accept the long-lived `mfk_` API tokens. Leave unset. |
 | `MANYFORGE_SECRETS_KEY` | **you set** with `MANYFORGE_MODE=artifact-hosting`; refused otherwise | no | Hex, at least 32 bytes. Master key of per-project environment values. **Mark it "Literal" in Coolify and back it up separately** (see [below](#manyforge_secrets_key-and-its-backup)). |
+| `MANYFORGE_RUNTIME_JAILER` | **you set** with `artifact-hosting`; refused otherwise | no | Exactly `off`. The jailer cannot start inside a container; this build supports nothing else, and the decision must be written down. |
+| `MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES` | **you set** with `artifact-hosting`; refused otherwise | no | 1 to 16 IPv4 literals, comma-separated: **this host's public addresses**. A container cannot see them, and a guest must never reach them. |
+| `MANYFORGE_RUNTIME_MAX_INSTANCES` | no | `2` | Instances (microVMs) at once, 1 to 16. |
+| `MANYFORGE_RUNTIME_MAX_MEMORY_MIB` | no | `512` | Guest memory in total (each instance is 256 MiB), 256 to 65536. |
+| `MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB` | no | `600` | Host `MemAvailable` floor, checked at startup and before every VM. |
+| `MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB` | no | `3072` | Free-disk floor of the filesystem that holds the BoxLite home, same checks. |
+| `MANYFORGE_RUNTIME_MAX_REQUEST_BYTES` | no | `10485760` | Largest request body a dynamic app receives (`413` above it), 1024 to 268435456. |
 | `MANYFORGE_BLOB_STORE` | no | no (`fs`) | `fs` (default) keeps artifacts on the volume; `s3` stores them in an S3-compatible bucket (Cloudflare R2). See [Artifact storage in Cloudflare R2](#artifact-storage-in-cloudflare-r2-opt-in). |
 | `MANYFORGE_S3_ENDPOINT` | **you set** with `s3` | no | `https://<account id>.r2.cloudflarestorage.com` (an origin only). |
 | `MANYFORGE_S3_BUCKET` | **you set** with `s3` | no | e.g. `manyforge-artifacts`. |
@@ -115,6 +124,57 @@ shred -u migrate.env 2>/dev/null || rm -f migrate.env
 - **Outage behaviour.** Files already in the cache keep serving; uncached files and uploads answer `503` (`storage_unavailable` for the API) until R2 is back. Nothing is half-written: an artifact exists only after every file is verified and its manifest is written last.
 - **Leftovers.** An upload that dies after some files were stored leaves unreferenced objects in the bucket (invisible, reused by a retry). There is no garbage collector yet.
 - **Not covered by the automated tests:** Cloudflare R2 itself. The behaviour was verified against an in-process S3 fake and a real S3-compatible server (SeaweedFS) with `bun run test:s3`.
+
+## Dynamic hosting (`artifact-hosting` mode)
+
+What it adds to the static deployment: dynamic artifacts (Astro SSR, Elysia; [REST API](api.md#dynamic-hosting-rest), [hosting](hosting.md)) run in BoxLite microVMs that this one process starts, health-gates, restarts and rolls forward. Tenant code never runs in the container itself. A dynamic artifact is never served as files: without a working runtime the process refuses to start instead.
+
+### What the host and the container need
+
+- A Linux host with usable KVM (`/dev/kvm`; nested virtualisation works, see [M0](validation/m0-ovh-nested-kvm.md)). The container gets `--device /dev/kvm` and the host's `kvm` group by number (`group_add: ["991"]`, from `stat -c %g /dev/kvm`; `KVM_GID` in the Compose file). No capabilities are added: `cap_drop: ALL`, `no-new-privileges`, `read_only`, no `--privileged`, no Docker socket, no `seccomp=unconfined`.
+- A **data volume that is not `noexec`**: BoxLite extracts about 64 MB of native assets (the VM monitor, the guest kernel, the guest agent) under `$XDG_DATA_HOME` and executes them there. The image sets `HOME=/data/home`, `XDG_DATA_HOME=/data/home/.local/share` and `TMPDIR=/data/tmp` and creates them (mode 0700) at startup; the BoxLite home is `/data/boxlite` and ManyForge's sandbox state `/data/sandbox-state`. A named volume works as is; a bind mount must be owned by uid 65532, mode 0700, and mounted without `noexec`.
+- `/tmp` as a small tmpfs (`16m`): BoxLite creates its socket directories at `/tmp/bl-<uid>`; without it the first VM fails with `Read-only file system`.
+- Memory: a VM is about 115 to 125 MiB resident when idle plus the guest's working set (a 256 MiB guest peaked at 300 MiB), plus the controller. The Compose file's `mem_limit: 1100m` fits two instances. Keep 600 MiB of the **host's** memory free (the floor) and 3 GiB of disk on the data volume.
+- Nothing needs `libcap` or a shell: the jailer (the only thing that does) is off and the distroless `cc` runtime stage was kept. The compiled executable embeds the BoxLite addon (`linux-x64` only in this build).
+
+### Settings
+
+Set `MANYFORGE_MODE=artifact-hosting`, `MANYFORGE_SECRETS_KEY` (required, [backup](#manyforge_secrets_key-and-its-backup)), `MANYFORGE_RUNTIME_JAILER=off` and `MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES=<the host's public IPv4 addresses>` (`curl -4 ifconfig.me`; every address the host has that tenants must not reach). The table above lists the rest; unknown `MANYFORGE_*` names are still rejected, empty means unset, and every `MANYFORGE_RUNTIME_*` variable is refused in the other modes. Errors name variables, never values.
+
+### Startup preflight and fail-closed behaviour
+
+Before anything is opened the process checks, and **refuses to start** (exit 1, one line per failed check, no listener bound) when any of these fails: `/dev/kvm` opens read/write; the BoxLite home, the sandbox state directory and the asset directory exist, are writable and are not on a `noexec` mount; `/tmp` is writable; the exclude addresses are set; free memory and free disk (on the filesystem that holds the BoxLite home) are at or above their floors. The last check is the **runtime lock**, taken by opening the runtime: BoxLite's home belongs to one process. If it is held, for example by a second container on the same volume during a rolling update, the new process fails closed (`the runtime lock is held by another process`) and never serves. Production and previews are recreated from SQLite in the background after the listener is up; until an instance is ready the gateways answer `503` with `Retry-After`.
+
+**Run one container at a time.** Turn rolling updates off for the service in Coolify (or accept a short gap on each deploy). `stop_grace_period: 40s` gives the supervisor time to close its instances.
+
+### `manyforge runtime prepare`
+
+`docker compose run --rm manyforge runtime prepare` (with the same environment) creates, starts and destroys one box per catalog image (`bun-1.4.5`), so the BoxLite assets are extracted and the image is pulled before the first preview needs it. Run it where no manyforge holds the volume (before the first start, or with the service stopped): it takes the same runtime lock and, if a server holds it, says so and exits non-zero instead of waiting.
+
+### What to back up
+
+Dynamic mode adds secrets to the list; losing one of them is not recoverable:
+
+1. The **`/data` volume**: `manyforge.db` (control plane, releases, sealed env values, rollouts), `store/` (artifacts), `runtime/` (logs of crashed instances). `boxlite/` and `home/` are rebuildable caches (images and native assets; `runtime prepare` recreates them) and `sandbox-state/` is recreated by reconciliation; back them up only to save the re-pull.
+2. **`MANYFORGE_SECRETS_KEY`**, separately from the volume: without it every stored env value is unreadable.
+3. **`MANYFORGE_PREVIEW_SECRET`**: changing it invalidates every preview link and cookie.
+4. **The operator password** (and the hash in `MANYFORGE_OPERATOR_PASSWORD_HASH`): the remote MCP login.
+5. **The R2 credentials** (`MANYFORGE_S3_*`) and the bucket itself when `MANYFORGE_BLOB_STORE=s3`; the bucket is the artifact backup.
+
+### Verified on the OVH host (block 7)
+
+`experiments/m0/ovh/b7-validate.py`, 2026-12-13, Docker 29.x on the KVM validation host (3.8 GiB, 16 other containers, one of them the production ManyForge, untouched: 0 restarts, same start time). The image was built locally and loaded there; it ran as a separate container `mf-b7-app` with the exact hardened flags of `docker-compose.coolify.yml` (`--read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=16m --memory 1100m --device /dev/kvm --group-add 991`, non-root, no privileges), its own named volume and network, `127.0.0.1:3099`, `artifact-hosting`, throwaway secrets and password, `MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES=15.235.63.92`. **All checks passed** on the final run (a first run failed two for harness reasons, both fixed: `runtime prepare` used an owner id the sandbox validator refuses, and the script read a header case-sensitively).
+
+- **Image:** 345,176,621 bytes (329 MiB) with the embedded 98 MB BoxLite addon, on `distroless/cc-debian13:nonroot`; nothing needed `libcap` or a shell.
+- **`runtime prepare`:** cold volume 8.6 s (one box created, started and destroyed in 7,195 ms: assets extracted, `oven/bun` pulled); warm 2.7 s (1,144 ms).
+- **Preflight and start:** listener up 1.1 s after `docker run`; first preview ready in 2.1 s (8.7 s in the run before `prepare` had warmed the volume).
+- **REST through `127.0.0.1:3099` with `Host` headers:** upload the Elysia fixture (201, `runtime.kind: elysia`), preview (instance `starting`, then `ready`), the preview access token and cookie then `200 {marker: v1, env: hello-1}` with `X-Robots-Tag: noindex`, publish (2.0 s), the site `200`, `PATCH /env` apply as an `env_change` rollout (1.9 s, `completed`, the site then answers the new value), the rollout readable, `get_logs` with `[REDACTED:FIXTURE_SECRET]` and the canary absent, runtime status `ready`. Idle memory of the container: 192 MiB.
+- **Restart** (`docker restart`): listener back in 0.5 s, the site `200` with the same release and env value 2.6 s after the restart (reconcile recreated the production instance from SQLite: `1 production ... recreated`).
+- **A second container on the same volume** exits 1 after 1.2 s with `the runtime lock is held by another process` and never serves (BoxLite itself also refuses: `Only one runtime instance can use a BOXLITE_HOME dir`); the first keeps serving. `runtime prepare` against the live volume is refused the same way (exit 2).
+- **Guest isolation inside the hardened container on its Docker network**, probed by the tenant's own code (`Bun.connect`; each of 10 targets plus a positive control), with a canary container and a host listener as ground truth (0 hits on both): the other container's IP on the network (`10.0.9.3:9000`), the ManyForge container's own IP and port (`10.0.9.2:8080`), the network gateway (`10.0.9.1`, ManyForge's port and a host listener), the host's public IP (a host listener, and `22`), `127.0.0.11:53`, the guest's own loopback at ManyForge's port, `169.254.169.254:80` and the host's global IPv6 address: all **blocked**, with egress `none` and again with `public_internet` (set in the database: no REST route sets it), where the positive control `1.1.1.1:443` was **open** and the guest's own app answered (`127.0.0.1:3000`).
+- **Host:** the watchdog's lowest `MemAvailable` was 1,820 MiB (floor 600) and its lowest free disk 4.81 GB (floor 3). Afterwards the containers, network, volume and images of the test are gone; the before and after snapshots differ only in memory, swap and home size.
+
+Not covered: the Compose file itself (the flags were passed to `docker run`), Coolify, two instances at once under the container's `mem_limit`, a multi-day run, and a rolling update by an actual platform.
 
 ## Hostnames and DNS
 
@@ -239,7 +299,7 @@ docker run --rm -v <new-volume>:/data -v "$PWD":/backup:ro ubuntu:24.04 \
 
 On a restored volume the admin token is not reprinted, and the preview secret and `MANYFORGE_SECRETS_KEY` come from the environment, not the volume (without the same `MANYFORGE_SECRETS_KEY` the restored environment values cannot be read). The backup contains token hashes, not tokens; protect it like any credential store. Encryption of backups, scheduling and retention are yours to add. This was tried once on one host (stop, tar, restore into a new volume, start, published site served); it is not a tested disaster-recovery procedure, and no live (no-stop) backup procedure exists yet.
 
-Run exactly **one** container on a volume: SQLite and the artifact store are single-node by design. Avoid platform features that start a second container on the same volume while the first still runs (for example rolling updates); this overlap was not validated.
+Run exactly **one** container on a volume: SQLite and the artifact store are single-node by design. Avoid platform features that start a second container on the same volume while the first still runs (for example rolling updates). In `artifact-hosting` mode a second container is refused at startup by the runtime lock (validated, see above); in static mode nothing stops it, and the overlap was not validated.
 
 ## Verified locally
 
@@ -248,7 +308,7 @@ Docker 29.9.3, Bun 1.4.5 build image. Build, run (`--read-only --cap-drop=ALL --
 ## Limits
 
 - **ManyForge Auth and Data are off** in this deployment (no PostgreSQL, no `MANYFORGE_AUTH_*`): the `/auth` management routes answer `503 auth_unavailable` and `/api/auth` on site hosts is `404`.
-- **Static artifacts only**: no source builds, no Astro SSR, no Elysia, no dynamic workloads, no tenant code runs (`POST .../sources` is `501`). No KVM or BoxLite is involved.
+- **No source builds** (`POST .../sources` is `501`). In static mode only compiled static artifacts are hosted and no tenant code runs; no KVM or BoxLite is involved. In `artifact-hosting` mode dynamic artifacts run in BoxLite microVMs (see [Dynamic hosting](#dynamic-hosting-artifact-hosting-mode)): at most two instances by default, no WebSockets, egress `none` unless the operator grants `public_internet`, and no per-project quota beyond the global budget.
 - **Exposure is not approved (ADR 0007).** Passing this verification does not clear the acceptance gates in the ADR (authentication, per-project authorization, quotas, artifact checks, routing and cleanup evidence) for customers. Treat a public deployment as an operator-only environment. The management host carries the admin API on the public Internet if you route it that way; consider restricting it at the edge (for example an access policy or IP allowlist) in addition to the bearer token.
 - No project deletion or token revocation endpoint yet, no domain verification, no audit log, no built-in TLS in this setup, no monitoring beyond the liveness probe.
 - Artifact storage in R2 was verified against an S3 fake and SeaweedFS, not against Cloudflare R2 itself; there is no garbage collection of the bucket and no deletion of artifacts.
