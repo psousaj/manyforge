@@ -83,6 +83,8 @@ async function makeEnv(): Promise<Env> {
     artifacts,
     auth: manager,
     trustedProxies: [],
+    // The first-peer diagnostic is covered by its own tests; here it would only be console noise.
+    observePeer: () => undefined,
   });
   const env: Env = { server, storage, store, crypto, provisioner, manager, workDir };
   envs.push(env);

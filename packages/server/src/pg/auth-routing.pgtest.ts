@@ -114,6 +114,8 @@ async function makeEnv(options: { maxInstances?: number } = {}): Promise<Env> {
     artifacts,
     auth: spy,
     trustedProxies: [TRUSTED_PROXY],
+    // The first-peer diagnostic is covered by its own tests; here it would only be console noise.
+    observePeer: () => undefined,
     onInternalError: (error) => logs.push(`internal error: ${String(error)}`),
   });
   const env: Env = {

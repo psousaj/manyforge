@@ -92,6 +92,8 @@ async function makeEnv(options: { databaseUrl?: string } = {}): Promise<Env> {
     auth: manager,
     authAdmin: { store, provisioner, crypto, retire: (id) => manager.retire(id) },
     trustedProxies: [],
+    // The first-peer diagnostic is covered by its own tests; here it would only be console noise.
+    observePeer: () => undefined,
     onInternalError: (error) => logs.push(`internal error: ${String(error)}`),
   });
   const env: Env = {
