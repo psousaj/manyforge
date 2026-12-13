@@ -1,0 +1,48 @@
+# ManyForge on Coolify (Docker Compose build pack). See docs/deploy-docker.md.
+#
+# Hardened container: non-root (image user 65532), no capabilities, read-only root filesystem,
+# no Docker socket, no privileged mode. /dev/kvm plus the host's kvm group are present so the
+# BoxLite runtime (MANYFORGE_MODE=artifact-hosting, ADR 0012) can start tenant microVMs later;
+# in static-artifact-only mode they are unused. KVM_GID must equal `stat -c %g /dev/kvm` on the host.
+#
+# Configuration comes from Coolify environment variables. Only the variables listed here reach
+# the container; leave optional ones empty in Coolify rather than deleting them (empty = unset).
+services:
+  manyforge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3080:8080"
+    volumes:
+      - manyforge-data:/data
+    devices:
+      - /dev/kvm:/dev/kvm
+    group_add:
+      - "${KVM_GID:-991}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    mem_limit: 1100m
+    environment:
+      MANYFORGE_MODE: "${MANYFORGE_MODE:-static-artifact-only}"
+      MANYFORGE_HOST_LAYOUT: "${MANYFORGE_HOST_LAYOUT}"
+      MANYFORGE_BASE_DOMAIN: "${MANYFORGE_BASE_DOMAIN}"
+      MANYFORGE_MANAGEMENT_HOST: "${MANYFORGE_MANAGEMENT_HOST}"
+      MANYFORGE_PREVIEW_SECRET: "${MANYFORGE_PREVIEW_SECRET}"
+      MANYFORGE_OPERATOR_PASSWORD_HASH: "${MANYFORGE_OPERATOR_PASSWORD_HASH}"
+      MANYFORGE_TRUSTED_PROXIES: "${MANYFORGE_TRUSTED_PROXIES}"
+      MANYFORGE_BLOB_STORE: "${MANYFORGE_BLOB_STORE:-}"
+      MANYFORGE_S3_ENDPOINT: "${MANYFORGE_S3_ENDPOINT:-}"
+      MANYFORGE_S3_BUCKET: "${MANYFORGE_S3_BUCKET:-}"
+      MANYFORGE_S3_ACCESS_KEY_ID: "${MANYFORGE_S3_ACCESS_KEY_ID:-}"
+      MANYFORGE_S3_SECRET_ACCESS_KEY: "${MANYFORGE_S3_SECRET_ACCESS_KEY:-}"
+      MANYFORGE_BLOB_CACHE_BYTES: "${MANYFORGE_BLOB_CACHE_BYTES:-}"
+
+volumes:
+  manyforge-data:
