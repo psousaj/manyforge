@@ -73,6 +73,15 @@ export type RegisteredClient = {
   readonly createdAt: number;
 };
 
+export type OAuthGrantSummary = {
+  readonly id: string;
+  readonly clientId: string;
+  readonly scope: TokenScope;
+  readonly resource: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+};
+
 export type ApproveClientResult =
   | { readonly ok: true; readonly firstApproval: boolean }
   | { readonly ok: false; readonly error: "client_not_found" | "client_revoked" };
@@ -356,6 +365,37 @@ export class OAuthStore {
       .orderBy(desc(oauthClients.createdAt), desc(oauthClients.clientId))
       .all()
       .map((row) => summary(toClient(row)));
+  }
+
+  /** A grant's owner and revocation state, or undefined when unknown or malformed. */
+  getGrant(grantId: string): { readonly id: string; readonly clientId: string; readonly revokedAt: number | null } | undefined {
+    if (typeof grantId !== "string" || !GRANT_ID.test(grantId)) return undefined;
+    const row = this.#db
+      .select({ id: oauthGrants.id, clientId: oauthGrants.clientId, revokedAt: oauthGrants.revokedAt })
+      .from(oauthGrants)
+      .where(eq(oauthGrants.id, grantId))
+      .get();
+    return row;
+  }
+
+  /** Grants that are neither revoked nor expired (newest first, at most 500), without any token. */
+  listActiveGrants(): OAuthGrantSummary[] {
+    const now = this.#now();
+    return this.#db
+      .select()
+      .from(oauthGrants)
+      .where(and(isNull(oauthGrants.revokedAt), sql`${oauthGrants.expiresAt} > ${now}`))
+      .orderBy(desc(oauthGrants.createdAt), desc(oauthGrants.id))
+      .limit(500)
+      .all()
+      .map((row) => ({
+        id: row.id,
+        clientId: row.clientId,
+        scope: row.scopeKind === "admin" || row.projectId === null ? { kind: "admin" as const } : { kind: "project" as const, projectId: row.projectId },
+        resource: row.resource,
+        createdAt: row.createdAt,
+        expiresAt: row.expiresAt,
+      }));
   }
 
   /** Creates the operator's grant for an approved client. It expires after the grant lifetime, absolutely. */

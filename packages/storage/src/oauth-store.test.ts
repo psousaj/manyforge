@@ -957,3 +957,34 @@ describe("OAuthStore.revokeByToken and recentAudit", () => {
     expect(store.recentAudit(T0, [])).toEqual([]);
   });
 });
+
+describe("OAuthStore.getGrant", () => {
+  test("returns owner and revocation state, undefined for unknown ids", () => {
+    const s = session();
+    expect(store.getGrant(s.grantId)).toEqual({ id: s.grantId, clientId: s.clientId, revokedAt: null });
+    store.revokeGrant(s.grantId, "operator");
+    expect(store.getGrant(s.grantId)?.revokedAt).toBe(T0);
+    expect(store.getGrant("mfg_" + "n".repeat(22))).toBeUndefined();
+    expect(store.getGrant("junk")).toBeUndefined();
+  });
+});
+
+describe("OAuthStore.listActiveGrants", () => {
+  test("lists only live grants, newest first, with their scope and no secrets", () => {
+    const p = project();
+    const c = client();
+    const first = grant(c.clientId);
+    now += 10;
+    const second = grant(c.clientId, { kind: "project", projectId: p });
+    now += 10;
+    const revoked = grant(c.clientId);
+    store.revokeGrant(revoked.grantId, "operator");
+    const expiring = new OAuthStore(storage.db, { clock: () => now, grantTtlMs: 1000 }).createGrant({ clientId: c.clientId, scope: { kind: "admin" }, resource: RESOURCE });
+    if (!expiring.ok) throw new Error("grant");
+    now += 2000; // the short-lived one has expired
+    const listed = store.listActiveGrants();
+    expect(listed.map((g) => g.id)).toEqual([second.grantId, first.grantId]);
+    expect(listed[0]).toEqual({ id: second.grantId, clientId: c.clientId, scope: { kind: "project", projectId: p }, resource: RESOURCE, createdAt: T0 + 10, expiresAt: second.expiresAt });
+    expect(JSON.stringify(listed)).not.toMatch(/mfat_|mfrt_|[0-9a-f]{64}/);
+  });
+});

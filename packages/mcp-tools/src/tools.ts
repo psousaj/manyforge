@@ -70,7 +70,7 @@ export type ToolDefinition<I extends StrictInput = StrictInput, O extends Shape 
 };
 
 /** Identity helper that lets each tool's `run` infer its input type from its own input schema. */
-function defineTool<I extends StrictInput, O extends Shape>(definition: ToolDefinition<I, O>): ToolDefinition {
+export function defineTool<I extends StrictInput, O extends Shape>(definition: ToolDefinition<I, O>): ToolDefinition {
   return definition as unknown as ToolDefinition;
 }
 
@@ -81,6 +81,22 @@ export type ToolResult = {
   structuredContent?: Record<string, unknown>;
   isError?: true;
 };
+
+/**
+ * A tool's own refusal (bad upload offset, unknown upload id, ...): a fixed `code`, a fixed message and
+ * optional structured `details`. Nothing from the request is echoed except what the caller puts in
+ * `details` on purpose.
+ */
+export class ToolInputError extends Error {
+  override readonly name = "ToolInputError";
+  readonly code: string;
+  readonly details: Record<string, unknown> | undefined;
+  constructor(code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.code = code;
+    this.details = details;
+  }
+}
 
 /** A failure after part of a multi-step tool succeeded; `partial` is merged into the error output. */
 class PartialFailure extends Error {
@@ -114,6 +130,8 @@ export function errorResult(error: unknown): ToolResult {
       ...(cause.details !== undefined ? { details: cause.details } : {}),
       ...(cause.retryAfterSeconds !== undefined ? { retryAfterSeconds: cause.retryAfterSeconds } : {}),
     };
+  } else if (cause instanceof ToolInputError) {
+    body = { kind: "tool", code: cause.code, message: cause.message, ...(cause.details !== undefined ? { details: cause.details } : {}) };
   } else if (cause instanceof UploadRootError) {
     body = { kind: "config", code: cause.code, message: cause.message };
   } else if (cause instanceof ManyForgeClientError) {
@@ -140,6 +158,8 @@ export type ToolsOptions =
       readonly guide: string;
       /** Upload tools supplied by the remote server itself (the tools cannot read the agent's disk). */
       readonly remoteUploads?: readonly ToolDefinition[];
+      /** Tools only an admin grant gets (supplied by the remote server; they act on its own OAuth state). */
+      readonly remoteAdmin?: readonly ToolDefinition[];
     });
 
 export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
@@ -406,6 +426,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
             run: async () => ({ guide: options.guide }),
           }),
           ...(options.remoteUploads ?? []),
+          ...(options.remoteAdmin ?? []),
         ]
       : []),
   ];

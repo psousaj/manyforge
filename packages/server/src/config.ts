@@ -62,9 +62,14 @@ export type McpConfig = {
   readonly operatorPasswordHash: string;
   /** Exact `Origin` values (besides requests with none) the `/mcp` endpoint accepts; empty by default. */
   readonly allowedOrigins: readonly string[];
+  /**
+   * `MANYFORGE_MCP_ALLOW_STATIC_TOKENS=1`: let `/mcp` also accept the long-lived `mfk_` API tokens. Off
+   * by default, because those never expire and are not bound to a resource.
+   */
+  readonly allowStaticTokens: boolean;
 };
 
-export const MCP_ENV_NAMES = ["MANYFORGE_OPERATOR_PASSWORD_HASH", "MANYFORGE_MCP_ALLOWED_ORIGINS"] as const;
+export const MCP_ENV_NAMES = ["MANYFORGE_OPERATOR_PASSWORD_HASH", "MANYFORGE_MCP_ALLOWED_ORIGINS", "MANYFORGE_MCP_ALLOW_STATIC_TOKENS"] as const;
 
 export type ServerConfig = {
   readonly mode: ServerMode;
@@ -260,8 +265,15 @@ function readMcp(env: Readonly<Record<string, string | undefined>>, problems: st
       );
     }
   }
+  const staticText = env.MANYFORGE_MCP_ALLOW_STATIC_TOKENS;
+  let allowStaticTokens = false;
+  if (staticText !== undefined && staticText !== "") {
+    if (staticText !== "1") problems.push('MANYFORGE_MCP_ALLOW_STATIC_TOKENS must be exactly "1" to accept static API tokens at /mcp (leave it unset to refuse them)');
+    else if (!hashSet) problems.push("MANYFORGE_MCP_ALLOW_STATIC_TOKENS requires MANYFORGE_OPERATOR_PASSWORD_HASH");
+    else allowStaticTokens = true;
+  }
   if (!valid || !hashSet) return undefined;
-  const config = { allowedOrigins: Object.freeze(origins) } as { allowedOrigins: readonly string[] };
+  const config = { allowedOrigins: Object.freeze(origins), allowStaticTokens } as { allowedOrigins: readonly string[]; allowStaticTokens: boolean };
   Object.defineProperty(config, "operatorPasswordHash", { value: hash, enumerable: false });
   return Object.freeze(config) as McpConfig;
 }

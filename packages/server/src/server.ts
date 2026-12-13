@@ -60,6 +60,9 @@ import {
 } from "./certificate-ask";
 import type { McpConfig, ServerConfig } from "./config";
 import { createOAuthServer, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
+import { InternalCredentials } from "./internal-credentials";
+import { createMcpEndpoint, type McpEndpoint } from "./mcp-endpoint";
+import { ApiError, errorResponse } from "./errors";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
 export { DEFAULT_ARTIFACT_LIMITS };
@@ -102,6 +105,8 @@ export type Server = {
   readonly tokens: TokenStore;
   /** OAuth clients, grants and tokens of the remote MCP endpoint (used by the authorization server). */
   readonly oauth: OAuthStore;
+  /** In-process credentials of live `/mcp` requests; empty between requests (tests assert it). */
+  readonly internalCredentials: InternalCredentials;
   /** Largest request body any route accepts; use as the transport-level cap. */
   readonly maxRequestBodyBytes: number;
   /**
@@ -157,6 +162,13 @@ export function createServer(options: CreateServerOptions): Server {
     previewBaseDomain: config.previewBaseDomain,
     ...authOptions,
   });
+  // The in-process REST client of `/mcp` presents short-lived `mfi_` credentials; they resolve before
+  // the token store, and only inside this process (see `route`, which refuses them from outside).
+  const internal = new InternalCredentials();
+  const appTokens = {
+    authenticate: (secret: string) => internal.resolve(secret) ?? tokens.authenticate(secret),
+    issueProjectToken: (projectId: string) => tokens.issueProjectToken(projectId),
+  };
   const app = createManagementApp({
     auth: options.authAdmin,
     mode: config.mode,
@@ -166,10 +178,11 @@ export function createServer(options: CreateServerOptions): Server {
     previewSecret: config.previewSecret,
     storage,
     projects,
-    tokens,
+    tokens: appTokens,
     previews,
     releases,
     artifacts,
+    oauth,
     limits,
     maxConcurrentUploadsPerProject: options.maxConcurrentUploadsPerProject ?? 2,
     maxConcurrentUploads: options.maxConcurrentUploads ?? 8,
@@ -196,12 +209,36 @@ export function createServer(options: CreateServerOptions): Server {
           ...options.oauthTuning,
         });
 
+  const mcpEndpoint: McpEndpoint | undefined =
+    options.mcp === undefined
+      ? undefined
+      : createMcpEndpoint({
+          issuer: `https://${managementHost}`,
+          resource: `https://${managementHost}/mcp`,
+          store: oauth,
+          tokens,
+          internal,
+          app,
+          allowedOrigins: options.mcp.allowedOrigins,
+          allowStaticTokens: options.mcp.allowStaticTokens,
+          onInternalError,
+        });
+
   async function route(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const authority = /^https?:\/\/([^/?#]*)/.exec(request.url)?.[1]?.toLowerCase();
     if (authority === undefined) return empty(404);
     if (authority === managementHost || (authority.startsWith(`${managementHost}:`) && /^[0-9]{1,5}$/.test(authority.slice(managementHost.length + 1)))) {
+      const mcpResponse = await mcpEndpoint?.handle(request);
+      if (mcpResponse !== undefined) return mcpResponse;
       const oauthResponse = await oauthServer?.handle(request, peer);
-      return oauthResponse ?? app.handle(request);
+      if (oauthResponse !== undefined) return oauthResponse;
+      // `mfi_` credentials exist only inside this process; one arriving over the network is never valid.
+      if (/^Bearer mfi_/i.test(request.headers.get("authorization") ?? "")) {
+        return errorResponse(
+          new ApiError(401, "unauthorized", "a valid bearer token is required", { headers: { "WWW-Authenticate": 'Bearer realm="manyforge"' } }),
+        );
+      }
+      return app.handle(request);
     }
     if (parsePreviewHost(authority, config.previewBaseDomain, layout) !== undefined) return previewGateway.fetch(request, peer);
     if (parseSiteHost(authority, config.siteBaseDomain) !== undefined) return productionGateway.fetch(request, peer);
@@ -211,6 +248,7 @@ export function createServer(options: CreateServerOptions): Server {
   return {
     tokens,
     oauth,
+    internalCredentials: internal,
     maxRequestBodyBytes: maxUploadBodyBytes(limits),
     decideCertificate: createCertificateDecider({
       managementHost: config.managementHost,

@@ -137,6 +137,17 @@ describe("loadConfig: remote MCP", () => {
     );
   });
 
+  test("MANYFORGE_MCP_ALLOW_STATIC_TOKENS is off by default and only exactly 1 turns it on", () => {
+    const base = { ...GOOD_ENV, MANYFORGE_OPERATOR_PASSWORD_HASH: VALID };
+    expect(loadConfig(base).mcp?.allowStaticTokens).toBe(false);
+    expect(loadConfig({ ...base, MANYFORGE_MCP_ALLOW_STATIC_TOKENS: "" }).mcp?.allowStaticTokens).toBe(false);
+    expect(loadConfig({ ...base, MANYFORGE_MCP_ALLOW_STATIC_TOKENS: "1" }).mcp?.allowStaticTokens).toBe(true);
+    for (const bad of ["true", "0", "yes", "2"]) {
+      expect(problems({ ...base, MANYFORGE_MCP_ALLOW_STATIC_TOKENS: bad }).join("\n")).toContain("MANYFORGE_MCP_ALLOW_STATIC_TOKENS must be exactly");
+    }
+    expect(problems({ ...GOOD_ENV, MANYFORGE_MCP_ALLOW_STATIC_TOKENS: "1" })).toContain("MANYFORGE_MCP_ALLOW_STATIC_TOKENS requires MANYFORGE_OPERATOR_PASSWORD_HASH");
+  });
+
   test("with TLS, the proxy list must contain Caddy's address when the operator password is set", () => {
     const tls = { ...GOOD_ENV, MANYFORGE_TLS_ASK_PORT: "8081", MANYFORGE_TLS_CA: "internal", MANYFORGE_OPERATOR_PASSWORD_HASH: VALID };
     expect(problems(tls).join("\n")).toContain("MANYFORGE_TRUSTED_PROXIES must include the MANYFORGE_LISTEN_ADDRESS");

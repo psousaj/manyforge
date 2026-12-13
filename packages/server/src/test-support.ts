@@ -32,8 +32,8 @@ export function operatorPasswordHash(): Promise<string> {
   operatorHash ??= Bun.password.hash(OPERATOR_PASSWORD, { algorithm: "argon2id", memoryCost: 19_456, timeCost: 2 });
   return operatorHash;
 }
-export async function testMcpConfig(allowedOrigins: readonly string[] = []): Promise<McpConfig> {
-  const config = { allowedOrigins } as { allowedOrigins: readonly string[] };
+export async function testMcpConfig(allowedOrigins: readonly string[] = [], allowStaticTokens = false): Promise<McpConfig> {
+  const config = { allowedOrigins, allowStaticTokens } as { allowedOrigins: readonly string[]; allowStaticTokens: boolean };
   Object.defineProperty(config, "operatorPasswordHash", { value: await operatorPasswordHash(), enumerable: false });
   return config as McpConfig;
 }

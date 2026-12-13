@@ -337,6 +337,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
       authorization_servers: [issuer],
       bearer_methods_supported: ["header"],
       resource_name: "ManyForge",
+      scopes_supported: ["manyforge"],
     });
 
   const authorizationServerMetadata = () =>
@@ -345,6 +346,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
       ...metadataEndpoints,
       response_types_supported: ["code"],
       response_modes_supported: ["query"],
+      scopes_supported: ["manyforge"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: [...AUTH_METHODS],
@@ -489,8 +491,10 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     if (single(params, "code_challenge_method") !== "S256") {
       return authorizationRedirect(failWith, { error: "invalid_request", error_description: "code_challenge_method must be S256" });
     }
+    // RFC 8707 `resource` is optional here (some MCP clients omit it): absent means this server's one
+    // resource, and the grant is bound to it either way. Present, it must match exactly, once.
     const requested = params.getAll("resource");
-    if (requested.length !== 1 || requested[0] !== resource) {
+    if (requested.length > 1 || (requested.length === 1 && requested[0] !== resource)) {
       return authorizationRedirect(failWith, { error: "invalid_target", error_description: "resource must be the MCP endpoint of this server" });
     }
 

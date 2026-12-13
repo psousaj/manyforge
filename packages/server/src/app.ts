@@ -39,6 +39,7 @@ import {
   MAX_PREVIEW_TTL_MS,
   type AuthProvider,
   type DeploymentStore,
+  type OAuthStore,
   type ProjectAuthStore,
   type PreviewStore,
   type ReleaseChangeError,
@@ -50,6 +51,7 @@ import {
 } from "@manyforge/storage";
 import { Elysia } from "elysia";
 import type { ServerMode } from "./config";
+import { listClientViews } from "./oauth/views";
 import { ApiError, errorResponse, json } from "./errors";
 import {
   BoundedBodyReader,
@@ -99,6 +101,8 @@ export type ManagementDeps = {
   readonly previews: Pick<PreviewStore, "create" | "deleteForProject">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
   readonly artifacts: Pick<ArtifactStore, "commit" | "lookup">;
+  /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
+  readonly oauth: Pick<OAuthStore, "listClients" | "listActiveGrants" | "getClient" | "getGrant" | "revokeClient" | "revokeGrant">;
   /** Admission limits for uploads; must match what the artifact store was opened with or be stricter. */
   readonly limits: ArtifactLimits;
   readonly maxConcurrentUploadsPerProject: number;
@@ -312,6 +316,18 @@ export function createManagementApp(deps: ManagementDeps) {
       });
     }
     return scope;
+  }
+
+  /**
+   * The operator routes: a long-lived admin API token (`mfk_`) and nothing else. An agent's OAuth
+   * credential, even one with admin scope, must not be able to manage who else has access.
+   */
+  function authenticateOperator(request: Request): void {
+    const scope = authenticate(request); // 401 for a missing or unknown credential
+    const secret = parseBearer(request);
+    if (secret === undefined || !secret.startsWith("mfk_") || scope.kind !== "admin") {
+      throw new ApiError(403, "forbidden", "an admin API token is required");
+    }
   }
 
   /** Authenticates, then confines the token to the project. Unknown and foreign are both 404. */
@@ -761,6 +777,41 @@ export function createManagementApp(deps: ManagementDeps) {
         // Idempotent: removing a provider that is not configured is still a 204 (and changes nothing).
         admin.store.removeProvider(params.id, providerParam(params.provider));
         return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/oauth/clients",
+      ({ request }) => {
+        authenticateOperator(request);
+        return json(200, { clients: listClientViews(deps.oauth) });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/oauth/clients/:id/revoke",
+      ({ request, params }) => {
+        authenticateOperator(request);
+        if (deps.oauth.getClient(params.id) === undefined) {
+          throw new ApiError(404, "client_not_found", "no such OAuth client");
+        }
+        const revoked = deps.oauth.revokeClient(params.id);
+        return json(200, { clientId: params.id, revoked: true, alreadyRevoked: !revoked });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/oauth/grants/:id/revoke",
+      ({ request, params }) => {
+        authenticateOperator(request);
+        if (deps.oauth.getGrant(params.id) === undefined) {
+          throw new ApiError(404, "grant_not_found", "no such OAuth grant");
+        }
+        const revoked = deps.oauth.revokeGrant(params.id, "operator");
+        return json(200, { grantId: params.id, revoked: true, alreadyRevoked: !revoked });
       },
       { parse: "none" },
     )

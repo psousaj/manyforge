@@ -465,12 +465,13 @@ describe("authorization endpoint: errors for a verified client redirect with sta
     expect((await failure(client, { code_challenge: "short" })).get("error")).toBe("invalid_request");
   });
 
-  test("response_type other than code, and a wrong, missing or repeated resource", async () => {
+  test("response_type other than code, and a wrong or repeated resource", async () => {
     const client = await newClient();
     expect((await failure(client, { response_type: "token" })).get("error")).toBe("unsupported_response_type");
     expect((await failure(client, { resource: "https://other.example/mcp" })).get("error")).toBe("invalid_target");
     expect((await failure(client, { resource: `${RESOURCE}/` })).get("error")).toBe("invalid_target");
-    expect((await failure(client, { resource: "" })).get("error")).toBe("invalid_target");
+    expect((await failure(client, { resource: RESOURCE.toUpperCase() })).get("error")).toBe("invalid_target");
+    expect((await failure(client, { resource: `${RESOURCE}?x=1` })).get("error")).toBe("invalid_target");
     const params = new URLSearchParams({
       response_type: "code",
       client_id: client.clientId,
@@ -500,6 +501,45 @@ describe("authorization endpoint: errors for a verified client redirect with sta
     const location = locationOf(res);
     expect(location.searchParams.get("error")).toBe("invalid_request");
     expect(location.searchParams.has("state")).toBe(false);
+  });
+});
+
+describe("authorize: the resource parameter is optional", () => {
+  test("absent: the consent page is shown, and the grant is bound to the server's resource", async () => {
+    const client = await newClient();
+    const verifier = verifierOf();
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: client.clientId,
+      redirect_uri: REDIRECT,
+      state: "s1",
+      code_challenge: challengeOf(verifier),
+      code_challenge_method: "S256",
+    });
+    const res = await send(`/oauth/authorize?${params}`);
+    expect(res.status).toBe(200);
+    const field = (name: string) => new RegExp(`name="${name}" value="([^"]*)"`).exec(res.text)?.[1] ?? "";
+    const cookie = /__Host-mf_consent=([^;]+)/.exec(res.headers.get("set-cookie") ?? "")?.[1] ?? "";
+    const page = { ...res, verifier, challenge: challengeOf(verifier), rid: field("rid"), csrf: field("csrf"), cookie: `${COOKIE}=${cookie}`, state: "s1" } as Begun;
+    const done = await submit(page);
+    expect(done.status).toBe(303);
+    const flow = { code: locationOf(done).searchParams.get("code") as string, verifier };
+    const tokens = await tokenRequest(client, { grant_type: "authorization_code", code: flow.code, redirect_uri: REDIRECT, code_verifier: verifier }); // the token request may omit it too
+    expect(tokens.status).toBe(200);
+    expect(env.storage.sqlite.query("SELECT resource FROM oauth_grants").get()).toEqual({ resource: RESOURCE });
+    expect(env.server.oauth.authenticateAccess(tokens.json.access_token, RESOURCE)).toBeDefined();
+    expect(env.server.oauth.authenticateAccess(tokens.json.access_token, "https://other.example/mcp")).toBeUndefined();
+  });
+
+  test("present and exact: still accepted; present and different, or repeated: invalid_target", async () => {
+    const client = await newClient();
+    expect((await begin(client)).status).toBe(200);
+    const other = await begin(client, { resource: "https://other.example/mcp" });
+    expect(other.status).toBe(303);
+    expect(locationOf(other).searchParams.get("error")).toBe("invalid_target");
+    expect(locationOf(other).searchParams.get("iss")).toBe(ISSUER);
+    const empty = await begin(client, { resource: "" }); // present but empty is not the resource
+    expect(locationOf(empty).searchParams.get("error")).toBe("invalid_target");
   });
 });
 

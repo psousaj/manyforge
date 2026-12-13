@@ -54,6 +54,20 @@ export type ReleaseList = {
   siteUrl: string | null;
   history: ReleaseHistoryEntry[];
 };
+export type OAuthGrantScope = { kind: "admin" } | { kind: "project"; projectId: string };
+export type OAuthClientInfo = {
+  clientId: string;
+  clientName: string;
+  authMethod: "none" | "client_secret_post" | "client_secret_basic";
+  redirectUris: string[];
+  createdAt: string;
+  approvedAt: string | null;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  /** Live grants only (neither revoked nor expired). */
+  grants: { id: string; scope: OAuthGrantScope; resource: string; createdAt: string; expiresAt: string }[];
+};
+export type OAuthRevocation = { revoked: true; alreadyRevoked: boolean };
 export type AuthProviderId = "google" | "github";
 export type AuthState = "disabled" | "provisioning" | "ready" | "failed";
 /** A project's ManyForge Auth configuration. It never contains a secret, only ids and fixed codes. */
@@ -84,6 +98,8 @@ const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PREVIEW_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const OAUTH_CLIENT_ID = /^[\x21-\x7e]{1,256}$/;
+const REGISTERED_CLIENT_ID = /^mfc_[A-Za-z0-9_-]{22}$/;
+const REGISTERED_GRANT_ID = /^mfg_[A-Za-z0-9_-]{22}$/;
 const OAUTH_CLIENT_SECRET = /^[\x21-\x7e]{1,512}$/;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_TTL_SECONDS = 604_800;
@@ -341,6 +357,55 @@ export function createClient(options: ClientOptions) {
               return [typeof content === "string" ? new TextEncoder().encode(content) : content];
             };
       return uploadBody(projectId, parsed, source, opts);
+    },
+
+    /** Operator only (an admin `mfk_` token). Lists the OAuth clients of the remote MCP endpoint and their live grants; never a secret. */
+    async listOAuthClients(opts?: RequestOptions): Promise<OAuthClientInfo[]> {
+      const o = rec((await json("GET", "/v1/oauth/clients", undefined, opts)).json, "oauth clients");
+      if (!Array.isArray(o.clients)) return invalidResponse("clients");
+      return o.clients.map((raw): OAuthClientInfo => {
+        const c = rec(raw, "oauth client");
+        const method = str(c, "authMethod");
+        if (method !== "none" && method !== "client_secret_post" && method !== "client_secret_basic") return invalidResponse("authMethod");
+        if (!Array.isArray(c.redirectUris) || !c.redirectUris.every((u) => typeof u === "string")) return invalidResponse("redirectUris");
+        if (!Array.isArray(c.grants)) return invalidResponse("grants");
+        return {
+          clientId: str(c, "clientId"),
+          clientName: str(c, "clientName"),
+          authMethod: method,
+          redirectUris: c.redirectUris as string[],
+          createdAt: str(c, "createdAt"),
+          approvedAt: nullableStr(c, "approvedAt"),
+          lastUsedAt: nullableStr(c, "lastUsedAt"),
+          revokedAt: nullableStr(c, "revokedAt"),
+          grants: c.grants.map((rawGrant) => {
+            const g = rec(rawGrant, "oauth grant");
+            const scope = rec(g.scope, "grant scope");
+            const kind = str(scope, "kind");
+            return {
+              id: str(g, "id"),
+              scope: kind === "admin" ? { kind: "admin" as const } : { kind: "project" as const, projectId: str(scope, "projectId") },
+              resource: str(g, "resource"),
+              createdAt: str(g, "createdAt"),
+              expiresAt: str(g, "expiresAt"),
+            };
+          }),
+        };
+      });
+    },
+
+    /** Operator only. Revokes the client and every grant it holds. Idempotent. */
+    async revokeOAuthClient(clientId: string, opts?: RequestOptions): Promise<OAuthRevocation> {
+      if (typeof clientId !== "string" || !REGISTERED_CLIENT_ID.test(clientId)) invalidArgument("clientId is malformed");
+      const o = rec((await json("POST", `/v1/oauth/clients/${clientId}/revoke`, undefined, opts)).json, "revocation");
+      return { revoked: true, alreadyRevoked: bool(o, "alreadyRevoked") };
+    },
+
+    /** Operator only. Revokes one grant (its access and refresh tokens). Idempotent. */
+    async revokeOAuthGrant(grantId: string, opts?: RequestOptions): Promise<OAuthRevocation> {
+      if (typeof grantId !== "string" || !REGISTERED_GRANT_ID.test(grantId)) invalidArgument("grantId is malformed");
+      const o = rec((await json("POST", `/v1/oauth/grants/${grantId}/revoke`, undefined, opts)).json, "revocation");
+      return { revoked: true, alreadyRevoked: bool(o, "alreadyRevoked") };
     },
 
     /** The returned `accessUrl` is a credential until `expiresAt`; `previewId` is only returned here. */
