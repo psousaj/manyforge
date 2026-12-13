@@ -4,6 +4,15 @@ import { join } from "node:path";
 /** Env values shorter than this are not redacted: they would mask ordinary words and prove nothing. */
 export const MIN_REDACTED_VALUE_LENGTH = 4;
 export const LOG_RING_BYTES = 256 * 1024;
+/** What a line costs on top of its text: the object, its fields and the array slot (a flood of empty lines is not free). */
+export const LOG_LINE_COST_BYTES = 64;
+/** At most this many lines in a ring, whatever their size. */
+export const LOG_RING_MAX_LINES = LOG_RING_BYTES / LOG_LINE_COST_BYTES;
+/** The most output (bytes) an instance may emit: a burst, then a steady rate. The excess is dropped and counted. */
+export const OUTPUT_BURST_BYTES = 512 * 1024;
+export const OUTPUT_BYTES_PER_SECOND = 128 * 1024;
+/** Retired rings are also capped by their total bytes. */
+export const MAX_RETIRED_RING_BYTES = 2 * 1024 * 1024;
 export const PERSISTED_LOG_BYTES = 64 * 1024;
 export const RETIRED_RING_RETENTION_MS = 60 * 60 * 1000;
 export const MAX_RETIRED_RINGS = 20;
@@ -12,6 +21,30 @@ export const PERSISTED_LOG_TOTAL_BYTES = 32 * 1024 * 1024;
 const MAX_ENTRY_CHARS = 8 * 1024;
 
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Counts matcher compilations (tests: one per environment revision, never one per push or per instance). */
+export const redactionStats = { compiled: 0 };
+
+/** The matcher of one set of values, built once and shared by every redactor of the same environment revision. */
+export class CompiledRedaction {
+  readonly secrets: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+  readonly source: string | undefined;
+  readonly longest: number;
+  readonly multiline: boolean;
+
+  constructor(values: Readonly<Record<string, string>>) {
+    redactionStats.compiled += 1;
+    this.secrets = Object.entries(values)
+      .filter(([, value]) => value.length >= MIN_REDACTED_VALUE_LENGTH)
+      .map(([name, value]) => ({ name, value }))
+      .sort((a, b) => b.value.length - a.value.length || (a.name < b.name ? -1 : 1));
+    this.source = this.secrets.length === 0 ? undefined : this.secrets.map((secret) => escapeRegex(secret.value)).join("|");
+    this.longest = this.secrets.length === 0 ? 0 : (this.secrets[0] as { value: string }).value.length;
+    this.multiline = this.secrets.some((secret) => secret.value.includes("\n"));
+  }
+}
+
+export const compileRedaction = (values: Readonly<Record<string, string>>): CompiledRedaction => new CompiledRedaction(values);
 
 /**
  * Replaces every occurrence of an environment value of at least four characters with `[REDACTED:NAME]` in a
@@ -23,24 +56,22 @@ const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"
  *
  * It redacts the exact value only: encodings of a value (base64, URL escapes, hex) are not recognised, and a
  * workload that transforms its secrets before printing them is outside what this can see. Documented in the
- * threat model.
+ * threat model. Pass a {@link CompiledRedaction} to share one matcher between redactors; plain values compile one.
  */
 export class Redactor {
-  readonly #secrets: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+  readonly #secrets: CompiledRedaction["secrets"];
   readonly #pattern: RegExp | undefined;
   readonly #longest: number;
   readonly #multiline: boolean;
   #held = "";
 
-  constructor(values: Readonly<Record<string, string>>) {
-    const secrets = Object.entries(values)
-      .filter(([, value]) => value.length >= MIN_REDACTED_VALUE_LENGTH)
-      .map(([name, value]) => ({ name, value }))
-      .sort((a, b) => b.value.length - a.value.length || (a.name < b.name ? -1 : 1));
-    this.#secrets = secrets;
-    this.#pattern = secrets.length === 0 ? undefined : new RegExp(secrets.map((s) => escapeRegex(s.value)).join("|"), "g");
-    this.#longest = secrets.length === 0 ? 0 : (secrets[0] as { value: string }).value.length;
-    this.#multiline = secrets.some((s) => s.value.includes("\n"));
+  constructor(values: Readonly<Record<string, string>> | CompiledRedaction) {
+    const compiled = values instanceof CompiledRedaction ? values : new CompiledRedaction(values);
+    this.#secrets = compiled.secrets;
+    // One regular expression object per redactor (it carries `lastIndex`); the compilation work is the shared part.
+    this.#pattern = compiled.source === undefined ? undefined : new RegExp(compiled.source, "g");
+    this.#longest = compiled.longest;
+    this.#multiline = compiled.multiline;
   }
 
   #nameOf(value: string): string {
@@ -59,12 +90,14 @@ export class Redactor {
     let cut = Math.max(0, buf.length - (this.#longest - 1));
     if (!this.#multiline) cut = Math.max(cut, buf.lastIndexOf("\n") + 1);
     // A match that straddles the cut is released whole.
-    const matcher = new RegExp(this.#pattern.source, "g");
+    const matcher = this.#pattern;
+    matcher.lastIndex = 0;
     for (let m = matcher.exec(buf); m !== null; m = matcher.exec(buf)) {
       const end = m.index + m[0].length;
       if (m.index < cut && end > cut) cut = end;
       if (m.index >= cut) break;
     }
+    matcher.lastIndex = 0;
     this.#held = buf.slice(cut);
     return this.#replace(buf.slice(0, cut));
   }
@@ -72,7 +105,7 @@ export class Redactor {
   /** End of stream: releases the held text, masking a trailing partial secret. */
   flush(): string {
     if (this.#pattern === undefined) return "";
-    let rest = this.#held;
+    const rest = this.#held;
     this.#held = "";
     let out = this.#replace(rest);
     // `out` has complete matches replaced; mask what is left of a secret that was cut off at the very end.
@@ -84,8 +117,49 @@ export class Redactor {
         }
       }
     }
-    rest = "";
     return out;
+  }
+}
+
+/**
+ * Token bucket on an instance's output: a burst, then a steady rate. Output beyond it is dropped (never buffered) and
+ * counted, so a workload that prints as fast as it can costs a bounded amount of CPU and memory.
+ */
+export class OutputBudget {
+  readonly #now: () => number;
+  #tokens = OUTPUT_BURST_BYTES;
+  #at: number;
+  #droppedBytes = 0;
+  #droppedChunks = 0;
+
+  constructor(now: () => number) {
+    this.#now = now;
+    this.#at = now();
+  }
+
+  admit(bytes: number): boolean {
+    const now = this.#now();
+    this.#tokens = Math.min(OUTPUT_BURST_BYTES, this.#tokens + Math.max(0, now - this.#at) * (OUTPUT_BYTES_PER_SECOND / 1000));
+    this.#at = now;
+    if (bytes <= this.#tokens) {
+      this.#tokens -= bytes;
+      return true;
+    }
+    this.#droppedBytes += bytes;
+    this.#droppedChunks += 1;
+    return false;
+  }
+
+  /** What was dropped since the last call (and forget it). */
+  takeDropped(): { bytes: number; chunks: number } {
+    const dropped = { bytes: this.#droppedBytes, chunks: this.#droppedChunks };
+    this.#droppedBytes = 0;
+    this.#droppedChunks = 0;
+    return dropped;
+  }
+
+  get pendingDrops(): boolean {
+    return this.#droppedChunks > 0;
   }
 }
 
@@ -98,7 +172,10 @@ export type LogLine = { readonly at: number; readonly stream: LogStream; readonl
  * caller's: only text that went through a `Redactor` belongs here.
  */
 export class LogRing {
-  readonly #lines: LogLine[] = [];
+  /** A circular buffer: the oldest line is dropped in constant time, never by shifting an array. */
+  readonly #buf: Array<LogLine | undefined> = new Array<LogLine | undefined>(LOG_RING_MAX_LINES);
+  #head = 0;
+  #count = 0;
   readonly #partial: Record<"stdout" | "stderr", string> = { stdout: "", stderr: "" };
   readonly #capacity: number;
   #bytes = 0;
@@ -107,13 +184,28 @@ export class LogRing {
     this.#capacity = capacityBytes;
   }
 
+  static #cost(line: LogLine): number {
+    return Buffer.byteLength(line.text) + 1 + LOG_LINE_COST_BYTES;
+  }
+
+  #dropOldest(): void {
+    const dropped = this.#buf[this.#head] as LogLine;
+    this.#buf[this.#head] = undefined;
+    this.#head = (this.#head + 1) % LOG_RING_MAX_LINES;
+    this.#count -= 1;
+    this.#bytes -= LogRing.#cost(dropped);
+  }
+
   #push(line: LogLine): void {
-    this.#lines.push(line);
-    this.#bytes += Buffer.byteLength(line.text) + 1;
-    while (this.#bytes > this.#capacity && this.#lines.length > 1) {
-      const dropped = this.#lines.shift() as LogLine;
-      this.#bytes -= Buffer.byteLength(dropped.text) + 1;
-    }
+    if (this.#count === LOG_RING_MAX_LINES) this.#dropOldest();
+    this.#buf[(this.#head + this.#count) % LOG_RING_MAX_LINES] = line;
+    this.#count += 1;
+    this.#bytes += LogRing.#cost(line);
+    while (this.#bytes > this.#capacity && this.#count > 1) this.#dropOldest();
+  }
+
+  #at(index: number): LogLine {
+    return this.#buf[(this.#head + index) % LOG_RING_MAX_LINES] as LogLine;
   }
 
   /** Adds redacted output text of a stream, completing and storing every full line. */
@@ -150,9 +242,12 @@ export class LogRing {
 
   /** The newest `tail` lines (default all), optionally only those at or after `since`. */
   lines(options: { readonly tail?: number; readonly since?: number } = {}): LogLine[] {
-    let out = options.since === undefined ? [...this.#lines] : this.#lines.filter((line) => line.at >= (options.since as number));
-    if (options.tail !== undefined) out = out.slice(-Math.max(0, options.tail));
-    return out;
+    const out: LogLine[] = [];
+    for (let i = 0; i < this.#count; i++) {
+      const line = this.#at(i);
+      if (options.since === undefined || line.at >= options.since) out.push(line);
+    }
+    return options.tail === undefined ? out : out.slice(-Math.max(0, options.tail));
   }
 
   get bytes(): number {
@@ -163,8 +258,8 @@ export class LogRing {
   tailText(maxBytes: number): string {
     const rows: string[] = [];
     let size = 0;
-    for (let i = this.#lines.length - 1; i >= 0; i--) {
-      const line = this.#lines[i] as LogLine;
+    for (let i = this.#count - 1; i >= 0; i--) {
+      const line = this.#at(i);
       const row = `${new Date(line.at).toISOString()} ${line.stream} ${line.text}\n`;
       size += Buffer.byteLength(row);
       if (size > maxBytes) break;
@@ -187,6 +282,13 @@ export class RetiredRings {
     this.#prune();
     this.#rings.push({ key, ring, retiredAt: this.#now() });
     while (this.#rings.length > MAX_RETIRED_RINGS) this.#rings.shift();
+    while (this.#rings.length > 1 && this.totalBytes > MAX_RETIRED_RING_BYTES) this.#rings.shift();
+  }
+  /** What the kept rings hold, in the ring's own accounting. */
+  get totalBytes(): number {
+    let total = 0;
+    for (const retired of this.#rings) total += retired.ring.bytes;
+    return total;
   }
   /** The newest retired ring for `key`. */
   find(key: string): RetiredRing | undefined {

@@ -45,7 +45,7 @@ import { checkFloors, type AdmissionRefusal, type HostProbe } from "./admission"
 import { Mutex, type Clock } from "./clock";
 import type { HostingConfig } from "./config";
 import type { HealthProbe } from "./health";
-import { LogRing, PERSISTED_LOG_BYTES, PersistentLogs, Redactor, RetiredRings, type LogLine } from "./logs";
+import { LogRing, OutputBudget, PERSISTED_LOG_BYTES, PersistentLogs, Redactor, RetiredRings, compileRedaction, type CompiledRedaction, type LogLine } from "./logs";
 import type {
   DeliverFile,
   HostingEvent,
@@ -137,6 +137,9 @@ type Live = {
   readonly values: Readonly<Record<string, string>>;
   readonly redactors: { readonly stdout: Redactor; readonly stderr: Redactor };
   readonly ring: LogRing;
+  /** The output rate budget: a workload that prints as fast as it can has the excess dropped (and counted). */
+  readonly output: OutputBudget;
+  lastDropReportAt: number;
   sandboxId: SandboxId | undefined;
   endpoint: PrivateEndpoint | undefined;
   state: "provisioning" | "ready" | "restarting" | "draining" | "closed";
@@ -274,6 +277,18 @@ export function createSupervisor(deps: SupervisorDeps) {
     return live.previewId === undefined ? LOOPBACK_HOST_HEADER_FALLBACK : deps.hosts.preview(live.previewId);
   }
 
+  /** One compiled matcher per (project, scope, environment revision): a revision is immutable, so it is safe to share. */
+  const redactionCache = new Map<string, CompiledRedaction>();
+  function redactionFor(projectId: string, kind: "production" | "preview", revision: number, values: Readonly<Record<string, string>>): CompiledRedaction {
+    const key = `${projectId}/${kind}/${revision}`;
+    const cached = redactionCache.get(key);
+    if (cached !== undefined) return cached;
+    const compiled = compileRedaction(values);
+    redactionCache.set(key, compiled);
+    while (redactionCache.size > 64) redactionCache.delete(redactionCache.keys().next().value as string);
+    return compiled;
+  }
+
   function newLive(args: {
     readonly id: string;
     readonly record: InstanceRecord;
@@ -282,7 +297,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     readonly desc: ArtifactRuntimeRecord;
     readonly values: Record<string, string>;
   }): Live {
-    const redact = args.values;
+    const redact = redactionFor(args.record.projectId, args.record.kind, args.record.envRevision, args.values);
     const live: Live = {
       id: args.id,
       projectId: args.record.projectId,
@@ -297,6 +312,8 @@ export function createSupervisor(deps: SupervisorDeps) {
       values: Object.freeze({ ...args.values }),
       redactors: { stdout: new Redactor(redact), stderr: new Redactor(redact) },
       ring: new LogRing(),
+      output: new OutputBudget(() => clock.now()),
+      lastDropReportAt: 0,
       sandboxId: undefined,
       endpoint: undefined,
       state: "provisioning",
@@ -583,7 +600,21 @@ export function createSupervisor(deps: SupervisorDeps) {
   function handleServeOutput(sandboxId: SandboxId, _port: number, stream: "stdout" | "stderr", text: string): void {
     const live = bySandbox.get(sandboxId);
     if (live === undefined) return;
-    live.ring.write(stream, live.redactors[stream].push(text), clock.now());
+    const now = clock.now();
+    if (!live.output.admit(Buffer.byteLength(text))) {
+      // Dropped, not buffered. The drops are reported at most once a second, as a fixed-form system line.
+      if (now - live.lastDropReportAt >= 1000) reportDrops(live, now);
+      return;
+    }
+    if (live.output.pendingDrops) reportDrops(live, now);
+    live.ring.write(stream, live.redactors[stream].push(text), now);
+  }
+
+  function reportDrops(live: Live, now: number): void {
+    const dropped = live.output.takeDropped();
+    if (dropped.chunks === 0) return;
+    live.lastDropReportAt = now;
+    live.ring.system(`output dropped: ${dropped.bytes} bytes in ${dropped.chunks} writes (over the output rate budget)`, now);
   }
 
   deps.hooks.attach({ output: handleServeOutput, exit: handleServeExit });

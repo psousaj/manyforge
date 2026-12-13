@@ -2,9 +2,17 @@ import { mkdir, readFile, readdir, stat, utimes, writeFile } from "node:fs/promi
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  LOG_LINE_COST_BYTES,
   LOG_RING_BYTES,
+  LOG_RING_MAX_LINES,
   LogRing,
+  MAX_RETIRED_RING_BYTES,
   MAX_RETIRED_RINGS,
+  OUTPUT_BURST_BYTES,
+  OUTPUT_BYTES_PER_SECOND,
+  OutputBudget,
+  compileRedaction,
+  redactionStats,
   PERSISTED_LOG_BYTES,
   PERSISTED_LOG_RETENTION_MS,
   PERSISTED_LOG_TOTAL_BYTES,
@@ -312,5 +320,109 @@ describe("a supervised instance's logs", () => {
     const snapshot = await h.supervisor.logs({ kind: "preview", previewId });
     expect(["retained", "persisted"]).toContain(snapshot.source);
     expect(snapshot.lines.map((l) => l.text).some((t) => t.includes("booting"))).toBe(true);
+  });
+});
+
+
+describe("log ingestion is bounded (audit M2)", () => {
+  test("every line is charged a fixed cost, so a flood of tiny lines cannot grow the ring past its line cap", () => {
+    const ring = new LogRing();
+    for (let i = 0; i < 50_000; i++) ring.write("stdout", "\n", i); // empty lines: 1 byte of text each
+    expect(ring.lines().length).toBeLessThanOrEqual(LOG_RING_MAX_LINES);
+    expect(ring.bytes).toBeLessThanOrEqual(LOG_RING_BYTES);
+    expect(LOG_LINE_COST_BYTES).toBeGreaterThanOrEqual(32);
+    const small = new LogRing();
+    for (let i = 0; i < 10; i++) small.write("stdout", `l${i}\n`, i);
+    expect(small.bytes).toBe(10 * (LOG_LINE_COST_BYTES + 3)); // 2-char text plus the newline marker, plus the fixed cost
+  });
+
+  test("a million lines are taken quickly (a circular buffer, no array shifting) and the newest survive", () => {
+    const ring = new LogRing();
+    const started = performance.now();
+    for (let i = 0; i < 1_000_000; i++) ring.write("stdout", `${i}\n`, i);
+    expect(performance.now() - started).toBeLessThan(5000);
+    const lines = ring.lines();
+    expect(lines.at(-1)?.text).toBe("999999");
+    expect(lines.length).toBeLessThanOrEqual(LOG_RING_MAX_LINES);
+    // tail, since and tailText keep their meaning across the wrap
+    expect(ring.lines({ tail: 3 }).map((l) => l.text)).toEqual(["999997", "999998", "999999"]);
+    expect(ring.lines({ since: 999_998 }).map((l) => l.text)).toEqual(["999998", "999999"]);
+    expect(ring.tailText(100).trimEnd().endsWith("999999")).toBe(true);
+  });
+
+  test("a compiled redaction is shared: many redactors of one revision compile the matcher once", () => {
+    const before = redactionStats.compiled;
+    const compiled = compileRedaction({ API_KEY: "value-one-123", TOKEN: "value-two-456" });
+    expect(redactionStats.compiled).toBe(before + 1);
+    const a = new Redactor(compiled);
+    const b = new Redactor(compiled);
+    for (let i = 0; i < 1000; i++) a.push("nothing to see\n");
+    expect(redactionStats.compiled).toBe(before + 1); // pushing never compiles
+    expect(a.push("x value-one-123 y\n") + a.flush()).toBe("x [REDACTED:API_KEY] y\n");
+    expect(b.push("value-two-456\n") + b.flush()).toBe("[REDACTED:TOKEN]\n");
+    expect(new Redactor({ K: "a-secret-value" }).push("a-secret-value\n")).toBe("[REDACTED:K]\n"); // the plain form still works
+  });
+
+  test("an output budget lets a burst through, drops the excess, counts the drops, and refills with time", () => {
+    let now = 0;
+    const budget = new OutputBudget(() => now);
+    expect(budget.admit(OUTPUT_BURST_BYTES)).toBe(true);
+    expect(budget.admit(1)).toBe(false);
+    expect(budget.admit(1000)).toBe(false);
+    expect(budget.takeDropped()).toEqual({ bytes: 1001, chunks: 2 });
+    expect(budget.takeDropped()).toEqual({ bytes: 0, chunks: 0 });
+    now += 1000;
+    expect(budget.admit(OUTPUT_BYTES_PER_SECOND)).toBe(true); // one second of refill
+    expect(budget.admit(1)).toBe(false);
+    now += 10 * 60_000;
+    expect(budget.admit(OUTPUT_BURST_BYTES)).toBe(true); // the bucket is capped at the burst, however long it idled
+    expect(budget.admit(OUTPUT_BURST_BYTES)).toBe(false);
+  });
+
+  test("retired rings are capped by their total bytes as well as their count", () => {
+    const rings = new RetiredRings(() => 0);
+    for (let i = 0; i < 15; i++) {
+      const ring = new LogRing();
+      for (let j = 0; j < 300; j++) ring.write("stdout", `${"x".repeat(900)}\n`, j);
+      rings.retire(`k${i}`, ring);
+    }
+    expect(rings.totalBytes).toBeLessThanOrEqual(MAX_RETIRED_RING_BYTES);
+    expect(rings.find("k14")).toBeDefined(); // the newest stays
+    expect(rings.find("k0")).toBeUndefined();
+    expect(rings.size).toBeLessThan(15);
+  });
+});
+
+describe("an instance that floods its output", () => {
+  test("the excess is dropped and reported once as a system line; the ring stays bounded; the instance keeps running", async () => {
+    h = await harness();
+    const { projectId } = await liveProduction(h, "v1");
+    const sandbox = [...h.world.sandboxes.values()][0]!;
+    const chunk = "z".repeat(60_000) + "\n";
+    for (let i = 0; i < 200; i++) h.world.emit(sandbox.id, "stdout", chunk); // 12 MB in one instant
+    await h.clock.advance(2000);
+    h.world.emit(sandbox.id, "stdout", "after the flood\n");
+    const snapshot = await h.supervisor.logs({ kind: "production", projectId });
+    const text = snapshot.lines.map((l) => `${l.stream}:${l.text}`);
+    const dropped = text.filter((t) => t.startsWith("system:") && t.includes("dropped"));
+    expect(dropped.length).toBeGreaterThanOrEqual(1);
+    expect(dropped.length).toBeLessThanOrEqual(3);
+    expect(text.at(-1)).toBe("stdout:after the flood");
+    const ring = h.supervisor.status().instances[0];
+    expect(ring?.status).toBe("ready");
+    expect(snapshot.lines.reduce((sum, l) => sum + l.text.length, 0)).toBeLessThanOrEqual(LOG_RING_BYTES);
+  });
+
+  test("the same environment revision compiles its redaction once, however many instances use it", async () => {
+    h = await harness();
+    const { projectId } = await liveProduction(h, "v1");
+    h.env.update(projectId, { scopes: ["production"], set: { GREETING: "a-greeting-value" }, unset: [] });
+    const before = redactionStats.compiled;
+    await h.clock.until(h.supervisor.applyEnv({ projectId }));
+    const afterOne = redactionStats.compiled;
+    await h.clock.until(h.supervisor.applyEnv({ projectId })); // already on this revision: nothing starts
+    for (let i = 0; i < 3; i++) await h.clock.until(h.supervisor.restartPreview("0".repeat(32))); // unknown preview: nothing starts
+    expect(afterOne - before).toBeLessThanOrEqual(1);
+    expect(redactionStats.compiled).toBe(afterOne);
   });
 });

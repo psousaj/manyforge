@@ -33,8 +33,15 @@ export {
 export { checkFloors, createHostProbe, type AdmissionLimits, type AdmissionRefusal, type HostProbe } from "./admission";
 export { httpHealthProbe, type HealthProbe, type HealthRequest, type HealthTarget } from "./health";
 export {
+  LOG_LINE_COST_BYTES,
   LOG_RING_BYTES,
+  LOG_RING_MAX_LINES,
   LogRing,
+  MAX_RETIRED_RING_BYTES,
+  OUTPUT_BURST_BYTES,
+  OUTPUT_BYTES_PER_SECOND,
+  OutputBudget,
+  compileRedaction,
   MIN_REDACTED_VALUE_LENGTH,
   PERSISTED_LOG_BYTES,
   PersistentLogs,
