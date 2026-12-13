@@ -1,5 +1,5 @@
 # ADR 0009 — ManyForge Data v1
-Status: Accepted (owner decisions in the current conversation). Implements the Data half of ADR 0008. Implementation: Block 1 (per-project provisioning, see [docs/data.md](../data.md)) is done, and SQLite migration 0007 stores a per-project data hold (storage only; nothing enforces it yet). The query endpoint, migrations and client are pending.
+Status: Accepted (owner decisions in the current conversation). Implements the Data half of ADR 0008. Implementation: Block 1 (per-project provisioning, see [docs/data.md](../data.md)) is done, and SQLite migration 0007 stores a per-project data hold (storage only; nothing enforces it yet). Block 2 pieces exist as library functions that no migration runner calls (process-local admission, ledger decision, session discipline, pinned post-check v1, ledger delta; see docs/data.md), and the per-project transaction lock is used only by the provisioner's two in-database stages: there is no migration runner. The query endpoint, the runner and the client are pending.
 
 ## Decision
 - **Separate database per project:** `mfd_<h>`, distinct from the auth database `mfa_<h>`. Agent migration SQL can therefore never reach Better Auth's users, password hashes or sessions; Postgres has no cross-database access without `dblink`/`postgres_fdw`, which are unavailable.
@@ -13,6 +13,7 @@ Status: Accepted (owner decisions in the current conversation). Implements the D
 - v1 scope excludes joins/embedding, OR filters, upsert, count, RPC and realtime.
 - Rows reference users by id rather than foreign key: the conventional column is `user_id text not null default auth.uid()`, and owner policies compare it with `(select auth.uid())`. A platform-maintained mirror of user ids (enabling real foreign keys) is a later step.
 - Agent migration SQL can list role and database names in the shared cluster, revealing other project ids but not their data. Accepted and documented for v1; catalog hardening is later work.
+- Post-commit verification (owner decision, after audits found successive routes for tenant code to run at `COMMIT`, after the pre-commit checks): the pre-commit checks stay and close the known routes, but their completeness is not proven. After every migration commits, a fresh platform transaction repeats the post-check; any violation holds the project out of service before anything is served. A violating migration can therefore remain committed in that project's own database until an operator intervenes; isolation between projects is unchanged. The runner must implement this and the hold before migrations are exposed.
 
 ## Coordinator decisions (reversible)
 - Data is opt-in per server (`MANYFORGE_DATA_ENABLED`, requires auth configuration) because it raises the PostgreSQL connection requirement.

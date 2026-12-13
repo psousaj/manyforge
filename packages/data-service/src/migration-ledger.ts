@@ -335,7 +335,8 @@ const PRECONDITIONS_SQL = `SELECT
        AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname::pg_catalog.text = pg_catalog.current_database()::pg_catalog.text)
        AND l.classid::pg_catalog.int8 = $1::pg_catalog.int8
        AND l.objid::pg_catalog.int8 = $2::pg_catalog.int8
-       AND l.objsubid = 2) AS lock_held,
+       AND l.objsubid = 2
+       AND l.mode::pg_catalog.text = 'ExclusiveLock') AS lock_held,
   (
     EXISTS (
       SELECT 1 FROM pg_catalog.pg_policy p

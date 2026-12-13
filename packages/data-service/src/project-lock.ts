@@ -184,7 +184,9 @@ function failed(errorCode?: string): ProjectLockResult {
  * Reads the lock back in a second statement. Outside a transaction block the acquiring statement was
  * its own transaction, so its lock is already gone here; inside one it is still held. (It shows that
  * this backend holds the key, not by which kind of lock: see the caller requirements above.) `pg_locks`
- * reports the two int4 keys as unsigned (`oid`) values with `objsubid = 2`.
+ * reports the two int4 keys as unsigned (`oid`) values with `objsubid = 2`. The mode must be
+ * `ExclusiveLock`, which is what `pg_try_advisory_xact_lock` takes: a shared advisory lock on the same
+ * key (`pg_advisory_xact_lock_shared`, which any session may take) is `ShareLock` and is not the project lock.
  */
 async function verifyHeld(client: LockClient, namespace: number, key: number): Promise<ProjectLockResult> {
   try {
@@ -197,7 +199,8 @@ async function verifyHeld(client: LockClient, namespace: number, key: number): P
             AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname::pg_catalog.text = pg_catalog.current_database()::pg_catalog.text)
             AND l.classid::pg_catalog.int8 = $1::pg_catalog.int8
             AND l.objid::pg_catalog.int8 = $2::pg_catalog.int8
-            AND l.objsubid = 2) AS held`,
+            AND l.objsubid = 2
+            AND l.mode::pg_catalog.text = 'ExclusiveLock') AS held`,
       [namespace >>> 0, key >>> 0],
     );
     return rows[0]?.held === true ? { ok: true } : failed();
