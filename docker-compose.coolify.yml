@@ -15,7 +15,8 @@
 # closed at startup and never serves. In Coolify turn rolling updates off for this service (or accept a short
 # gap on each deploy): stop the old container, then start the new one.
 #
-# Configuration comes from Coolify environment variables. Only the variables listed here reach
+# Configuration comes from Coolify environment variables. Coolify injects EVERY application variable into the
+# container, and ManyForge rejects unknown MANYFORGE_* names, so never add non-ManyForge settings with that prefix.
 # the container; leave optional ones empty in Coolify rather than deleting them (empty = unset).
 services:
   manyforge:
@@ -38,7 +39,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=16m
-    mem_limit: "${MANYFORGE_CONTAINER_MEMORY:-1400m}"
+    mem_limit: "${CONTAINER_MEMORY_LIMIT:-1400m}"
     # Closing the supervisor and the VMs takes a few seconds; do not SIGKILL before they are done.
     stop_grace_period: 40s
     environment:
