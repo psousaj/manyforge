@@ -1,0 +1,197 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { hashPreviewId } from "@manyforge/storage";
+import { liveProduction, published, route, settle, startPreview } from "./test-helpers";
+import { harness, type Harness } from "./testing/harness";
+
+let h: Harness;
+afterEach(() => h.cleanup());
+
+const pointer = (projectId: string) => h.releases.current(projectId)?.digest;
+
+/** A controller crash: the old supervisor is dropped without a word, its VMs die with it. */
+async function crash(keepVms = false) {
+  await h.supervisor.close();
+  if (!keepVms) h.world.sandboxes.clear();
+}
+
+describe("reconciliation after a restart", () => {
+  test("every unfinished instance is lost, production is recreated from SQLite with the env revision of its last completed rollout", async () => {
+    h = await harness();
+    const projectId = h.project();
+    h.env.update(projectId, { scopes: ["production"], set: { TOKEN: "token-at-rollout" }, unset: [] });
+    const digest = await h.dynamicArtifact(projectId, "v1", { env: { required: ["TOKEN"] } });
+    h.approve(projectId, digest);
+    await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }));
+    h.env.update(projectId, { scopes: ["production"], set: { TOKEN: "newer-token-not-applied" }, unset: [] }); // revision 2, never applied
+    const before = h.supervisor.status().instances.map((i) => i.id);
+    await crash();
+
+    const supervisor = h.restart();
+    const report = await h.clock.until(supervisor.reconcile());
+    expect(report).toMatchObject({ instancesLost: 1, productionRecreated: [projectId], productionFailed: [], rolloutsInterrupted: 0 });
+    for (const id of before) expect(h.instances.get(id)?.status).toBe("lost");
+    expect(h.world.serveCalls.at(-1)?.request.env).toMatchObject({ TOKEN: "token-at-rollout" }); // revision 1, not 2
+    const now = supervisor.routeFor({ kind: "site", projectId });
+    expect(now).toMatchObject({ ok: true, liveDigest: digest });
+    expect(pointer(projectId)).toBe(digest);
+    expect(supervisor.status().reconciled).toBe(true);
+    // the recreated instance is a new one (instances are never resumed)
+    expect((now as { instanceId: string }).instanceId).not.toBe(before[0]);
+  });
+
+  test("while it reconciles, production answers starting rather than unknown", async () => {
+    h = await harness();
+    const { projectId } = await liveProduction(h);
+    await crash();
+    const supervisor = h.restart();
+    expect(supervisor.routeFor({ kind: "site", projectId })).toEqual({ ok: false, reason: "unavailable" }); // before reconcile
+    const running = supervisor.reconcile();
+    expect(supervisor.routeFor({ kind: "site", projectId })).toEqual({ ok: false, reason: "starting" });
+    await h.clock.until(running);
+    expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true });
+  });
+
+  test("an interrupted rollout never moves the pointer: it fails as interrupted and the old release is recreated", async () => {
+    h = await harness();
+    const { projectId, digest: v1 } = await liveProduction(h, "v1");
+    const v2 = await published(h, projectId, "v2");
+    // the controller dies after the rollout started and its candidate row was written, before any switch
+    h.rollouts.begin({ id: "rol_dead", projectId, kind: "publish", fromDigest: v1, targetDigest: v2, envRevision: 0 });
+    h.instances.create({ id: "rin_deadcandidate", projectId, kind: "production", digest: v2, envRevision: 0, expiresAt: h.clock.now() + 1_000_000 });
+    h.rollouts.attachCandidate("rol_dead", "rin_deadcandidate");
+    await crash();
+
+    const supervisor = h.restart();
+    const report = await h.clock.until(supervisor.reconcile());
+    expect(report).toMatchObject({ rolloutsInterrupted: 1, rolloutsCompleted: 0 });
+    expect(h.rollouts.get("rol_dead")).toMatchObject({ status: "failed", failureReason: "interrupted" });
+    expect(h.instances.get("rin_deadcandidate")?.status).toBe("lost");
+    expect(pointer(projectId)).toBe(v1);
+    expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: v1 });
+    expect(h.releases.history(projectId)).toHaveLength(1);
+    // and a new rollout for the project is possible again
+    expect(await h.clock.until(supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }))).toMatchObject({ ok: true });
+  });
+
+  test("a rollout that had switched is completed, and production is recreated for the digest it moved to", async () => {
+    h = await harness();
+    const { projectId, digest: v1 } = await liveProduction(h, "v1");
+    const v2 = await published(h, projectId, "v2");
+    // the controller dies right after the switch transaction (pointer moved, rollout switched), before promotion
+    h.rollouts.begin({ id: "rol_switched", projectId, kind: "publish", fromDigest: v1, targetDigest: v2, envRevision: 0 });
+    h.rollouts.markCandidateReady("rol_switched");
+    h.rollouts.switch("rol_switched", (tx) => h.releases.publishIn(tx, { projectId, digest: v2, expectedCurrentDigest: v1 }));
+    await crash();
+
+    const supervisor = h.restart();
+    const report = await h.clock.until(supervisor.reconcile());
+    expect(report).toMatchObject({ rolloutsCompleted: 1, rolloutsInterrupted: 0 });
+    expect(h.rollouts.get("rol_switched")?.status).toBe("completed");
+    expect(pointer(projectId)).toBe(v2);
+    expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: v2 });
+  });
+
+  test("production first, one project at a time; then the previews that were ready, newest first, as many as fit; the rest are paused", async () => {
+    h = await harness({ config: { maxInstances: 4, maxMemoryMiB: 1024 } });
+    const live = await liveProduction(h);
+    const p = h.project();
+    const d = await h.dynamicArtifact(p, "p");
+    const oldest = await startPreview(h, p, d);
+    await h.clock.advance(1_000);
+    const middle = await startPreview(h, p, d);
+    await h.clock.advance(1_000);
+    const newest = await startPreview(h, p, d);
+    expect(h.supervisor.status().capacity.used).toBe(4);
+    await crash();
+
+    const supervisor = h.restart({ maxInstances: 2, maxMemoryMiB: 512 });
+    const order: string[] = [];
+    const created = h.world.created.length;
+    const report = await h.clock.until(supervisor.reconcile());
+    // production plus the newest preview fit
+    expect(report.productionRecreated).toEqual([live.projectId]);
+    expect(report.previewsRecreated).toEqual([hashPreviewId(newest.previewId)]);
+    expect([...report.previewsPaused].sort()).toEqual([hashPreviewId(oldest.previewId), hashPreviewId(middle.previewId)].sort());
+    expect(h.world.created.length - created).toBe(2);
+    order.push(h.world.created[created]!.owner.projectId, h.world.created[created + 1]!.owner.projectId);
+    expect(order).toEqual([live.projectId, p]); // production was created first
+    expect(supervisor.routeFor({ kind: "preview", previewId: newest.previewId })).toMatchObject({ ok: true });
+    expect(supervisor.routeFor({ kind: "preview", previewId: middle.previewId })).toEqual({ ok: false, reason: "paused" });
+    expect(supervisor.routeFor({ kind: "preview", previewId: oldest.previewId })).toEqual({ ok: false, reason: "paused" });
+    // a paused preview can come back through restart_preview once there is room
+    await supervisor.previewDeleted(newest.previewId);
+    expect(await supervisor.restartPreview(middle.previewId)).toMatchObject({ ok: true, state: "starting" });
+  });
+
+  test("a preview that expired or was deleted while the controller was down is not recreated", async () => {
+    h = await harness({ config: { maxInstances: 4, maxMemoryMiB: 1024 } });
+    const p = h.project();
+    const d = await h.dynamicArtifact(p, "p");
+    const gone = await startPreview(h, p, d);
+    const kept = await startPreview(h, p, d);
+    await crash();
+    h.previews.delete(gone.previewId);
+    const supervisor = h.restart();
+    const report = await h.clock.until(supervisor.reconcile());
+    expect(report.previewsRecreated).toEqual([hashPreviewId(kept.previewId)]);
+    expect(report.previewsPaused).toHaveLength(1);
+    expect(supervisor.routeFor({ kind: "preview", previewId: gone.previewId })).toEqual({ ok: false, reason: "unknown" });
+  });
+
+  test("a VM that outlived the controller is destroyed, never adopted", async () => {
+    h = await harness();
+    const { projectId } = await liveProduction(h);
+    await crash(true); // the VM is still there
+    const orphan = [...h.world.sandboxes.keys()][0]!;
+    const supervisor = h.restart();
+    const report = await h.clock.until(supervisor.reconcile());
+    expect(report.leftoverSandboxesDestroyed).toBe(1);
+    expect(h.world.destroyed).toContain(orphan);
+    expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true });
+    expect(h.world.sandboxes.has(orphan)).toBe(false);
+  });
+
+  test("production that cannot be recreated is failed (503), the other projects still come up, nothing is retried by itself", async () => {
+    h = await harness({ config: { maxInstances: 4, maxMemoryMiB: 1024 } });
+    const a = await liveProduction(h, "a", { health: { path: "/healthz", timeoutSeconds: 5 } });
+    const b = await liveProduction(h, "b");
+    await crash();
+    const supervisor = h.restart();
+    let n = 0;
+    h.world.onServed = (id) => {
+      if (n++ === 0) h.world.setHealth(id, 500); // the first project (id order) never becomes healthy
+    };
+    const report = await h.clock.until(supervisor.reconcile());
+    const failedFirst = [a.projectId, b.projectId].sort()[0]!;
+    expect(report.productionFailed).toEqual([failedFirst]);
+    expect(report.productionRecreated).toEqual([[a.projectId, b.projectId].sort()[1]!]);
+    expect(supervisor.routeFor({ kind: "site", projectId: failedFirst })).toEqual({ ok: false, reason: "failed" });
+    expect(pointer(failedFirst)).toBe(failedFirst === a.projectId ? a.digest : b.digest); // the pointer is not moved: no automatic rollback
+  });
+
+  test("reconcile twice is harmless", async () => {
+    h = await harness();
+    const { projectId } = await liveProduction(h);
+    await crash();
+    const supervisor = h.restart();
+    await h.clock.until(supervisor.reconcile());
+    const again = await h.clock.until(supervisor.reconcile());
+    expect(again.instancesLost).toBe(1); // the instance of the first reconcile is lost and recreated again
+    expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true });
+    expect(h.world.sandboxes.size).toBe(1);
+  });
+
+  test("a project whose current release is static gets no instance", async () => {
+    h = await harness();
+    const project = h.project();
+    const digest = await h.staticArtifact(project, "s");
+    h.approve(project, digest);
+    await h.clock.until(h.supervisor.publish({ projectId: project, digest, expectedCurrentDigest: null }));
+    await crash();
+    const supervisor = h.restart();
+    const report = await h.clock.until(supervisor.reconcile());
+    expect(report.productionRecreated).toEqual([]);
+    expect(h.world.created).toHaveLength(0);
+    await settle(h);
+  });
+});

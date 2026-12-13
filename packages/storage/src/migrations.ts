@@ -1024,6 +1024,253 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0012_runtime_instances",
+    // Appended (0000-0011 are untouched). The hosting supervisor's desired state for dynamic workloads (ADR 0012):
+    // one row per instance (a microVM running one artifact digest with one environment revision). Instances are
+    // never resumed: after a controller restart every unfinished row becomes 'lost' and is recreated from here.
+    // A row is never deleted and its identity (project, kind, digest, preview, env revision, expiry) never
+    // changes; only status, was_ready, failure_reason and updated_at move, and a terminal status is final.
+    // runtime_instance_events is an append-only history. Times are epoch milliseconds.
+    sql: `
+CREATE TABLE runtime_instances (
+  id TEXT PRIMARY KEY NOT NULL CHECK (substr(id, 1, 4) = 'rin_' AND length(id) BETWEEN 5 AND 40 AND substr(id, 5) NOT GLOB '*[^A-Za-z0-9_-]*'),
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK (kind IN ('production', 'preview')),
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  preview_id_hash TEXT CHECK (preview_id_hash IS NULL OR (length(preview_id_hash) = 64 AND preview_id_hash NOT GLOB '*[^0-9a-f]*')),
+  -- The environment revision of the kind's scope (production for production, preview for preview); 0 = none set.
+  env_revision INTEGER NOT NULL CHECK (env_revision >= 0),
+  status TEXT NOT NULL CHECK (status IN ('provisioning', 'ready', 'restarting', 'draining', 'failed', 'lost', 'destroyed')),
+  was_ready INTEGER NOT NULL DEFAULT 0 CHECK (was_ready IN (0, 1)),
+  failure_reason TEXT CHECK (failure_reason IS NULL OR length(failure_reason) BETWEEN 1 AND 64),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+  expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+  CHECK ((kind = 'preview') = (preview_id_hash IS NOT NULL)),
+  CHECK ((status = 'failed') = (failure_reason IS NOT NULL))
+) STRICT;
+
+CREATE INDEX runtime_instances_project ON runtime_instances (project_id, kind, created_at);
+CREATE INDEX runtime_instances_unfinished ON runtime_instances (status) WHERE status NOT IN ('failed', 'lost', 'destroyed');
+
+CREATE TRIGGER runtime_instances_no_delete
+BEFORE DELETE ON runtime_instances
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instances rows are never deleted');
+END;
+
+CREATE TRIGGER runtime_instances_guard_update
+BEFORE UPDATE ON runtime_instances
+WHEN NEW.id <> OLD.id
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.kind <> OLD.kind
+  OR NEW.digest <> OLD.digest
+  OR NEW.preview_id_hash IS NOT OLD.preview_id_hash
+  OR NEW.env_revision <> OLD.env_revision
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+  OR NEW.updated_at < OLD.updated_at
+  OR OLD.status IN ('failed', 'lost', 'destroyed')
+  OR (OLD.was_ready = 1 AND NEW.was_ready = 0)
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instances: identity is immutable and a terminal status is final');
+END;
+
+CREATE TABLE runtime_instance_events (
+  instance_id TEXT NOT NULL REFERENCES runtime_instances (id) ON DELETE RESTRICT,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  at INTEGER NOT NULL CHECK (at >= 0),
+  event TEXT NOT NULL CHECK (event IN (
+    'created', 'ready', 'exited', 'restarting', 'health_failed', 'crashloop', 'fresh_vm',
+    'failed', 'lost', 'evicted', 'expired', 'draining', 'destroyed'
+  )),
+  -- A fixed code or a number (an exit code), never tenant text.
+  detail TEXT CHECK (detail IS NULL OR length(detail) <= 64),
+  PRIMARY KEY (instance_id, seq)
+) STRICT;
+
+CREATE TRIGGER runtime_instance_events_no_replace
+BEFORE INSERT ON runtime_instance_events
+WHEN EXISTS (SELECT 1 FROM runtime_instance_events WHERE instance_id = NEW.instance_id AND seq = NEW.seq)
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instance_events is append-only');
+END;
+
+CREATE TRIGGER runtime_instance_events_no_update
+BEFORE UPDATE ON runtime_instance_events
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instance_events is append-only');
+END;
+
+CREATE TRIGGER runtime_instance_events_no_delete
+BEFORE DELETE ON runtime_instance_events
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instance_events is append-only');
+END;
+`,
+  },
+  {
+    id: "0013_runtime_rollouts",
+    // Appended. Production rollouts (ADR 0012): the candidate instance is started and health-gated before the
+    // release pointer moves; 'switched' is written in the same immediate transaction as the pointer move, so a
+    // 'switched' rollout means the pointer moved and nothing else does. At most one unfinished rollout per
+    // project (the partial unique index). Status only moves forward (starting -> candidate_ready -> switched ->
+    // completed, or to failed from starting and candidate_ready); a switched rollout can no longer fail, because
+    // the pointer has moved. runtime_rollout_events is append-only.
+    //
+    // It also pins environment revisions: project_env_revisions / project_env_values rows cannot be deleted
+    // while a non-terminal instance or an unfinished rollout uses their revision, nor while they are the
+    // revision of the project's last completed production rollout (what a restart recreates production from).
+    sql: `
+CREATE TABLE runtime_rollouts (
+  id TEXT PRIMARY KEY NOT NULL CHECK (substr(id, 1, 4) = 'rol_' AND length(id) BETWEEN 5 AND 40 AND substr(id, 5) NOT GLOB '*[^A-Za-z0-9_-]*'),
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK (kind IN ('publish', 'rollback', 'env_change', 'recycle')),
+  from_digest TEXT CHECK (from_digest IS NULL OR (length(from_digest) = 64 AND from_digest NOT GLOB '*[^0-9a-f]*')),
+  target_digest TEXT NOT NULL CHECK (length(target_digest) = 64 AND target_digest NOT GLOB '*[^0-9a-f]*'),
+  -- The production environment revision the candidate runs with (0 = none set).
+  env_revision INTEGER NOT NULL CHECK (env_revision >= 0),
+  status TEXT NOT NULL CHECK (status IN ('starting', 'candidate_ready', 'switched', 'completed', 'failed')),
+  failure_reason TEXT CHECK (failure_reason IS NULL OR length(failure_reason) BETWEEN 1 AND 64),
+  candidate_instance_id TEXT REFERENCES runtime_instances (id) ON DELETE RESTRICT,
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+  CHECK ((status = 'failed') = (failure_reason IS NOT NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX runtime_rollouts_one_unfinished
+ON runtime_rollouts (project_id)
+WHERE status IN ('starting', 'candidate_ready', 'switched');
+
+CREATE INDEX runtime_rollouts_project ON runtime_rollouts (project_id, created_at);
+
+CREATE TRIGGER runtime_rollouts_no_delete
+BEFORE DELETE ON runtime_rollouts
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_rollouts rows are never deleted');
+END;
+
+CREATE TRIGGER runtime_rollouts_guard_update
+BEFORE UPDATE ON runtime_rollouts
+WHEN NEW.id <> OLD.id
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.kind <> OLD.kind
+  OR NEW.from_digest IS NOT OLD.from_digest
+  OR NEW.target_digest <> OLD.target_digest
+  OR NEW.env_revision <> OLD.env_revision
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.updated_at < OLD.updated_at
+  OR (OLD.candidate_instance_id IS NOT NULL AND NEW.candidate_instance_id IS NOT OLD.candidate_instance_id)
+  OR OLD.status IN ('completed', 'failed')
+  OR NOT (
+    NEW.status = OLD.status
+    OR (OLD.status = 'starting' AND NEW.status IN ('candidate_ready', 'failed'))
+    OR (OLD.status = 'candidate_ready' AND NEW.status IN ('switched', 'failed'))
+    OR (OLD.status = 'switched' AND NEW.status = 'completed')
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_rollouts: identity is immutable and status only moves forward');
+END;
+
+CREATE TABLE runtime_rollout_events (
+  rollout_id TEXT NOT NULL REFERENCES runtime_rollouts (id) ON DELETE RESTRICT,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  at INTEGER NOT NULL CHECK (at >= 0),
+  event TEXT NOT NULL CHECK (event IN (
+    'admitted', 'candidate_started', 'health_gate_passed', 'route_pending', 'switched',
+    'promoted', 'drained', 'completed', 'failed'
+  )),
+  detail TEXT CHECK (detail IS NULL OR length(detail) <= 64),
+  PRIMARY KEY (rollout_id, seq)
+) STRICT;
+
+CREATE TRIGGER runtime_rollout_events_no_replace
+BEFORE INSERT ON runtime_rollout_events
+WHEN EXISTS (SELECT 1 FROM runtime_rollout_events WHERE rollout_id = NEW.rollout_id AND seq = NEW.seq)
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_rollout_events is append-only');
+END;
+
+CREATE TRIGGER runtime_rollout_events_no_update
+BEFORE UPDATE ON runtime_rollout_events
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_rollout_events is append-only');
+END;
+
+CREATE TRIGGER runtime_rollout_events_no_delete
+BEFORE DELETE ON runtime_rollout_events
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_rollout_events is append-only');
+END;
+
+CREATE TRIGGER project_env_revisions_pinned
+BEFORE DELETE ON project_env_revisions
+WHEN EXISTS (
+    SELECT 1 FROM runtime_instances
+    WHERE project_id = OLD.project_id AND env_revision = OLD.revision
+      AND kind = OLD.scope AND status NOT IN ('failed', 'lost', 'destroyed')
+  )
+  OR (OLD.scope = 'production' AND EXISTS (
+    SELECT 1 FROM runtime_rollouts
+    WHERE project_id = OLD.project_id AND env_revision = OLD.revision AND status IN ('starting', 'candidate_ready', 'switched')
+  ))
+  OR (OLD.scope = 'production' AND OLD.revision = (
+    SELECT env_revision FROM runtime_rollouts
+    WHERE project_id = OLD.project_id AND status = 'completed'
+    ORDER BY created_at DESC, id DESC LIMIT 1
+  ))
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_revisions: a revision used by a live instance or rollout is pinned');
+END;
+
+CREATE TRIGGER project_env_values_pinned
+BEFORE DELETE ON project_env_values
+WHEN EXISTS (
+    SELECT 1 FROM runtime_instances
+    WHERE project_id = OLD.project_id AND env_revision = OLD.revision
+      AND kind = OLD.scope AND status NOT IN ('failed', 'lost', 'destroyed')
+  )
+  OR (OLD.scope = 'production' AND EXISTS (
+    SELECT 1 FROM runtime_rollouts
+    WHERE project_id = OLD.project_id AND env_revision = OLD.revision AND status IN ('starting', 'candidate_ready', 'switched')
+  ))
+  OR (OLD.scope = 'production' AND OLD.revision = (
+    SELECT env_revision FROM runtime_rollouts
+    WHERE project_id = OLD.project_id AND status = 'completed'
+    ORDER BY created_at DESC, id DESC LIMIT 1
+  ))
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values: a revision used by a live instance or rollout is pinned');
+END;
+`,
+  },
+  {
+    id: "0014_project_runtime",
+    // Appended. Per-project runtime policy. egress is the network intent of the project's workloads: 'none' (the
+    // default, also for a project without a row) or 'public_internet'. Only the supervisor's own admin path
+    // changes it; the row is never deleted.
+    sql: `
+CREATE TABLE project_runtime (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  egress TEXT NOT NULL DEFAULT 'none' CHECK (egress IN ('none', 'public_internet')),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
+) STRICT;
+
+CREATE TRIGGER project_runtime_no_delete
+BEFORE DELETE ON project_runtime
+BEGIN
+  SELECT RAISE(ABORT, 'project_runtime rows are never deleted');
+END;
+
+CREATE TRIGGER project_runtime_guard_update
+BEFORE UPDATE ON project_runtime
+WHEN NEW.project_id <> OLD.project_id OR NEW.updated_at < OLD.updated_at
+BEGIN
+  SELECT RAISE(ABORT, 'project_runtime: identity is immutable and time never goes back');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

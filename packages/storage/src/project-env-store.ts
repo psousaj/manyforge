@@ -1,7 +1,7 @@
 import { MAX_ENV_NAMES, envNameProblem } from "@manyforge/artifacts";
 import { contextAad, type SecretBox } from "@manyforge/secrets";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
-import type { StorageDb } from "./database";
+import { clientOf, type StorageDb } from "./database";
 import { ENV_SCOPES, projectEnvRevisions, projectEnvValues, projects, type EnvScope } from "./schema";
 
 export { ENV_SCOPES, type EnvScope };
@@ -306,8 +306,8 @@ export class ProjectEnvStore {
   /**
    * Deletes the revisions of a scope older than its newest `keep`, through the prune gate. Never touches another
    * project or scope, nor the newest revision (the database refuses that even with the gate armed). Returns how
-   * many revisions were removed. Nothing references a revision yet; rollouts (a later block) will pin theirs and
-   * this must then skip them.
+   * many revisions were removed. Revisions pinned by live instances and unfinished rollouts are skipped (see
+   * `#pinned`), so fewer than `keep` older ones may go.
    */
   prune(projectId: string, scope: EnvScope, options: { readonly keep: number }): number {
     this.#projectId(projectId);
@@ -315,11 +315,36 @@ export class ProjectEnvStore {
     return this.#db.transaction((tx) => this.#prune(tx, projectId, scope, options.keep), { behavior: "immediate" });
   }
 
+  /**
+   * Revisions of a scope that must outlive pruning: those used by a live (non-terminal) instance of the scope's
+   * kind, (production only) those of an unfinished rollout, and (production only) the revision of the project's
+   * newest completed rollout, which is what a restart recreates production from. Migration 0013 enforces the same
+   * rule with triggers, so a caller that forgets it is refused by the database.
+   */
+  #pinned(tx: Tx, projectId: string, scope: EnvScope): Set<number> {
+    const rows = clientOf(this.#db)
+      .query<{ r: number }, Array<string | number>>(
+        `SELECT env_revision AS r FROM runtime_instances
+           WHERE project_id = ? AND kind = ? AND status NOT IN ('failed', 'lost', 'destroyed')
+         UNION
+         SELECT env_revision AS r FROM runtime_rollouts
+           WHERE project_id = ? AND ? = 'production' AND status IN ('starting', 'candidate_ready', 'switched')
+         UNION
+         SELECT env_revision AS r FROM (
+           SELECT env_revision FROM runtime_rollouts
+             WHERE project_id = ? AND ? = 'production' AND status = 'completed'
+             ORDER BY created_at DESC, id DESC LIMIT 1)`,
+      )
+      .all(projectId, scope, projectId, scope, projectId, scope);
+    return new Set(rows.map((row) => row.r));
+  }
+
   #prune(tx: Tx, projectId: string, scope: EnvScope, keep: number): number {
     const latest = this.#latest(tx, projectId, scope);
     if (latest === undefined) return 0;
-    const keepFrom = latest.revision - keep + 1; // revisions below this go
+    const keepFrom = latest.revision - keep + 1; // revisions below this are candidates
     if (keepFrom <= 1) return 0;
+    const pinned = this.#pinned(tx, projectId, scope);
     const doomed = tx
       .select({ revision: projectEnvRevisions.revision })
       .from(projectEnvRevisions)
@@ -330,16 +355,16 @@ export class ProjectEnvStore {
           sql`${projectEnvRevisions.revision} < ${keepFrom}`,
         ),
       )
-      .all();
+      .all()
+      .map((row) => row.revision)
+      .filter((revision) => !pinned.has(revision));
     if (doomed.length === 0) return 0;
     tx.run(sql`UPDATE project_env_prune_gate SET project_id = ${projectId}, scope = ${scope}, keep_from = ${keepFrom} WHERE id = 1`);
     try {
-      tx.run(
-        sql`DELETE FROM project_env_values WHERE project_id = ${projectId} AND scope = ${scope} AND revision < ${keepFrom}`,
-      );
-      tx.run(
-        sql`DELETE FROM project_env_revisions WHERE project_id = ${projectId} AND scope = ${scope} AND revision < ${keepFrom}`,
-      );
+      for (const revision of doomed) {
+        tx.run(sql`DELETE FROM project_env_values WHERE project_id = ${projectId} AND scope = ${scope} AND revision = ${revision}`);
+        tx.run(sql`DELETE FROM project_env_revisions WHERE project_id = ${projectId} AND scope = ${scope} AND revision = ${revision}`);
+      }
     } finally {
       // Disarmed before the transaction ends, success or failure (a failure rolls the whole thing back anyway).
       tx.run(sql`UPDATE project_env_prune_gate SET project_id = '', scope = '', keep_from = 0 WHERE id = 1`);

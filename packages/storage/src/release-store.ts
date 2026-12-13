@@ -98,7 +98,13 @@ function assertExpected(expected: unknown): asserts expected is string | null {
   if (expected !== null) assertDigest(expected, "expectedCurrentDigest");
 }
 
+/** Thrown inside a transaction to roll it back after a dry run. */
+class DryRunRollback extends Error {}
+
 type Reader = Pick<StorageDb, "select">;
+
+/** A transaction handle of the storage database (what `StorageDb.transaction` passes to its callback). */
+export type ReleaseTx = Parameters<Parameters<StorageDb["transaction"]>[0]>[0];
 
 /**
  * Digests kept for rollback and protected from deletion: the RELEASE_RETENTION_COUNT + 1
@@ -181,14 +187,67 @@ export class ReleaseStore {
     return this.#move("rollback", input.projectId, input.toDigest, input.expectedCurrentDigest);
   }
 
+  /**
+   * Same as `publish`, but inside the caller's immediate transaction `tx`, so the release move and another
+   * write (the hosting supervisor's rollout status) commit or roll back together. Returns the same results;
+   * a failed result writes nothing and does not abort `tx`.
+   */
+  publishIn(tx: ReleaseTx, input: PublishInput): ReleaseChangeResult {
+    assertProjectId(input.projectId);
+    assertDigest(input.digest, "digest");
+    assertExpected(input.expectedCurrentDigest);
+    return this.#moveIn(tx, "publish", input.projectId, input.digest, input.expectedCurrentDigest);
+  }
+
+  /** Like `rollback`, inside the caller's transaction (see `publishIn`). */
+  rollbackIn(tx: ReleaseTx, input: RollbackInput): ReleaseChangeResult {
+    assertProjectId(input.projectId);
+    assertDigest(input.toDigest, "toDigest");
+    assertExpected(input.expectedCurrentDigest);
+    return this.#moveIn(tx, "rollback", input.projectId, input.toDigest, input.expectedCurrentDigest);
+  }
+
+  /**
+   * What `publish` or `rollback` would answer right now, without writing anything (the move runs in a
+   * transaction that is rolled back). The hosting supervisor uses it to refuse an impossible rollout before it
+   * starts a VM; the real move still re-checks everything inside its own transaction.
+   */
+  dryRun(action: ReleaseAction, input: ReleaseChangeInput & { readonly digest: string }): ReleaseChangeResult {
+    assertProjectId(input.projectId);
+    assertDigest(input.digest, "digest");
+    assertExpected(input.expectedCurrentDigest);
+    let result: ReleaseChangeResult | undefined;
+    try {
+      this.#db.transaction(
+        (tx) => {
+          result = this.#moveIn(tx, action, input.projectId, input.digest, input.expectedCurrentDigest);
+          throw new DryRunRollback();
+        },
+        { behavior: "immediate" },
+      );
+    } catch (error) {
+      if (!(error instanceof DryRunRollback)) throw error;
+    }
+    return result as ReleaseChangeResult;
+  }
+
   #move(
     action: ReleaseAction,
     projectId: string,
     digest: string,
     expected: string | null,
   ): ReleaseChangeResult {
-    return this.#db.transaction(
-      (tx): ReleaseChangeResult => {
+    return this.#db.transaction((tx) => this.#moveIn(tx, action, projectId, digest, expected), { behavior: "immediate" });
+  }
+
+  #moveIn(
+    tx: ReleaseTx,
+    action: ReleaseAction,
+    projectId: string,
+    digest: string,
+    expected: string | null,
+  ): ReleaseChangeResult {
+
         const project = tx.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get();
         if (!project) return { ok: false, error: { code: "project_not_found", projectId } };
 
@@ -255,9 +314,16 @@ export class ReleaseStore {
           throw new StorageIntegrityError(`production pointer for ${projectId} did not follow release history`);
         }
         return { ok: true, changed: true, release: { projectId, digest, seq, at } };
-      },
-      { behavior: "immediate" },
-    );
+  }
+
+  /** Projects that have a live release (a production pointer), in id order. */
+  projectsWithRelease(): string[] {
+    return this.#db
+      .select({ projectId: productionPointers.projectId })
+      .from(productionPointers)
+      .orderBy(productionPointers.projectId)
+      .all()
+      .map((row) => row.projectId);
   }
 
   /** The live release, or undefined when the project has none. Read fresh on every call. */

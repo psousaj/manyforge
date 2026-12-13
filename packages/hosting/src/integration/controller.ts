@@ -1,0 +1,235 @@
+/**
+ * The controller process of the hosting KVM suite (`bun run test:hosting`): it opens the real BoxLite adapter, the real
+ * supervisor, SQLite, the filesystem artifact store, and a tiny proxy, and takes JSON commands on stdin. It is a
+ * separate process so the suite can SIGKILL it and watch a new one reconcile. Test code: never imported by ManyForge.
+ *
+ *   bun controller.ts <work dir>     (HOME and XDG_DATA_HOME must point inside the work dir)
+ */
+import { createHash } from "node:crypto";
+import { chmod, mkdir, readFile, readdir, stat } from "node:fs/promises";
+import { join, relative } from "node:path";
+import { createInterface } from "node:readline";
+import { BoxliteSandboxRuntime } from "@manyforge/boxlite-runtime";
+import { DEFAULT_ARTIFACT_LIMITS, guardRuntimeDescriptor, openArtifactStore, parseArtifactManifest, type ArtifactLimits } from "@manyforge/artifacts";
+import { createSecretBox } from "@manyforge/secrets";
+import {
+  ArtifactRuntimeStore,
+  ENV_HKDF_INFO,
+  PreviewStore,
+  ProjectEnvStore,
+  ProjectRuntimeStore,
+  ReleaseStore,
+  RolloutStore,
+  RuntimeInstanceStore,
+  openStorage,
+} from "@manyforge/storage";
+import { createHostProbe, createRuntimeHooks, createSupervisor, hostingConfig, httpHealthProbe, systemClock } from "../index";
+
+const work = process.argv[2];
+if (!work?.startsWith("/")) throw new Error("usage: controller.ts <absolute work dir>");
+const emit = (value: unknown) => console.log(JSON.stringify(value));
+const t0 = Date.now();
+
+const dataDir = join(work, "data");
+const storeRoot = join(dataDir, "store");
+await mkdir(storeRoot, { recursive: true, mode: 0o700 });
+await chmod(storeRoot, 0o700);
+const storage = openStorage(join(dataDir, "manyforge.db"));
+const store = await openArtifactStore({ root: storeRoot, limits: { ...DEFAULT_ARTIFACT_LIMITS, maxEntries: 10_000, maxTotalBytes: 192 * 1024 * 1024 } });
+const releases = new ReleaseStore(storage.db);
+const previews = new PreviewStore(storage.db);
+const instances = new RuntimeInstanceStore(storage.db);
+const rollouts = new RolloutStore(storage.db);
+const runtimes = new ArtifactRuntimeStore(storage.db);
+const projectRuntime = new ProjectRuntimeStore(storage.db);
+// The env key is read from the work dir so a restarted controller can open what the first one sealed.
+const keyFile = join(dataDir, "secrets.key");
+const keyHex = await readFile(keyFile, "utf8").catch(async () => {
+  const fresh = createHash("sha256").update(`kvm-suite-${Date.now()}-${Math.random()}`).digest("hex");
+  await Bun.write(keyFile, fresh);
+  await chmod(keyFile, 0o600);
+  return fresh;
+});
+const env = new ProjectEnvStore(storage.db, createSecretBox({ masterKey: Buffer.from(keyHex, "hex"), info: ENV_HKDF_INFO }));
+
+const hooks = createRuntimeHooks();
+const runtime = await BoxliteSandboxRuntime.open({
+  homeDir: join(work, "boxlite-home"),
+  stateDir: join(work, "state"),
+  jailerEnabled: false,
+  limits: {
+    maxSandboxes: 2, // the M0 budget: at most two VMs...
+    maxTotalMemoryMiB: 512,
+    maxCpuCount: 1,
+    maxMemoryMiB: 256, // ...of 256 MiB
+    maxDiskMiB: 1024,
+    maxLifetimeSeconds: 7 * 24 * 3600,
+    maxExecOutputBytes: 1024 * 1024,
+    maxTransferBytes: 192 * 1024 * 1024,
+  },
+  isOwnerLive: () => false, // a restarted controller adopts nothing
+  onServeOutput: hooks.onServeOutput,
+  onServeExit: hooks.onServeExit,
+  onDiagnostic: (text, code) => emit({ event: "diagnostic", text: text.slice(0, 200), code }),
+});
+emit({ event: "runtime_open", ms: Date.now() - t0, reconciliation: JSON.parse(JSON.stringify(runtime.reconciliation ?? null)) });
+
+const supervisor = createSupervisor({
+  runtime,
+  hooks,
+  artifacts: store,
+  runtimes,
+  instances,
+  rollouts,
+  releases,
+  previews,
+  env,
+  projectRuntime,
+  config: hostingConfig({ logDir: join(dataDir, "runtime", "logs") }),
+  clock: systemClock,
+  probe: httpHealthProbe,
+  host: createHostProbe({ dataDir }),
+  hosts: { site: (id) => `${id}.sites.kvm.test`, preview: (id) => `${id}.previews.kvm.test` },
+  onEvent: (event) => emit({ ...event, event: "supervisor", what: event.event }),
+});
+
+// ---- a minimal proxy (the real one is the gateway's, block 5): /site/<project>/... and /preview/<id>/...
+const proxy = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  async fetch(request) {
+    const url = new URL(request.url);
+    const [, kind, id, ...rest] = url.pathname.split("/");
+    const target = kind === "site" ? ({ kind: "site", projectId: id ?? "" } as const) : kind === "preview" ? ({ kind: "preview", previewId: id ?? "" } as const) : undefined;
+    if (target === undefined) return new Response("not found", { status: 404 });
+    const route = supervisor.routeFor(target);
+    if (!route.ok) return new Response(route.reason, { status: 503, headers: { "x-unavailable": route.reason } });
+    try {
+      const upstream = await fetch(`http://${route.endpoint.host}:${route.endpoint.port}/${rest.join("/")}${url.search}`, { method: request.method, redirect: "manual", signal: AbortSignal.timeout(10_000) });
+      const body = new Uint8Array(await upstream.arrayBuffer());
+      return new Response(body, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "text/plain", "x-live-digest": route.liveDigest } });
+    } catch {
+      return new Response("bad gateway", { status: 502 });
+    } finally {
+      route.release();
+    }
+  },
+});
+
+// ---- commands
+type Command = { id: number; cmd: string } & Record<string, unknown>;
+
+async function walk(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await walk(path)));
+    else if (entry.isFile()) out.push(path);
+  }
+  return out;
+}
+
+async function upload(projectId: string, dir: string, limits?: ArtifactLimits) {
+  const paths = (await walk(dir)).sort();
+  const files = new Map<string, Uint8Array>();
+  for (const path of paths) files.set(relative(dir, path), new Uint8Array(await readFile(path)));
+  const entries = [...files].map(([path, data]) => ({ path, size: data.byteLength, sha256: createHash("sha256").update(data).digest("hex") }));
+  entries.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+  const manifest = parseArtifactManifest({ version: 1, entries }, limits ?? DEFAULT_ARTIFACT_LIMITS); // the production admission limits unless told otherwise
+  const guard = guardRuntimeDescriptor(manifest, entries.map((e) => ({ path: e.path, chunks: e.size === 0 ? [] : [files.get(e.path) as Uint8Array] })));
+  const result = await store.commit({ projectId, manifest: { version: 1, entries }, files: guard.files });
+  const descriptor = guard.descriptor();
+  if (descriptor !== undefined) runtimes.record(projectId, result.artifact.digest, descriptor);
+  return { digest: result.artifact.digest, files: entries.length, bytes: manifest.totalBytes };
+}
+
+function vmRssMiB(): number {
+  let total = 0;
+  for (const name of Bun.spawnSync(["ls", "/proc"]).stdout.toString().split("\n")) {
+    if (!/^[0-9]+$/.test(name)) continue;
+    try {
+      const cmd = Bun.spawnSync(["cat", `/proc/${name}/cmdline`]).stdout.toString();
+      if (!cmd.includes("boxlite")) continue;
+      const status = Bun.spawnSync(["cat", `/proc/${name}/status`]).stdout.toString();
+      const match = /VmRSS:\s+([0-9]+) kB/.exec(status);
+      if (match) total += Number(match[1]);
+    } catch {
+      // gone
+    }
+  }
+  return Math.round(total / 1024);
+}
+
+const handlers: Record<string, (args: Record<string, unknown>) => Promise<unknown> | unknown> = {
+  hello: () => ({ proxyPort: proxy.port, pid: process.pid }),
+  project: () => {
+    const id = `prj_${crypto.randomUUID()}`;
+    storage.sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${id}', '${new Date().toISOString()}')`);
+    return { id };
+  },
+  upload: (a) => upload(a.projectId as string, a.dir as string, a.limits as ArtifactLimits | undefined),
+  approve: (a) => {
+    const created = previews.create({ projectId: a.projectId as string, digest: a.digest as string, ttlMs: (a.ttlMs as number | undefined) ?? 3_600_000 });
+    if (!created.ok) throw new Error("preview not created");
+    return { previewId: created.previewId, expiresAt: created.expiresAt };
+  },
+  previewCreated: (a) => supervisor.previewCreated(a as never),
+  restartPreview: (a) => supervisor.restartPreview(a.previewId as string),
+  deletePreview: async (a) => {
+    await supervisor.previewDeleted(a.previewId as string);
+    previews.delete(a.previewId as string);
+    return {};
+  },
+  publish: (a) => supervisor.publish(a as never),
+  rollback: (a) => supervisor.rollback(a as never),
+  applyEnv: (a) => supervisor.applyEnv(a as never),
+  envSet: (a) => env.update(a.projectId as string, { scopes: a.scopes as ("preview" | "production")[], set: a.set as Record<string, string>, unset: (a.unset as string[] | undefined) ?? [] }),
+  route: (a) => {
+    const r = supervisor.routeFor(a.target as never);
+    if (r.ok) {
+      r.release();
+      return { ok: true, liveDigest: r.liveDigest, instanceId: r.instanceId, endpoint: r.endpoint };
+    }
+    return r;
+  },
+  status: () => supervisor.status(),
+  logs: (a) => supervisor.logs(a.target as never, { tail: (a.tail as number | undefined) ?? 100 }),
+  // (`id` is the request id of the command envelope, so the instance id travels as `instanceId`)
+  persistedLog: async (a) => (await readFile(join(dataDir, "runtime", "logs", `${a.instanceId as string}.log`), "utf8").catch(() => null)),
+  instanceEvents: (a) => instances.events(a.instanceId as string),
+  instances: (a) => instances.list(a.projectId as string, { limit: 50 }),
+  pointer: (a) => releases.current(a.projectId as string) ?? null,
+  stats: () => {
+    const meminfo = /MemAvailable:\s+([0-9]+) kB/.exec(Bun.spawnSync(["cat", "/proc/meminfo"]).stdout.toString());
+    return { vmRssMiB: vmRssMiB(), memAvailableMiB: meminfo ? Math.round(Number(meminfo[1]) / 1024) : null };
+  },
+  shutdown: async () => {
+    await supervisor.close();
+    await runtime.close();
+    proxy.stop(true);
+    setTimeout(() => process.exit(0), 50);
+    return {};
+  },
+};
+
+// Startup: reconcile like the production process would, then announce.
+const reconcileStarted = Date.now();
+const report = await supervisor.reconcile();
+emit({ event: "reconciled", ms: Date.now() - reconcileStarted, totalMs: Date.now() - t0, report });
+emit({ event: "ready", proxyPort: proxy.port, pid: process.pid });
+
+const lines = createInterface({ input: process.stdin });
+for await (const line of lines) {
+  if (line.trim() === "") continue;
+  const command = JSON.parse(line) as Command;
+  const handler = handlers[command.cmd];
+  const started = Date.now();
+  try {
+    if (handler === undefined) throw new Error(`unknown command ${command.cmd}`);
+    const result = await handler(command);
+    emit({ id: command.id, ok: true, ms: Date.now() - started, result });
+  } catch (error) {
+    emit({ id: command.id, ok: false, ms: Date.now() - started, error: error instanceof Error ? `${error.name}: ${error.message}` : "error" });
+  }
+}
+void stat;

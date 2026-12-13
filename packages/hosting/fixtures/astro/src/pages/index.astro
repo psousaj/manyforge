@@ -1,0 +1,6 @@
+---
+const marker = import.meta.env.PUBLIC_MARKER ?? "unset";
+const runtime = typeof Bun !== "undefined" ? `bun ${Bun.version}` : `node ${process.versions.node}`;
+---
+<html lang="en"><head><meta charset="utf-8" /><title>Hosting fixture</title></head>
+<body><h1>Hosting fixture</h1><p id="marker">{marker}</p><p id="rt">{runtime}</p></body></html>

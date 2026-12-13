@@ -67,6 +67,18 @@
         "@manyforge/storage": "workspace:*",
       },
     },
+    "packages/hosting": {
+      "name": "@manyforge/hosting",
+      "dependencies": {
+        "@manyforge/artifacts": "workspace:*",
+        "@manyforge/sandbox": "workspace:*",
+        "@manyforge/secrets": "workspace:*",
+        "@manyforge/storage": "workspace:*",
+      },
+      "devDependencies": {
+        "@manyforge/boxlite-runtime": "workspace:*",
+      },
+    },
     "packages/mcp": {
       "name": "@manyforge/mcp",
       "dependencies": {
@@ -181,6 +193,8 @@
     "@manyforge/domain": ["@manyforge/domain@workspace:packages/domain"],
 
     "@manyforge/gateway": ["@manyforge/gateway@workspace:packages/gateway"],
+
+    "@manyforge/hosting": ["@manyforge/hosting@workspace:packages/hosting"],
 
     "@manyforge/mcp": ["@manyforge/mcp@workspace:packages/mcp"],
 

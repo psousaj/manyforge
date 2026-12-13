@@ -354,9 +354,10 @@ describe("pruning", () => {
 });
 
 describe("migration 0011_project_env", () => {
-  test("is appended after 0010 and creates the planned tables", () => {
-    expect(MIGRATIONS.at(-1)?.id).toBe("0011_project_env");
-    expect(MIGRATIONS.at(-2)?.id).toBe("0010_artifact_runtimes");
+  test("is appended right after 0010 (later migrations follow it) and creates the planned tables", () => {
+    const index = MIGRATIONS.findIndex((m) => m.id === "0011_project_env");
+    expect(index).toBe(11);
+    expect(MIGRATIONS[index - 1]?.id).toBe("0010_artifact_runtimes");
     const { storage } = open();
     const columns = (table: string) =>
       storage.sqlite.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`).all().map((r) => r.name);

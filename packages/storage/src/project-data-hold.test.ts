@@ -99,6 +99,9 @@ describe("migration order", () => {
       "0009_oauth_hardening",
       "0010_artifact_runtimes",
       "0011_project_env",
+      "0012_runtime_instances",
+      "0013_runtime_rollouts",
+      "0014_project_runtime",
     ]);
   });
 
@@ -140,7 +143,7 @@ describe("upgrade from a populated 0006 database", () => {
         rowsBefore.map((r) => ({ ...r, hold_reason: null })),
       );
       expect(rowsAfter.every((r) => r.hold_reason === null)).toBe(true);
-      expect(triggersOf(storage.sqlite).filter((t) => !(t as { name: string }).name.startsWith("oauth_") && !(t as { name: string }).name.startsWith("artifact_runtimes_") && !(t as { name: string }).name.startsWith("project_env_"))).toEqual(triggersBefore); // 0008, 0010 and 0011 only add oauth_*, artifact_runtimes_* and project_env_* triggers
+      expect(triggersOf(storage.sqlite).filter((t) => !(t as { name: string }).name.startsWith("oauth_") && !(t as { name: string }).name.startsWith("artifact_runtimes_") && !(t as { name: string }).name.startsWith("project_env_") && !(t as { name: string }).name.startsWith("runtime_") && !(t as { name: string }).name.startsWith("project_runtime_"))).toEqual(triggersBefore); // 0008 and 0010-0014 only add oauth_*, artifact_runtimes_*, project_env_*, runtime_* and project_runtime_* triggers
 
       // The triggers still work after the ALTER.
       const id = PROJECT_IDS[0];

@@ -1,2 +1,8 @@
 node_modules/
 .cache/
+
+# hosting KVM fixtures: dependencies and built artifacts
+packages/hosting/fixtures/*/node_modules
+packages/hosting/fixtures/*/dist
+packages/hosting/fixtures/out
+packages/hosting/fixtures/*/.astro

@@ -1,0 +1,1126 @@
+/**
+ * The hosting supervisor (ADR 0012, issue #14 block 4): runs dynamic artifacts in microVMs, gates them on HTTP
+ * health, restarts them, rolls production forward without moving the release pointer until a candidate is healthy,
+ * and rebuilds everything from SQLite after a controller restart.
+ *
+ * Reading guide for the invariants it keeps:
+ *
+ * (a) **The release pointer never moves to a dynamic digest that has not passed the health gate.** The pointer is
+ *     written only by `RolloutStore.switch`, in one immediate transaction with the rollout's `switched` status, and
+ *     `switch` is reachable only from a rollout in `candidate_ready`, which is set only after the candidate's gate
+ *     passed. A failed gate, a refused move (`stale_current`), a crash or a restart before `switch` leaves the pointer
+ *     and the serving instance exactly as they were.
+ * (b) **Routing and the pointer change together.** `switch` and the route promotion run in the same synchronous
+ *     block (no `await` between them), so a request is routed either to the old instance or to the new one, never
+ *     to nothing.
+ * (c) **Instances are never resumed.** After a restart every unfinished instance is `lost` and recreated from the
+ *     database; a VM that outlived the controller is destroyed.
+ * (d) **Tenant code runs only in the sandbox adapter.** Nothing here executes tenant files or env values on the host.
+ *
+ * Time comes from an injected `Clock`, the sandbox from an injected `HostingRuntime`, health from an injected probe;
+ * production wires real ones, the unit tests fakes.
+ */
+import { randomBytes } from "node:crypto";
+import {
+  RUNTIME_CATALOG,
+  ensureArtifactRuntime,
+  type AnyArtifactStore,
+} from "@manyforge/artifacts";
+import { SandboxError, type PrivateEndpoint, type SandboxCreateSpec, type SandboxId } from "@manyforge/sandbox";
+import {
+  RolloutConflictError,
+  hashPreviewId,
+  type ArtifactRuntimeRecord,
+  type ArtifactRuntimeStore,
+  type InstanceRecord,
+  type PreviewStore,
+  type ProjectEnvStore,
+  type ProjectRuntimeStore,
+  type ReleaseStore,
+  type RolloutKind,
+  type RolloutStore,
+  type RuntimeInstanceStore,
+} from "@manyforge/storage";
+import { checkFloors, type AdmissionRefusal, type HostProbe } from "./admission";
+import { Mutex, type Clock } from "./clock";
+import type { HostingConfig } from "./config";
+import type { HealthProbe } from "./health";
+import { LogRing, PERSISTED_LOG_BYTES, PersistentLogs, Redactor, RetiredRings, type LogLine } from "./logs";
+import type {
+  DeliverFile,
+  HostingEvent,
+  HostingRuntime,
+  InstanceStatusView,
+  LogSnapshot,
+  LogTarget,
+  PreviewRuntimeArgs,
+  PreviewStartOutcome,
+  ReconcileReport,
+  RolloutOutcome,
+  RouteResult,
+  RouteTarget,
+  RouteUnavailable,
+  RuntimeHooks,
+  SupervisorStatus,
+} from "./types";
+
+/** Seconds to wait before each consecutive re-serve in the same VM (the last repeats). */
+export const RESTART_BACKOFF_SECONDS = [1, 2, 4, 8, 16, 32, 60] as const;
+export const HEALTH_POLL_MS = 500;
+export const HEALTH_REQUEST_TIMEOUT_MS = 3_000;
+export const HEALTH_CONSECUTIVE_OK = 2;
+export const LIVENESS_INTERVAL_MS = 15_000;
+export const LIVENESS_FAILURES_TO_RESTART = 3;
+export const BACKOFF_RESET_AFTER_MS = 10 * 60 * 1000;
+export const CRASHLOOP_EXITS = 5;
+export const CRASHLOOP_WINDOW_MS = 15 * 60 * 1000;
+export const PREVIEW_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
+export const PRODUCTION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+export const PRODUCTION_RECYCLE_AFTER_MS = PRODUCTION_LIFETIME_MS - 60 * 60 * 1000; // 6 days 23 hours
+export const RECYCLE_RETRY_MS = 15 * 60 * 1000;
+export const DRAIN_TIMEOUT_MS = 30_000;
+const GUEST_APP_DIR = "/app";
+const PLATFORM_DIRECTORY = ".manyforge/";
+/** The store's persisted-format ceiling: delivery is never stricter than what a stored artifact can hold (upload admission, 5,000 entries, is the gate). */
+const DELIVER_MAX_ENTRIES = 10_000;
+const DELIVER_MAX_PATH_BYTES = 512;
+const LOOPBACK_HOST_HEADER_FALLBACK = "localhost";
+
+export type SupervisorDeps = {
+  readonly runtime: HostingRuntime;
+  readonly hooks: RuntimeHooks;
+  readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
+  readonly runtimes: Pick<ArtifactRuntimeStore, "get" | "record">;
+  readonly instances: RuntimeInstanceStore;
+  readonly rollouts: RolloutStore;
+  readonly releases: ReleaseStore;
+  readonly previews: Pick<PreviewStore, "resolve" | "resolveByHash">;
+  readonly env: Pick<ProjectEnvStore, "view" | "values">;
+  readonly projectRuntime: Pick<ProjectRuntimeStore, "egress">;
+  readonly config: HostingConfig;
+  readonly clock: Clock;
+  readonly probe: HealthProbe;
+  readonly host: HostProbe;
+  /** Public host names, used as the `Host` header of health requests. */
+  readonly hosts?: {
+    readonly site: (projectId: string) => string;
+    readonly preview: (previewId: string) => string;
+  };
+  /** Defaults to `<prefix>_<20 hex>`. */
+  readonly newId?: (prefix: "rin" | "rol") => string;
+  /** Operator diagnostics: fixed codes and ids only, never tenant text or env values. */
+  readonly onEvent?: (event: HostingEvent) => void;
+};
+
+/** Reads `state` through a call so the compiler does not narrow it across awaits (it changes while we wait). */
+const isClosed = (live: { readonly state: string }): boolean => live.state === "closed";
+
+type Phase = "idle" | "serving" | "gate" | "ready";
+type Stopping = "intentional" | undefined;
+
+type Live = {
+  readonly id: string;
+  readonly projectId: string;
+  readonly kind: "production" | "preview";
+  /** SHA-256 of the preview id (what the database stores), for previews. */
+  readonly previewHash: string | undefined;
+  /** The preview id, known only when this process saw it (not after a restart); used for the health request's `Host`. */
+  readonly previewId: string | undefined;
+  readonly digest: string;
+  readonly envRevision: number;
+  readonly desc: ArtifactRuntimeRecord;
+  readonly expiresAt: number;
+  readonly createdAt: number;
+  readonly values: Readonly<Record<string, string>>;
+  readonly redactors: { readonly stdout: Redactor; readonly stderr: Redactor };
+  readonly ring: LogRing;
+  sandboxId: SandboxId | undefined;
+  endpoint: PrivateEndpoint | undefined;
+  state: "provisioning" | "ready" | "restarting" | "draining" | "closed";
+  phase: Phase;
+  stopping: Stopping;
+  exitedDuringGate: boolean;
+  exits: number[];
+  backoffIndex: number;
+  readySince: number | undefined;
+  freshVmUsed: boolean;
+  livenessFailures: number;
+  inflight: number;
+  lastUsed: number;
+  timers: Set<() => void>;
+  drained: (() => void) | undefined;
+};
+
+class Closed extends Error {}
+
+const idLike = (prefix: string, hex: string) => `${prefix}_${hex}`;
+
+export type Supervisor = ReturnType<typeof createSupervisor>;
+
+export function createSupervisor(deps: SupervisorDeps) {
+  const { runtime, clock, config } = deps;
+  const lives = new Map<string, Live>();
+  const bySandbox = new Map<SandboxId, Live>();
+  /** project id -> the production instance that serves it, and the candidate marked pending during a rollout. */
+  const routes = new Map<string, { readonly instanceId: string; readonly digest: string }>();
+  const pendingRoutes = new Map<string, string>();
+  /** preview id hash -> latest instance id (live or not), for routing and status. */
+  const previewInstances = new Map<string, string>();
+  const provisioning = new Mutex();
+  const projectLocks = new Map<string, Mutex>();
+  const retired = new RetiredRings(() => clock.now());
+  const persisted = new PersistentLogs(config.logDir, () => clock.now());
+  const backgroundTasks = new Set<Promise<unknown>>();
+  let closed = false;
+  let reconciled = false;
+  let reconciling = false;
+  const newId =
+    deps.newId ?? ((prefix: "rin" | "rol") => idLike(prefix, randomBytes(10).toString("hex")));
+
+  const emit = (event: HostingEvent) => {
+    try {
+      deps.onEvent?.(event);
+    } catch {
+      // diagnostics never change behaviour
+    }
+  };
+
+  function background<T>(promise: Promise<T>): void {
+    const tracked = promise.catch((error: unknown) => {
+      if (!(error instanceof Closed)) emit({ event: "background_failed", detail: error instanceof Error ? error.name : "error" });
+    });
+    backgroundTasks.add(tracked);
+    void tracked.finally(() => backgroundTasks.delete(tracked));
+  }
+
+  const lockFor = (projectId: string): Mutex => {
+    let lock = projectLocks.get(projectId);
+    if (lock === undefined) {
+      lock = new Mutex();
+      projectLocks.set(projectId, lock);
+    }
+    return lock;
+  };
+
+  // ---------------------------------------------------------------------------------------------- admission
+
+  const memoryInUse = () => lives.size * config.instanceMemoryMiB;
+
+  /** Pure bookkeeping plus the host floors; a refusal is the first thing that does not fit. */
+  function admissionRefusal(): AdmissionRefusal | undefined {
+    if (lives.size >= config.maxInstances) return "instances";
+    if (memoryInUse() + config.instanceMemoryMiB > config.maxMemoryMiB) return "memory";
+    return checkFloors(deps.host, config);
+  }
+
+  /** The preview that was routed to longest ago (any project); a production instance is never a candidate. */
+  function lruPreview(): Live | undefined {
+    let oldest: Live | undefined;
+    for (const live of lives.values()) {
+      if (live.kind !== "preview" || isClosed(live)) continue;
+      if (oldest === undefined || live.lastUsed < oldest.lastUsed) oldest = live;
+    }
+    return oldest;
+  }
+
+  /**
+   * Makes room for one more instance. With `evict`, previews are paused least-recently-used first (a production
+   * rollout needs its candidate to run beside the old instance); without it a full runtime is a refusal.
+   */
+  async function admit(evict: boolean): Promise<AdmissionRefusal | undefined> {
+    for (;;) {
+      const refusal = admissionRefusal();
+      if (refusal === undefined) return undefined;
+      // The host floors cannot be fixed by pausing a preview unless the preview's VM is what holds the memory.
+      if (!evict) return refusal;
+      const victim = lruPreview();
+      if (victim === undefined) return refusal;
+      await retire(victim, { status: "destroyed", event: "evicted", note: "paused to make room for a production rollout" });
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------- live instances
+
+  function envFor(live: Pick<Live, "values" | "desc">): Record<string, string> {
+    return { ...live.values, PORT: String(live.desc.port), HOST: "0.0.0.0", NODE_ENV: "production" };
+  }
+
+  function hostHeader(live: Live): string {
+    if (deps.hosts === undefined) return LOOPBACK_HOST_HEADER_FALLBACK;
+    if (live.kind === "production") return deps.hosts.site(live.projectId);
+    // After a restart a preview is known by its hash only, and the host name cannot be rebuilt from it.
+    return live.previewId === undefined ? LOOPBACK_HOST_HEADER_FALLBACK : deps.hosts.preview(live.previewId);
+  }
+
+  function newLive(args: {
+    readonly id: string;
+    readonly record: InstanceRecord;
+    readonly previewHash: string | undefined;
+    readonly previewId: string | undefined;
+    readonly desc: ArtifactRuntimeRecord;
+    readonly values: Record<string, string>;
+  }): Live {
+    const redact = args.values;
+    const live: Live = {
+      id: args.id,
+      projectId: args.record.projectId,
+      kind: args.record.kind,
+      previewHash: args.previewHash,
+      previewId: args.previewId,
+      digest: args.record.digest,
+      envRevision: args.record.envRevision,
+      desc: args.desc,
+      expiresAt: args.record.expiresAt,
+      createdAt: args.record.createdAt,
+      values: Object.freeze({ ...args.values }),
+      redactors: { stdout: new Redactor(redact), stderr: new Redactor(redact) },
+      ring: new LogRing(),
+      sandboxId: undefined,
+      endpoint: undefined,
+      state: "provisioning",
+      phase: "idle",
+      stopping: undefined,
+      exitedDuringGate: false,
+      exits: [],
+      backoffIndex: 0,
+      readySince: undefined,
+      freshVmUsed: false,
+      livenessFailures: 0,
+      inflight: 0,
+      lastUsed: clock.now(),
+      timers: new Set(),
+      drained: undefined,
+    };
+    lives.set(live.id, live);
+    if (live.previewHash !== undefined) previewInstances.set(live.previewHash, live.id);
+    return live;
+  }
+
+  const system = (live: Live, text: string) => live.ring.system(text, clock.now());
+
+  function setTimer(live: Live, ms: number, fn: () => void): void {
+    let cancel: (() => void) | undefined;
+    const wrapped = () => {
+      if (cancel !== undefined) live.timers.delete(cancel);
+      if (!isClosed(live)) fn();
+    };
+    cancel = clock.timer(ms, wrapped);
+    live.timers.add(cancel);
+  }
+
+  function clearTimers(live: Live): void {
+    for (const cancel of live.timers) cancel();
+    live.timers.clear();
+  }
+
+  function assertOpen(): void {
+    if (closed) throw new Closed();
+  }
+
+  /** Delivers the artifact's files (never the platform directory) from the store's verified reads. */
+  async function filesOf(live: Live): Promise<{ files: DeliverFile[]; totalBytes: number }> {
+    const artifact = await deps.artifacts.lookup(live.projectId, live.digest);
+    if (artifact === undefined) throw new SandboxError({ code: "not_found" });
+    const entries = artifact.manifest.entries.filter((entry) => !entry.path.startsWith(PLATFORM_DIRECTORY));
+    return {
+      totalBytes: entries.reduce((sum, entry) => sum + entry.size, 0),
+      files: entries.map((entry) => ({
+        path: entry.path,
+        size: entry.size,
+        sha256: entry.sha256,
+        // The store's `open` verifies (size, and for object storage the hash) before the bytes are served.
+        open: async () => (await (await deps.artifacts.open(artifact, entry)).body()).stream() as ReadableStream<Uint8Array>,
+      })),
+    };
+  }
+
+  function specFor(live: Live): SandboxCreateSpec {
+    const remaining = Math.max(1, Math.ceil((live.expiresAt - clock.now()) / 1000));
+    return {
+      purpose: "runtime",
+      owner: { projectId: live.projectId, deploymentId: live.id },
+      source: { kind: "image", reference: live.desc.imageRef },
+      resources: {
+        cpuCount: config.instanceCpuCount,
+        memoryMiB: config.instanceMemoryMiB,
+        diskMiB: config.instanceDiskMiB,
+        maxLifetimeSeconds: remaining,
+      },
+      network: deps.projectRuntime.egress(live.projectId) === "public_internet" ? { mode: "public_internet" } : { mode: "none" },
+      volumes: [],
+      ports: [live.desc.port],
+    };
+  }
+
+  async function destroySandbox(live: Live): Promise<void> {
+    const id = live.sandboxId;
+    if (id === undefined) return;
+    live.stopping = "intentional";
+    live.sandboxId = undefined;
+    live.endpoint = undefined;
+    bySandbox.delete(id);
+    try {
+      await runtime.destroy(id);
+    } catch {
+      emit({ event: "destroy_failed", instanceId: live.id, projectId: live.projectId });
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------- health
+
+  async function healthGate(live: Live): Promise<boolean> {
+    const endpoint = live.endpoint;
+    if (endpoint === undefined) return false;
+    const deadline = clock.now() + live.desc.health.timeoutSeconds * 1000;
+    let ok = 0;
+    for (;;) {
+      if (isClosed(live) || live.exitedDuringGate || closed) return false;
+      const status = await deps.probe(endpoint, { path: live.desc.health.path, hostHeader: hostHeader(live), timeoutMs: HEALTH_REQUEST_TIMEOUT_MS });
+      if (isClosed(live) || live.exitedDuringGate || closed) return false;
+      ok = status !== undefined && status >= 200 && status < 300 ? ok + 1 : 0;
+      if (ok >= HEALTH_CONSECUTIVE_OK) return true;
+      if (clock.now() >= deadline) return false;
+      await clock.sleep(HEALTH_POLL_MS);
+    }
+  }
+
+  /** Starts the workload process in the guest and waits for it to pass the gate. */
+  async function serveAndGate(live: Live): Promise<"ready" | { failed: "workload_exited" | "serve_timeout" | "serve_failed" | "health_gate_failed"; exitCode?: number }> {
+    const id = live.sandboxId as SandboxId;
+    live.exitedDuringGate = false;
+    live.phase = "serving";
+    try {
+      live.endpoint = await runtime.serve(id, {
+        argv: ["bun", "--no-install", `${GUEST_APP_DIR}/${live.desc.entry}`],
+        port: live.desc.port,
+        readyTimeoutMs: live.desc.health.timeoutSeconds * 1000,
+        cwd: GUEST_APP_DIR,
+        env: envFor(live),
+      });
+    } catch (error) {
+      live.phase = "idle";
+      if (error instanceof SandboxError && error.detail.code === "workload_exited") {
+        return { failed: "workload_exited", exitCode: error.detail.exitCode };
+      }
+      if (error instanceof SandboxError && error.detail.code === "timeout") return { failed: "serve_timeout" };
+      return { failed: "serve_failed" };
+    }
+    live.phase = "gate";
+    const passed = await healthGate(live);
+    if (!passed) {
+      live.phase = "idle";
+      return { failed: live.exitedDuringGate ? "workload_exited" : "health_gate_failed" };
+    }
+    return "ready";
+  }
+
+  function markReady(live: Live): void {
+    live.phase = "ready";
+    live.state = "ready";
+    live.readySince = clock.now();
+    live.livenessFailures = 0;
+    deps.instances.setStatus(live.id, "ready", { event: "ready" });
+    system(live, "ready: the health check passed");
+    emit({ event: "ready", instanceId: live.id, projectId: live.projectId });
+    scheduleLiveness(live);
+  }
+
+  function scheduleLiveness(live: Live): void {
+    setTimer(live, LIVENESS_INTERVAL_MS, () => background(liveness(live)));
+  }
+
+  async function liveness(live: Live): Promise<void> {
+    if (live.state !== "ready" || live.endpoint === undefined) return;
+    const status = await deps.probe(live.endpoint, { path: live.desc.health.path, hostHeader: hostHeader(live), timeoutMs: HEALTH_REQUEST_TIMEOUT_MS });
+    if (live.state !== "ready") return;
+    if (status !== undefined && status >= 200 && status < 300) live.livenessFailures = 0;
+    else live.livenessFailures += 1;
+    if (live.livenessFailures < LIVENESS_FAILURES_TO_RESTART) {
+      scheduleLiveness(live);
+      return;
+    }
+    deps.instances.event(live.id, "health_failed", live.livenessFailures);
+    system(live, `liveness: ${live.livenessFailures} consecutive failed health checks, restarting`);
+    // A hung process cannot be told apart from a healthy one by the adapter, so the VM is restarted.
+    const id = live.sandboxId as SandboxId;
+    live.stopping = "intentional";
+    try {
+      await runtime.stop(id);
+      await runtime.start(id);
+    } catch {
+      // The restart path below decides what to do if the VM is unusable.
+    }
+    live.stopping = undefined;
+    await onExit(live, null);
+  }
+
+  // ---------------------------------------------------------------------------------------------- exits and restarts
+
+  async function persistLogs(live: Live): Promise<void> {
+    flushRing(live);
+    try {
+      await persisted.write(live.id, live.ring.tailText(PERSISTED_LOG_BYTES));
+    } catch {
+      emit({ event: "log_persist_failed", instanceId: live.id });
+    }
+  }
+
+  function flushRing(live: Live): void {
+    const at = clock.now();
+    for (const stream of ["stdout", "stderr"] as const) {
+      live.ring.write(stream, live.redactors[stream].flush(), at);
+      live.ring.flush(stream, at);
+    }
+  }
+
+  /** A workload process ended (or a restart attempt failed): count it, then restart, replace the VM or give up. */
+  async function onExit(live: Live, exitCode: number | null): Promise<void> {
+    if (isClosed(live) || closed) return;
+    const now = clock.now();
+    live.phase = "idle";
+    live.state = "restarting";
+    clearTimers(live);
+    const healthyFor = live.readySince === undefined ? 0 : now - live.readySince;
+    live.readySince = undefined;
+    if (healthyFor >= BACKOFF_RESET_AFTER_MS) live.backoffIndex = 0;
+    live.exits = live.exits.filter((at) => at > now - CRASHLOOP_WINDOW_MS);
+    live.exits.push(now);
+    deps.instances.setStatus(live.id, "restarting", { event: "exited", detail: exitCode ?? "unknown" });
+    system(live, `the process exited (${exitCode === null ? "no exit code" : `code ${exitCode}`})`);
+    flushRing(live);
+    background(persistLogs(live));
+    emit({ event: "exited", instanceId: live.id, projectId: live.projectId, detail: exitCode ?? "unknown" });
+
+    if (live.exits.length >= CRASHLOOP_EXITS) {
+      deps.instances.event(live.id, "crashloop", live.exits.length);
+      system(live, `crash loop: ${live.exits.length} exits in ${CRASHLOOP_WINDOW_MS / 60000} minutes`);
+      if (live.freshVmUsed) {
+        await fail(live, "crashloop");
+        return;
+      }
+      live.freshVmUsed = true;
+      deps.instances.event(live.id, "fresh_vm");
+      system(live, "starting a fresh VM");
+      live.exits = [];
+      live.backoffIndex = 0;
+      await destroySandbox(live);
+      live.stopping = undefined;
+      const outcome = await provisionLive(live);
+      if (outcome !== "ready" && !isClosed(live)) await fail(live, "crashloop");
+      return;
+    }
+    const seconds = RESTART_BACKOFF_SECONDS[Math.min(live.backoffIndex, RESTART_BACKOFF_SECONDS.length - 1)] as number;
+    live.backoffIndex += 1;
+    deps.instances.event(live.id, "restarting", seconds);
+    system(live, `restarting in ${seconds}s`);
+    setTimer(live, seconds * 1000, () => background(reserve(live)));
+  }
+
+  /** Re-serves the workload in the same VM. */
+  async function reserve(live: Live): Promise<void> {
+    await provisioning.run(async () => {
+      if (live.state !== "restarting" || closed) return;
+      if (live.sandboxId === undefined) return;
+      live.stopping = undefined;
+      const outcome = await serveAndGate(live);
+      if (isClosed(live)) return;
+      if (outcome === "ready") {
+        markReady(live);
+        return;
+      }
+      // Count the failed attempt like an exit, outside the provisioning lock.
+      const code = typeof outcome === "object" && outcome.exitCode !== undefined ? outcome.exitCode : null;
+      background(onExit(live, code));
+    });
+  }
+
+  function handleServeExit(sandboxId: SandboxId, _port: number, exitCode: number | null): void {
+    const live = bySandbox.get(sandboxId);
+    if (live === undefined || isClosed(live)) return;
+    if (live.stopping === "intentional" || live.state === "draining") return;
+    if (live.phase === "serving") return; // `serve` fails by itself with workload_exited
+    if (live.phase === "gate") {
+      live.exitedDuringGate = true;
+      return;
+    }
+    if (live.phase !== "ready") return;
+    background(onExit(live, exitCode));
+  }
+
+  function handleServeOutput(sandboxId: SandboxId, _port: number, stream: "stdout" | "stderr", text: string): void {
+    const live = bySandbox.get(sandboxId);
+    if (live === undefined) return;
+    live.ring.write(stream, live.redactors[stream].push(text), clock.now());
+  }
+
+  deps.hooks.attach({ output: handleServeOutput, exit: handleServeExit });
+
+  // ---------------------------------------------------------------------------------------------- provisioning
+
+  /** Creates the VM (if there is none), delivers the artifact, serves and gates. One provision at a time. */
+  async function provisionLive(live: Live): Promise<"ready" | "health_gate_failed" | "provision_failed"> {
+    return provisioning.run(async () => {
+      if (isClosed(live) || closed) return "provision_failed";
+      try {
+        if (live.sandboxId === undefined) {
+          const info = await runtime.create(specFor(live));
+          live.sandboxId = info.id;
+          bySandbox.set(info.id, live);
+          live.stopping = undefined;
+          await runtime.start(info.id);
+          const { files, totalBytes } = await filesOf(live);
+          system(live, `delivering ${files.length} files`);
+          await runtime.deliverArtifact(info.id, files, {
+            limits: { maxEntries: DELIVER_MAX_ENTRIES, maxTotalBytes: Math.max(totalBytes, 1), maxPathBytes: DELIVER_MAX_PATH_BYTES },
+            targetDir: GUEST_APP_DIR,
+          });
+        }
+        if (isClosed(live)) return "provision_failed";
+        const outcome = await serveAndGate(live);
+        if (isClosed(live)) return "provision_failed";
+        if (outcome === "ready") {
+          markReady(live);
+          return "ready";
+        }
+        system(live, `failed to become healthy (${outcome.failed})`);
+        return outcome.failed === "health_gate_failed" || outcome.failed === "serve_timeout" ? "health_gate_failed" : "provision_failed";
+      } catch (error) {
+        if (!isClosed(live)) {
+          system(live, "provisioning failed");
+          emit({ event: "provision_failed", instanceId: live.id, projectId: live.projectId, detail: error instanceof Error ? error.name : "error" });
+        }
+        return "provision_failed";
+      }
+    });
+  }
+
+  /** Ends an instance for good: its VM is destroyed, its ring retained, its status final. */
+  async function retire(
+    live: Live,
+    how: { readonly status: "destroyed" | "failed" | "lost"; readonly event: "destroyed" | "evicted" | "expired" | "failed" | "draining"; readonly reason?: string; readonly note?: string },
+  ): Promise<void> {
+    if (isClosed(live)) return;
+    live.state = "closed";
+    clearTimers(live);
+    lives.delete(live.id);
+    if (live.drained !== undefined) live.drained();
+    flushRing(live);
+    if (how.note !== undefined) system(live, how.note);
+    await destroySandbox(live);
+    retired.retire(live.previewHash === undefined ? `production:${live.projectId}` : `preview:${live.previewHash}`, live.ring);
+    try {
+      if (how.status === "failed") {
+        deps.instances.setStatus(live.id, "failed", { reason: how.reason ?? "failed", event: "failed", detail: how.reason ?? "failed" });
+      } else {
+        deps.instances.setStatus(live.id, how.status, { event: how.event === "draining" ? "destroyed" : how.event });
+        if (how.event === "evicted" || how.event === "expired") deps.instances.event(live.id, "destroyed");
+      }
+    } catch {
+      emit({ event: "status_write_failed", instanceId: live.id });
+    }
+    emit({ event: how.event, instanceId: live.id, projectId: live.projectId });
+  }
+
+  async function fail(live: Live, reason: string): Promise<void> {
+    system(live, `failed: ${reason}`);
+    await persistLogs(live);
+    await retire(live, { status: "failed", event: "failed", reason });
+  }
+
+  // ---------------------------------------------------------------------------------------------- environment
+
+  function envCheck(projectId: string, scope: "preview" | "production", desc: ArtifactRuntimeRecord): { revision: number; missing: readonly string[] } {
+    const view = deps.env.view(projectId)[scope];
+    const present = new Set(view.names);
+    return { revision: view.revision, missing: desc.env.required.filter((name) => !present.has(name)) };
+  }
+
+  async function descriptorOf(projectId: string, digest: string): Promise<ArtifactRuntimeRecord | undefined | "artifact_not_found"> {
+    if ((await deps.artifacts.lookup(projectId, digest)) === undefined) return "artifact_not_found";
+    return ensureArtifactRuntime({ artifacts: deps.artifacts, runtimes: deps.runtimes }, projectId, digest);
+  }
+
+  const aliasKnown = (desc: ArtifactRuntimeRecord) => Object.hasOwn(RUNTIME_CATALOG, desc.runtime);
+
+  // ---------------------------------------------------------------------------------------------- previews
+
+  type PreviewStart = {
+    readonly previewHash: string;
+    readonly previewId: string | undefined;
+    readonly projectId: string;
+    readonly digest: string;
+    readonly expiresAt: number;
+  };
+
+  async function startPreview(args: PreviewStart): Promise<PreviewStartOutcome> {
+    assertOpen();
+    const hash = args.previewHash;
+    const existing = previewInstances.get(hash);
+    if (existing !== undefined && lives.has(existing)) return { ok: true, state: "already", instanceId: existing };
+    const lifetime = Math.min(args.expiresAt - clock.now(), PREVIEW_MAX_LIFETIME_MS);
+    if (lifetime <= 0) return { ok: false, reason: "unknown" };
+    const desc = await descriptorOf(args.projectId, args.digest);
+    if (desc === "artifact_not_found") return { ok: false, reason: "artifact_not_found" };
+    if (desc === undefined) return { ok: true, state: "static", instanceId: undefined };
+    if (!aliasKnown(desc)) return { ok: false, reason: "unknown_runtime" };
+    const { revision, missing } = envCheck(args.projectId, "preview", desc);
+    if (missing.length > 0) return { ok: false, reason: "env_incomplete", missing };
+    const refusal = await admit(false); // a preview never evicts another
+    if (refusal !== undefined) return { ok: false, reason: "runtime_capacity", refusal };
+    // Re-check: `admit` may have awaited, and a concurrent call may have started this preview meanwhile.
+    const raced = previewInstances.get(hash);
+    if (raced !== undefined && lives.has(raced)) return { ok: true, state: "already", instanceId: raced };
+    const values = deps.env.values(args.projectId, "preview", revision === 0 ? undefined : revision);
+    const id = newId("rin");
+    const record = deps.instances.create({
+      id,
+      projectId: args.projectId,
+      kind: "preview",
+      digest: args.digest,
+      previewIdHash: hash,
+      envRevision: revision,
+      expiresAt: clock.now() + lifetime,
+    });
+    const live = newLive({ id, record, previewHash: hash, previewId: args.previewId, desc, values });
+    system(live, "preview instance created");
+    setTimer(live, lifetime, () => background(expirePreview(live)));
+    background(
+      provisionLive(live).then(async (outcome) => {
+        if (outcome !== "ready" && !isClosed(live)) await fail(live, outcome);
+      }),
+    );
+    return { ok: true, state: "starting", instanceId: id };
+  }
+
+  async function expirePreview(live: Live): Promise<void> {
+    await retire(live, { status: "destroyed", event: "expired", note: "the preview's lifetime ended; the preview is paused" });
+  }
+
+  // ---------------------------------------------------------------------------------------------- routing
+
+  function leaseOf(live: Live): RouteResult {
+    live.inflight += 1;
+    live.lastUsed = clock.now();
+    let released = false;
+    return {
+      ok: true,
+      endpoint: live.endpoint as PrivateEndpoint,
+      liveDigest: live.digest,
+      instanceId: live.id,
+      release: () => {
+        if (released) return;
+        released = true;
+        live.inflight -= 1;
+        if (live.inflight <= 0 && live.drained !== undefined) live.drained();
+      },
+    };
+  }
+
+  function unavailableOf(live: Live): RouteUnavailable {
+    return live.state === "provisioning" ? "starting" : live.state === "restarting" ? "restarting" : "unavailable";
+  }
+
+  function routeFor(target: RouteTarget): RouteResult {
+    if (target.kind === "preview") {
+      const resolved = deps.previews.resolve(target.previewId);
+      if (resolved === undefined) return { ok: false, reason: "unknown" };
+      if (deps.runtimes.get(resolved.projectId, resolved.digest) === undefined) return { ok: false, reason: "not_dynamic" };
+      const instanceId = previewInstances.get(hashPreviewId(target.previewId));
+      const live = instanceId === undefined ? undefined : lives.get(instanceId);
+      if (live !== undefined) return live.state === "ready" && live.endpoint !== undefined ? leaseOf(live) : { ok: false, reason: unavailableOf(live) };
+      const record = deps.instances.forPreview(hashPreviewId(target.previewId))[0];
+      if (record?.status === "failed") return { ok: false, reason: "failed" };
+      return { ok: false, reason: "paused" };
+    }
+    const current = deps.releases.current(target.projectId);
+    if (current === undefined) return { ok: false, reason: "unknown" };
+    if (deps.runtimes.get(target.projectId, current.digest) === undefined) return { ok: false, reason: "not_dynamic" };
+    const route = routes.get(target.projectId);
+    if (route === undefined) return { ok: false, reason: reconciling ? "starting" : "unavailable" };
+    const live = lives.get(route.instanceId);
+    if (live !== undefined) return live.state === "ready" && live.endpoint !== undefined ? leaseOf(live) : { ok: false, reason: unavailableOf(live) };
+    const record = deps.instances.get(route.instanceId);
+    return { ok: false, reason: record?.status === "failed" ? "failed" : "unavailable" };
+  }
+
+  // ---------------------------------------------------------------------------------------------- production rollouts
+
+  async function drainAndDestroy(old: Live): Promise<void> {
+    if (isClosed(old)) return;
+    old.state = "draining";
+    try {
+      deps.instances.setStatus(old.id, "draining", { event: "draining" });
+    } catch {
+      emit({ event: "status_write_failed", instanceId: old.id });
+    }
+    if (old.inflight > 0) {
+      await new Promise<void>((resolve) => {
+        const timeout = clock.timer(DRAIN_TIMEOUT_MS, resolve);
+        old.drained = () => {
+          timeout();
+          resolve();
+        };
+      });
+    }
+    await retire(old, { status: "destroyed", event: "destroyed" });
+  }
+
+  type RolloutRequest = {
+    readonly kind: RolloutKind;
+    readonly projectId: string;
+    readonly digest: string;
+    readonly expectedCurrentDigest: string | null;
+  };
+
+  async function rollout(request: RolloutRequest): Promise<RolloutOutcome> {
+    if (closed) return { ok: false, reason: "closed" };
+    const { projectId, digest, kind } = request;
+    const current = deps.releases.current(projectId)?.digest ?? null;
+    const digestChanges = kind === "publish" || kind === "rollback" ? current !== digest : false;
+
+    // 1. Admission.
+    if (digestChanges) {
+      const dry = deps.releases.dryRun(kind === "rollback" ? "rollback" : "publish", { projectId, digest, expectedCurrentDigest: request.expectedCurrentDigest });
+      if (!dry.ok) return { ok: false, reason: "release", error: dry.error };
+    }
+    const desc = await descriptorOf(projectId, digest);
+    if (desc === "artifact_not_found") return { ok: false, reason: "artifact_not_found" };
+    let envRevision = 0;
+    if (desc !== undefined) {
+      if (!aliasKnown(desc)) return { ok: false, reason: "unknown_runtime" };
+      const view = deps.env.view(projectId).production;
+      const oldLive = liveProduction(projectId);
+      // recycle keeps the environment the instance runs with; the others take the newest revision
+      envRevision = kind === "recycle" && oldLive !== undefined ? oldLive.envRevision : view.revision;
+      const present = envRevision === view.revision ? new Set(view.names) : undefined;
+      const names = present ?? new Set(Object.keys(deps.env.values(projectId, "production", envRevision)));
+      const missing = desc.env.required.filter((name) => !names.has(name));
+      if (missing.length > 0) return { ok: false, reason: "env_incomplete", missing };
+    }
+    const old = liveProduction(projectId);
+    if (desc !== undefined) {
+      const refusal = await admit(true);
+      if (refusal !== undefined) return { ok: false, reason: "runtime_capacity", refusal };
+    }
+
+    // 2. Start the candidate. The release pointer is untouched until its gate passes.
+    const rolloutId = newId("rol");
+    try {
+      deps.rollouts.begin({ id: rolloutId, projectId, kind, fromDigest: current, targetDigest: digest, envRevision });
+    } catch (error) {
+      if (error instanceof RolloutConflictError) return { ok: false, reason: "rollout_in_progress" };
+      throw error;
+    }
+    let candidate: Live | undefined;
+    const abandon = async (reason: "health_gate_failed" | "provision_failed" | "closed"): Promise<RolloutOutcome> => {
+      if (candidate !== undefined) {
+        await persistLogs(candidate);
+        await retire(candidate, { status: "failed", event: "failed", reason });
+      }
+      try {
+        deps.rollouts.fail(rolloutId, reason);
+      } catch {
+        emit({ event: "rollout_write_failed", projectId });
+      }
+      pendingRoutes.delete(projectId);
+      return reason === "closed" ? { ok: false, reason: "closed" } : { ok: false, reason, rolloutId };
+    };
+    if (desc !== undefined) {
+      const id = newId("rin");
+      const record = deps.instances.create({
+        id,
+        projectId,
+        kind: "production",
+        digest,
+        envRevision,
+        expiresAt: clock.now() + PRODUCTION_LIFETIME_MS,
+      });
+      candidate = newLive({ id, record, previewHash: undefined, previewId: undefined, desc, values: envRevision === 0 ? {} : deps.env.values(projectId, "production", envRevision) });
+      deps.rollouts.attachCandidate(rolloutId, id);
+      system(candidate, `candidate for ${kind}`);
+      const outcome = await provisionLive(candidate);
+      if (closed) return abandon("closed");
+      if (outcome !== "ready") return abandon(outcome);
+    }
+
+    // 3. Route pending, 4. one transaction moves the pointer, 5. promote synchronously.
+    if (candidate !== undefined) pendingRoutes.set(projectId, candidate.id);
+    deps.rollouts.markCandidateReady(rolloutId);
+    const moved = deps.rollouts.switch(
+      rolloutId,
+      digestChanges
+        ? (tx) =>
+            kind === "rollback"
+              ? deps.releases.rollbackIn(tx, { projectId, toDigest: digest, expectedCurrentDigest: request.expectedCurrentDigest })
+              : deps.releases.publishIn(tx, { projectId, digest, expectedCurrentDigest: request.expectedCurrentDigest })
+        : undefined,
+    );
+    if (!moved.switched) {
+      pendingRoutes.delete(projectId);
+      if (candidate !== undefined) await retire(candidate, { status: "destroyed", event: "destroyed", note: "the release move was refused; the candidate is discarded" });
+      return { ok: false, reason: "release", error: moved.error };
+    }
+    // ---- no `await` between the commit above and the promotion below: the route changes with the pointer.
+    if (candidate !== undefined) routes.set(projectId, { instanceId: candidate.id, digest });
+    else routes.delete(projectId);
+    pendingRoutes.delete(projectId);
+    deps.rollouts.event(rolloutId, "promoted");
+    if (candidate !== undefined) scheduleRecycle(candidate);
+
+    // 6. Drain and destroy the old instance. The pointer has moved, so nothing after this can fail the rollout.
+    try {
+      if (old !== undefined && old !== candidate) await drainAndDestroy(old);
+      deps.rollouts.event(rolloutId, "drained");
+    } finally {
+      try {
+        deps.rollouts.complete(rolloutId);
+      } catch {
+        emit({ event: "rollout_write_failed", projectId });
+      }
+    }
+    return { ok: true, changed: moved.changed, release: deps.releases.current(projectId), rolloutId };
+  }
+
+  function liveProduction(projectId: string): Live | undefined {
+    const route = routes.get(projectId);
+    const live = route === undefined ? undefined : lives.get(route.instanceId);
+    return live !== undefined && !isClosed(live) ? live : undefined;
+  }
+
+  function scheduleRecycle(live: Live): void {
+    const delay = Math.max(0, live.createdAt + PRODUCTION_RECYCLE_AFTER_MS - clock.now());
+    const attempt = (): void => {
+      if (isClosed(live) || closed) return;
+      background(
+        rolloutExclusive(live.projectId, () => rollout({ kind: "recycle", projectId: live.projectId, digest: live.digest, expectedCurrentDigest: live.digest })).then((outcome) => {
+          // A recycle that could not run (capacity, a gate that failed) is retried before the instance's own 7-day lifetime ends.
+          if (!outcome.ok && !isClosed(live)) setTimer(live, RECYCLE_RETRY_MS, attempt);
+        }),
+      );
+    };
+    setTimer(live, delay, attempt);
+  }
+
+  /** One rollout per project at a time (the database also enforces it with a partial unique index). */
+  function rolloutExclusive<T>(projectId: string, work: () => Promise<T>): Promise<T> {
+    return lockFor(projectId).run(work);
+  }
+
+  // ---------------------------------------------------------------------------------------------- reconciliation
+
+  async function reconcile(): Promise<ReconcileReport> {
+    assertOpen();
+    reconciling = true;
+    const lost = deps.instances.markUnfinishedLost();
+    const { completed, interrupted } = deps.rollouts.reconcileAfterCrash();
+    let leftover = 0;
+    for (const sandbox of await runtime.list({ purpose: "runtime" }).catch(() => [])) {
+      leftover += 1;
+      await runtime.destroy(sandbox.id).catch(() => undefined);
+    }
+    const report = {
+      instancesLost: lost.length,
+      rolloutsCompleted: completed.length,
+      rolloutsInterrupted: interrupted.length,
+      leftoverSandboxesDestroyed: leftover,
+      productionRecreated: [] as string[],
+      productionFailed: [] as string[],
+      previewsRecreated: [] as string[],
+      previewsPaused: [] as string[],
+    };
+    try {
+      // Production first, one project at a time: the projects whose current release is a dynamic artifact.
+      for (const projectId of deps.releases.projectsWithRelease()) {
+        const current = deps.releases.current(projectId);
+        if (current === undefined) continue;
+        const desc = await descriptorOf(projectId, current.digest);
+        if (desc === undefined || desc === "artifact_not_found" || !aliasKnown(desc)) continue;
+        const last = deps.rollouts.lastCompleted(projectId);
+        const envRevision = last !== undefined && last.targetDigest === current.digest ? last.envRevision : deps.env.view(projectId).production.revision;
+        const live = await recreateProduction(projectId, current.digest, desc, envRevision);
+        (live === "ready" ? report.productionRecreated : report.productionFailed).push(projectId);
+      }
+      // Then the previews that were ready, newest first, as many as fit.
+      for (const record of deps.instances.lostPreviews()) {
+        const hash = record.previewIdHash as string;
+        const resolved = deps.previews.resolveByHash(hash);
+        if (resolved === undefined) {
+          report.previewsPaused.push(record.id);
+          continue;
+        }
+        const outcome = await startPreview({ previewHash: hash, previewId: undefined, projectId: record.projectId, digest: record.digest, expiresAt: resolved.expiresAt });
+        (outcome.ok && outcome.state === "starting" ? report.previewsRecreated : report.previewsPaused).push(hash);
+      }
+    } finally {
+      reconciling = false;
+      reconciled = true;
+    }
+    await idle();
+    return report;
+  }
+
+  async function recreateProduction(projectId: string, digest: string, desc: ArtifactRuntimeRecord, envRevision: number): Promise<"ready" | "failed"> {
+    if ((await admit(false)) !== undefined) return "failed";
+    const id = newId("rin");
+    const record = deps.instances.create({ id, projectId, kind: "production", digest, envRevision, expiresAt: clock.now() + PRODUCTION_LIFETIME_MS });
+    let values: Record<string, string> = {};
+    try {
+      values = envRevision === 0 ? {} : deps.env.values(projectId, "production", envRevision);
+    } catch {
+      deps.instances.setStatus(id, "failed", { reason: "env_unreadable", event: "failed", detail: "env_unreadable" });
+      return "failed";
+    }
+    const live = newLive({ id, record, previewHash: undefined, previewId: undefined, desc, values });
+    routes.set(projectId, { instanceId: id, digest });
+    const outcome = await provisionLive(live);
+    if (outcome !== "ready") {
+      if (!isClosed(live)) await fail(live, outcome);
+      return "failed";
+    }
+    scheduleRecycle(live);
+    return "ready";
+  }
+
+  // ---------------------------------------------------------------------------------------------- public API
+
+  async function idle(): Promise<void> {
+    while (backgroundTasks.size > 0) await Promise.allSettled([...backgroundTasks]);
+  }
+
+  const noProduction = (): RolloutOutcome => ({ ok: false, reason: "no_production" });
+
+  return {
+    /** Starts a dynamic preview's instance in the background (`starting`); static previews need nothing. */
+    async previewCreated(args: PreviewRuntimeArgs): Promise<PreviewStartOutcome> {
+      return startPreview({ previewHash: hashPreviewId(args.previewId), previewId: args.previewId, projectId: args.projectId, digest: args.digest, expiresAt: args.expiresAt });
+    },
+
+    /** Destroys the preview's instance (also used when a preview is deleted). */
+    async previewDeleted(previewId: string): Promise<void> {
+      const id = previewInstances.get(hashPreviewId(previewId));
+      const live = id === undefined ? undefined : lives.get(id);
+      if (live !== undefined) await retire(live, { status: "destroyed", event: "destroyed", note: "the preview was deleted" });
+    },
+
+    /** Brings back a paused or failed preview with a fresh instance. */
+    async restartPreview(previewId: string): Promise<PreviewStartOutcome> {
+      const resolved = deps.previews.resolve(previewId);
+      if (resolved === undefined) return { ok: false, reason: "unknown" };
+      return startPreview({ previewHash: hashPreviewId(previewId), previewId, projectId: resolved.projectId, digest: resolved.digest, expiresAt: resolved.expiresAt });
+    },
+
+    /** Publishes `digest`: starts a candidate, health-gates it, moves the pointer, swaps routes, drains the old one. */
+    publish(args: { readonly projectId: string; readonly digest: string; readonly expectedCurrentDigest: string | null }): Promise<RolloutOutcome> {
+      return rolloutExclusive(args.projectId, async () => {
+        const current = deps.releases.current(args.projectId);
+        if (current?.digest === args.digest && this.productionHealthy(args.projectId)) {
+          return { ok: true, changed: false, release: current, rolloutId: undefined } as RolloutOutcome;
+        }
+        const kind: RolloutKind = current?.digest === args.digest ? "recycle" : "publish";
+        return rollout({ kind, projectId: args.projectId, digest: args.digest, expectedCurrentDigest: args.expectedCurrentDigest });
+      });
+    },
+
+    rollback(args: { readonly projectId: string; readonly toDigest: string; readonly expectedCurrentDigest: string | null }): Promise<RolloutOutcome> {
+      return rolloutExclusive(args.projectId, async () => {
+        const current = deps.releases.current(args.projectId);
+        if (current?.digest === args.toDigest && this.productionHealthy(args.projectId)) {
+          return { ok: true, changed: false, release: current, rolloutId: undefined } as RolloutOutcome;
+        }
+        const kind: RolloutKind = current?.digest === args.toDigest ? "recycle" : "rollback";
+        return rollout({ kind, projectId: args.projectId, digest: args.toDigest, expectedCurrentDigest: args.expectedCurrentDigest });
+      });
+    },
+
+    /** Rolls production to the newest environment revision (no-op when it already runs it). */
+    applyEnv(args: { readonly projectId: string }): Promise<RolloutOutcome> {
+      return rolloutExclusive(args.projectId, async () => {
+        const current = deps.releases.current(args.projectId);
+        if (current === undefined) return noProduction();
+        const desc = await descriptorOf(args.projectId, current.digest);
+        if (desc === undefined || desc === "artifact_not_found") return noProduction();
+        const live = liveProduction(args.projectId);
+        const latest = deps.env.view(args.projectId).production.revision;
+        if (live !== undefined && live.state === "ready" && live.envRevision === latest) {
+          return { ok: true, changed: false, release: current, rolloutId: undefined };
+        }
+        return rollout({ kind: "env_change", projectId: args.projectId, digest: current.digest, expectedCurrentDigest: current.digest });
+      });
+    },
+
+    productionHealthy(projectId: string): boolean {
+      const route = routes.get(projectId);
+      const live = route === undefined ? undefined : lives.get(route.instanceId);
+      return live !== undefined && live.state === "ready";
+    },
+
+    routeFor,
+
+    /** The newest `tail` lines (redacted) of an instance, optionally from `since` (epoch ms). */
+    async logs(target: LogTarget, options: { readonly tail?: number; readonly since?: number } = {}): Promise<LogSnapshot> {
+      const key = target.kind === "preview" ? `preview:${hashPreviewId(target.previewId)}` : `production:${target.projectId}`;
+      const route = target.kind === "production" ? routes.get(target.projectId) : undefined;
+      const instanceId = target.kind === "preview" ? previewInstances.get(hashPreviewId(target.previewId)) : route?.instanceId;
+      const live = instanceId === undefined ? undefined : lives.get(instanceId);
+      if (live !== undefined) return { lines: live.ring.lines(options), source: "live", instanceId: live.id };
+      const kept = retired.find(key);
+      if (kept !== undefined) return { lines: kept.ring.lines(options), source: "retained", instanceId };
+      if (instanceId !== undefined) {
+        const text = await persisted.read(instanceId);
+        if (text !== undefined) return { lines: parsePersisted(text, options), source: "persisted", instanceId };
+      }
+      return { lines: [], source: "none", instanceId };
+    },
+
+    status(): SupervisorStatus {
+      const now = clock.now();
+      const instances: InstanceStatusView[] = [...lives.values()].map((live) => ({
+        id: live.id,
+        projectId: live.projectId,
+        kind: live.kind,
+        digest: live.digest,
+        status: live.state,
+        envRevision: live.envRevision,
+        recentExits: live.exits.filter((at) => at > now - CRASHLOOP_WINDOW_MS).length,
+        expiresAt: live.expiresAt,
+        lastUsedAt: live.lastUsed,
+      }));
+      const unfinished: Array<{ id: string; projectId: string; kind: string; status: string }> = [];
+      for (const projectId of new Set([...lives.values()].map((live) => live.projectId))) {
+        const open = deps.rollouts.unfinishedFor(projectId);
+        if (open !== undefined) unfinished.push({ id: open.id, projectId, kind: open.kind, status: open.status });
+      }
+      return {
+        instances,
+        capacity: { used: lives.size, max: config.maxInstances, memoryMiB: memoryInUse(), maxMemoryMiB: config.maxMemoryMiB },
+        unfinishedRollouts: unfinished,
+        reconciled,
+      };
+    },
+
+    /** Startup reconciliation (see the module comment, invariant (c)). Open the adapter with `isOwnerLive = () => false`. */
+    reconcile,
+
+    /** Resolves when no background provisioning, restart or expiry work is outstanding (tests and shutdown). */
+    idle,
+
+    /** Stops timers and refuses new work. VMs are not touched: they end with the adapter, and the next start reconciles. */
+    async close(): Promise<void> {
+      closed = true;
+      for (const live of lives.values()) clearTimers(live);
+      await Promise.allSettled([...backgroundTasks]);
+    },
+  };
+}
+
+function parsePersisted(text: string, options: { readonly tail?: number; readonly since?: number }): LogLine[] {
+  const lines: LogLine[] = [];
+  for (const row of text.split("\n")) {
+    const match = /^(\d{4}-\d\d-\d\dT[\d:.]+Z) (stdout|stderr|system) (.*)$/.exec(row);
+    if (match === null) continue;
+    const at = Date.parse(match[1] as string);
+    if (options.since !== undefined && at < options.since) continue;
+    lines.push({ at, stream: match[2] as LogLine["stream"], text: match[3] as string });
+  }
+  return options.tail === undefined ? lines : lines.slice(-Math.max(0, options.tail));
+}

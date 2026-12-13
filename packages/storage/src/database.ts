@@ -5,6 +5,16 @@ import * as schema from "./schema";
 
 export type StorageDb = BunSQLiteDatabase<typeof schema>;
 
+/**
+ * The bun:sqlite connection under a storage database handle, for reads that need row objects (drizzle's raw `sql`
+ * reads return value arrays). Throws if `db` is a transaction handle: stores that need it take the database itself.
+ */
+export function clientOf(db: StorageDb): Database {
+  const client = (db as unknown as { $client?: Database }).$client;
+  if (client === undefined) throw new TypeError("a storage database (not a transaction) is required");
+  return client;
+}
+
 export type Storage = {
   readonly db: StorageDb;
   /** Underlying handle, exposed for diagnostics and tests only. */

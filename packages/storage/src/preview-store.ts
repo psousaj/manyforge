@@ -119,6 +119,18 @@ export class PreviewStore {
     return { projectId: row.projectId, digest: row.digest, expiresAt: row.expiresAt };
   }
 
+  /**
+   * Like `resolve`, but by the stored hash of the id: the hosting supervisor only knows a preview by its hash
+   * after a restart (the id itself is never stored).
+   */
+  resolveByHash(idHash: string): ResolvedPreview | undefined {
+    if (typeof idHash !== "string" || !SHA256_HEX.test(idHash)) return undefined;
+    const row = this.#db.select().from(previews).where(eq(previews.idHash, idHash)).get();
+    if (!row || row.deletedAt !== null) return undefined;
+    if (this.#now() >= row.expiresAt) return undefined;
+    return { projectId: row.projectId, digest: row.digest, expiresAt: row.expiresAt };
+  }
+
   /** Idempotent. Returns true only when this call deleted a live preview. */
   delete(previewId: string): boolean {
     return this.#delete(previewId, undefined);

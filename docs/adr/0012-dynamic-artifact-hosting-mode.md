@@ -1,5 +1,5 @@
 # ADR 0012 — Dynamic artifact hosting mode
-Status: Accepted (owner decisions in the issue #14 planning session). This record is the contract for issue #14 (v0.2.0). Block 1 (runtime descriptor, catalog, upload validation, `artifact_runtimes`) is implemented in the commit that follows it; the hosting runtime, routing, environment and logs follow in later blocks and this ADR is updated as each lands. Customer exposure remains unapproved ([ADR 0007](0007-static-artifact-only-mode.md)); nothing here lifts those gates.
+Status: Accepted (owner decisions in the issue #14 planning session). This record is the contract for issue #14 (v0.2.0). Implemented so far: block 1 (runtime descriptor, catalog, upload validation, `artifact_runtimes`), block 2 (per-project environment values), block 3 (BoxLite artifact delivery and serve hooks) and block 4 (the hosting supervisor: instances, health-gated rollouts, restarts, reconciliation, logs; see [hosting](../hosting.md)). Routing through the gateway, the REST and MCP surface and wiring into the server follow in later blocks and this ADR is updated as each lands. Customer exposure remains unapproved ([ADR 0007](0007-static-artifact-only-mode.md)); nothing here lifts those gates.
 
 This extends [ADR 0007](0007-static-artifact-only-mode.md) and [ADR 0003](0003-microvm-isolation.md). ADR 0007's `static-artifact-only` mode is **unchanged** and still refuses to run any tenant code. Where ADR 0007 lists "Astro SSR, Elysia, any dynamic workload, any tenant code execution" as out of scope, that is now true only of that mode.
 
@@ -74,3 +74,15 @@ Nothing in this ADR approves customer exposure. Before any public preview or cus
 
 ## Rollback
 Set `MANYFORGE_MODE=static-artifact-only` (or `disabled`). Dynamic artifacts already stored stay in the store and are not served; their rows in `artifact_runtimes` are harmless. No data is deleted.
+
+## Block 4: the hosting supervisor (implemented)
+Decided and built in `packages/hosting` ([documentation](../hosting.md), [KVM evidence](../validation/hosting-ovh-kvm.md)):
+- **Instances are recreated, never resumed.** One microVM per instance, `owner.deploymentId = rin_<id>`, rebuilt from SQLite after any controller restart; the adapter is opened with `isOwnerLive = () => false`.
+- **The release pointer moves only after a candidate passed the health gate**, in one immediate transaction with the rollout's `switched` status, and routing is promoted in the same synchronous block. A failed gate, a refused move or a crash before that point leaves the old release and its instance untouched.
+- **Health:** two consecutive 2xx within the descriptor's `timeoutSeconds`, polled every 500 ms with the public `Host`; liveness every 15 s, three failures restart.
+- **Restarts:** same VM with 1, 2, 4, 8, 16, 32, 60 s backoff; five exits in 15 minutes is a crash loop, one fresh VM is tried, then the instance is `failed` and routing is 503. No automatic rollback.
+- **Capacity, in the owner's lean budget:** 2 instances and 512 MiB of guest memory, floors of 600 MiB `MemAvailable`, cgroup headroom and 3 GiB of disk. A preview never evicts; a production rollout pauses the least-recently-routed preview; another project's production is never evicted.
+- **Logs:** a 256 KiB redacted ring per instance, an hour of retention for destroyed ones, a 64 KiB redacted file (0600) for crashed or failed ones.
+- **Environment revisions in use are pinned** (live instances, unfinished rollouts, the last completed rollout), by the store and by triggers.
+- **Astro recipe:** `vite.ssr.noExternal: true` (dependencies bundled). The pruned-closure alternative does not fit the upload admission limit of 5,000 entries.
+
