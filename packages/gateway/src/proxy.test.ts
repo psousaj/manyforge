@@ -308,8 +308,9 @@ describe("response headers", () => {
     fx.handler.fn = () => {
       const headers = new Headers();
       headers.append("set-cookie", "__Host-mf_preview=evil; Path=/; Secure");
-      headers.append("set-cookie", "__Secure-mf_auth.session=evil; Path=/; Secure");
-      headers.append("set-cookie", "__Secure-mf_auth.x=evil");
+      headers.append("set-cookie", "__Host-mf_auth.session=evil; Path=/; Secure");
+      headers.append("set-cookie", "__Host-mf_auth.x=evil");
+      headers.append("set-cookie", "__Secure-mf_auth.legacy=evil"); // the name auth cookies had before they became __Host-
       headers.append("set-cookie", "app=1; Path=/; HttpOnly");
       headers.append("set-cookie", "shared=2; Domain=sites.example.com");
       return new Response("c", { headers });
@@ -657,5 +658,88 @@ describe("the upstream never comes from the request (fuzz)", () => {
   test("a request for another project's host asks the router about that project only", async () => {
     await fx.site.fetch(new Request(`https://${projectSiteLabel(OTHER_PROJECT)}.${SITE_BASE}/`));
     expect(fx.calls).toEqual([]); // no release for it: the router is not asked at all
+  });
+});
+
+describe("Content-Length is never the client's word (audit L1)", () => {
+  const streamOf = (text: string) => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode(text)); c.close(); } });
+  const fake = (method: string, headers: Record<string, string>, body: ReadableStream<Uint8Array> | null) =>
+    ({ method, url: `https://${SITE_HOST}/x`, headers: new Headers(headers), body }) as unknown as Request;
+
+  test("a lying Content-Length (shorter than the body) is not forwarded as it is: the app never sees a length that is not its body", async () => {
+    const response = await fx.site.fetch(fake("POST", { "content-length": "5" }, streamOf("0123456789")));
+    // Either the body was cut off and refused, or it was sent whole and chunked: never 5 declared with 10 sent
+    const seen = fx.seen.at(-1);
+    if (seen !== undefined) {
+      const declared = seen.headers["content-length"];
+      expect(declared === undefined || Number(declared) === seen.body.length).toBe(true);
+      if (declared !== undefined) expect(seen.body).toBe("0123456789".slice(0, Number(declared)));
+    }
+    expect([200, 400, 502]).toContain(response.status);
+  });
+
+  test("a Content-Length longer than the body (it never completes) is not forwarded as declared", async () => {
+    const response = await fx.site.fetch(fake("POST", { "content-length": "1000" }, streamOf("short")));
+    const seen = fx.seen.at(-1);
+    if (seen !== undefined && seen.headers["content-length"] !== undefined) expect(Number(seen.headers["content-length"])).toBe(seen.body.length);
+    expect([200, 400, 502]).toContain(response.status);
+  });
+
+  test("an honest body is forwarded whole, with the exact length or chunked", async () => {
+    const response = await siteReq("/", { method: "POST", body: "exactly twelve", headers: { "content-type": "text/plain" } });
+    expect(response.status).toBe(200);
+    const seen = fx.seen.at(-1)!;
+    expect(seen.body).toBe("exactly twelve");
+    expect(seen.headers["content-length"] === undefined || seen.headers["content-length"] === "14").toBe(true);
+  });
+
+  test("a length is never sent without a body (GET, HEAD, DELETE or a bodiless POST that claims one)", async () => {
+    for (const method of ["GET", "HEAD", "DELETE", "POST"]) {
+      await fx.site.fetch(fake(method, { "content-length": "7" }, null));
+      const seen = fx.seen.at(-1)!;
+      expect(seen.headers["content-length"] === undefined || seen.headers["content-length"] === "0").toBe(true);
+    }
+  });
+});
+
+describe("tenant response headers that a proxy in front would act on (audit L2)", () => {
+  test("X-Accel-*, X-Sendfile and friends are stripped", async () => {
+    fx.handler.fn = () =>
+      new Response("body", {
+        headers: {
+          "x-accel-redirect": "/internal/etc/passwd",
+          "x-accel-buffering": "no",
+          "x-accel-limit-rate": "1",
+          "x-sendfile": "/etc/passwd",
+          "x-lighttpd-send-file": "/etc/passwd",
+          "x-app-header": "kept",
+        },
+      });
+    const response = await siteReq("/");
+    expect(await response.text()).toBe("body");
+    for (const name of ["x-accel-redirect", "x-accel-buffering", "x-accel-limit-rate", "x-sendfile", "x-lighttpd-send-file"]) expect([name, response.headers.get(name)]).toEqual([name, null]);
+    expect(response.headers.get("x-app-header")).toBe("kept");
+  });
+});
+
+describe("a client cannot take a whole instance's capacity (audit L5)", () => {
+  test("at most N requests in flight per client address and instance, the rest 429 with Retry-After; another client is unaffected", async () => {
+    for (const server of servers.splice(0)) server.stop(true);
+    fx = setup({ maxInflightPerClient: 2, maxInflightPerInstance: 50, maxInflightTotal: 100 });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    fx.handler.fn = async () => (await gate, new Response("late"));
+    const held = [siteReq("/", {}, "198.51.100.1"), siteReq("/", {}, "198.51.100.1")];
+    await Bun.sleep(100);
+    const refused = await siteReq("/", {}, "198.51.100.1");
+    expect([refused.status, refused.headers.get("retry-after")]).toEqual([429, "5"]);
+    const other = siteReq("/", {}, "198.51.100.2");
+    await Bun.sleep(50);
+    release();
+    expect((await other).status).toBe(200);
+    expect((await Promise.all(held)).map((r) => r.status)).toEqual([200, 200]);
+    await Bun.sleep(50);
+    expect((await siteReq("/", {}, "198.51.100.1")).status).toBe(200); // capacity returned
+    expect(fx.leases.released).toBe(fx.leases.taken);
   });
 });

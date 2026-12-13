@@ -1,3 +1,4 @@
+import { envNameProblem } from "./runtime-descriptor";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -203,6 +204,11 @@ describe("parseRuntimeDescriptor", () => {
     ["HOST", { ...VALID, env: { optional: ["HOST"] } }, "env.optional[0]", "reserved-name"],
     ["NODE_ENV", { ...VALID, env: { required: ["NODE_ENV"] } }, "env.required[0]", "reserved-name"],
     ["MANYFORGE_ prefix", { ...VALID, env: { required: ["MANYFORGE_TOKEN"] } }, "env.required[0]", "reserved-name"],
+    ["PATH", { ...VALID, env: { required: ["PATH"] } }, "env.required[0]", "reserved-name"],
+    ["LD_PRELOAD", { ...VALID, env: { optional: ["LD_PRELOAD"] } }, "env.optional[0]", "reserved-name"],
+    ["LD_LIBRARY_PATH", { ...VALID, env: { optional: ["LD_LIBRARY_PATH"] } }, "env.optional[0]", "reserved-name"],
+    ["NODE_OPTIONS", { ...VALID, env: { optional: ["NODE_OPTIONS"] } }, "env.optional[0]", "reserved-name"],
+    ["BUN_ prefix", { ...VALID, env: { optional: ["BUN_CONFIG_REGISTRY"] } }, "env.optional[0]", "reserved-name"],
     ["MANYFORGE_ alone", { ...VALID, env: { required: ["MANYFORGE_"] } }, "env.required[0]", "reserved-name"],
     ["duplicate in one list", { ...VALID, env: { required: ["A", "A"] } }, "env.required[1]", "duplicate-name"],
     ["duplicate across lists", { ...VALID, env: { required: ["A"], optional: ["A"] } }, "env.optional[0]", "duplicate-name"],
@@ -396,5 +402,16 @@ describe("with a real store", () => {
     expect((await ensureArtifactRuntime({ artifacts: store, runtimes }, "proj-c", manifest.digest))?.entry).toBe("server/entry.mjs");
     expect(rows.size).toBe(1);
     expect(await ensureArtifactRuntime({ artifacts: store, runtimes }, "proj-c", "f".repeat(64))).toBeUndefined();
+  });
+});
+
+describe("reserved environment names (audit info)", () => {
+  test("the loader and runtime switches an operator or tenant must not be able to set through the environment are reserved", () => {
+    for (const name of ["PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS", "BUN_INSTALL", "BUN_OPTIONS", "BUN_CONFIG_ANYTHING", "PORT", "HOST", "NODE_ENV", "MANYFORGE_X"]) {
+      expect([name, envNameProblem(name)]).toEqual([name, "reserved-name"]);
+    }
+    for (const name of ["PATHS", "MY_PATH", "NODE_OPTION", "BUNDLE", "DATABASE_URL", "LD_PRELOADED", "API_KEY"]) {
+      expect([name, envNameProblem(name)]).toEqual([name, undefined]);
+    }
   });
 });

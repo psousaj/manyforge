@@ -78,7 +78,7 @@ new Elysia()
     const headers = new Headers({ "content-type": "text/plain" });
     headers.append("set-cookie", "app=1; Path=/; HttpOnly");
     headers.append("set-cookie", "__Host-mf_preview=evil; Path=/; Secure");
-    headers.append("set-cookie", "__Secure-mf_auth.session=evil; Path=/; Secure");
+    headers.append("set-cookie", "__Host-mf_auth.session=evil; Path=/; Secure");
     headers.append("set-cookie", "wide=1; Path=/; Domain=kvm.test");
     return new Response("cookies", { headers });
   })

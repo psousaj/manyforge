@@ -22,7 +22,7 @@
 import { request as httpRequest, type Agent, type IncomingMessage } from "node:http";
 import { isIP } from "node:net";
 import { PREVIEW_COOKIE_NAME } from "./access";
-import { AUTH_COOKIE_NAME_PREFIX, selectClientIp, type PeerInfo } from "./auth-route";
+import { AUTH_COOKIE_NAME_PREFIX, LEGACY_AUTH_COOKIE_NAME_PREFIX, selectClientIp, type PeerInfo } from "./auth-route";
 import type { HostLayout } from "./host";
 import { parseServePath, type RequestTarget } from "./path";
 import { bare } from "./serve";
@@ -35,6 +35,8 @@ export const TOTAL_TIMEOUT_MS = 300_000;
 export const PROXY_SERVER_TIMEOUT_SECONDS = 120;
 export const MAX_INFLIGHT_PER_INSTANCE = 64;
 export const MAX_INFLIGHT_TOTAL = 512;
+/** One client address may hold this many of an instance's slots at once; the rest are 429. */
+export const MAX_INFLIGHT_PER_CLIENT = 16;
 export const RETRY_AFTER_SECONDS = "5";
 export const ALLOWED_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] as const;
 
@@ -66,6 +68,7 @@ export type DynamicHostingOptions = {
   readonly totalTimeoutMs?: number;
   readonly maxInflightPerInstance?: number;
   readonly maxInflightTotal?: number;
+  readonly maxInflightPerClient?: number;
   /** For tests: the HTTP agent that dials the instance. */
   readonly agent?: Agent;
 };
@@ -135,7 +138,9 @@ export function buildUpstreamHeaders(request: Request, authority: string, client
     const lower = name.toLowerCase();
     if (HOP_BY_HOP.has(lower) || connection.has(lower)) continue;
     if (CLIENT_IDENTITY_HEADERS.has(lower) || lower.startsWith("x-forwarded-") || lower.startsWith("x-manyforge-")) continue;
-    if (lower === "host" || lower === "cookie") continue;
+    // The client's `Content-Length` is never forwarded as it is: the proxy sends a length only when it has counted exactly
+    // that many bytes (see `forward`), and chunked otherwise.
+    if (lower === "host" || lower === "cookie" || lower === "content-length") continue;
     out[lower] = value;
   }
   out.host = authority;
@@ -151,7 +156,7 @@ export function buildUpstreamHeaders(request: Request, authority: string, client
 export function dropSetCookie(line: string, layout: HostLayout): boolean {
   const eq = line.indexOf("=");
   const name = line.slice(0, Math.max(eq, 0)).trim();
-  if (name === PREVIEW_COOKIE_NAME || name.startsWith(AUTH_COOKIE_NAME_PREFIX)) return true;
+  if (name === PREVIEW_COOKIE_NAME || name.startsWith(AUTH_COOKIE_NAME_PREFIX) || name.startsWith(LEGACY_AUTH_COOKIE_NAME_PREFIX)) return true;
   if (layout === "flat") {
     // Attributes follow the first `;`. A `Domain` attribute would scope the cookie to the shared base domain.
     for (const attribute of line.split(";").slice(1)) {
@@ -209,6 +214,8 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
   const totalMs = options.totalTimeoutMs ?? TOTAL_TIMEOUT_MS;
   const perInstance = options.maxInflightPerInstance ?? MAX_INFLIGHT_PER_INSTANCE;
   const globalLimit = options.maxInflightTotal ?? MAX_INFLIGHT_TOTAL;
+  const perClient = options.maxInflightPerClient ?? MAX_INFLIGHT_PER_CLIENT;
+  const inflightByClient = new Map<string, number>();
   const dynamicDigests = new Set<string>();
   const inflightByInstance = new Map<string, number>();
   let inflightTotal = 0;
@@ -246,10 +253,12 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
       if (Number(declared) > maxRequestBytes) return bare(413, robots);
     }
 
+    const clientIp = selectClientIp(input.peer?.requestIP(request)?.address, request.headers.get("x-forwarded-for"), input.trustedProxies);
     const route = router.routeFor(
       surface === "site" ? { kind: "site", projectId: input.projectId } : { kind: "preview", previewId: input.previewId as string },
     );
     if (!route.ok) return unavailable(route.reason, surface);
+    const clientKey = `${route.instanceId}/${clientIp ?? "unknown"}`;
     let released = false;
     const release = () => {
       if (released) return;
@@ -259,9 +268,13 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
       const left = (inflightByInstance.get(route.instanceId) ?? 1) - 1;
       if (left <= 0) inflightByInstance.delete(route.instanceId);
       else inflightByInstance.set(route.instanceId, left);
+      const mine = (inflightByClient.get(clientKey) ?? 1) - 1;
+      if (mine <= 0) inflightByClient.delete(clientKey);
+      else inflightByClient.set(clientKey, mine);
     };
     inflightTotal += 1;
     inflightByInstance.set(route.instanceId, (inflightByInstance.get(route.instanceId) ?? 0) + 1);
+    inflightByClient.set(clientKey, (inflightByClient.get(clientKey) ?? 0) + 1);
 
     // Everything below must end in `release()`: on every early return, on error, and when the body ends.
     try {
@@ -277,23 +290,30 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
         release();
         return bare(503, { "Retry-After": RETRY_AFTER_SECONDS, ...robots });
       }
+      if ((inflightByClient.get(clientKey) ?? 0) > perClient) {
+        release();
+        return bare(429, { "Retry-After": RETRY_AFTER_SECONDS, ...robots }); // one address cannot hold the instance's slots
+      }
       try {
         // Bun's per-request idle timeout (the listener default is 30 s) is raised for proxied requests only.
         (input.peer as { timeout?: (request: Request, seconds: number) => void } | undefined)?.timeout?.(request, PROXY_SERVER_TIMEOUT_SECONDS);
       } catch {
         // not a Bun server (tests)
       }
-      const clientIp = selectClientIp(input.peer?.requestIP(request)?.address, request.headers.get("x-forwarded-for"), input.trustedProxies);
       const headers = buildUpstreamHeaders(request, target.authority, clientIp);
       const hasBody = request.body !== null && request.method !== "GET" && request.method !== "HEAD";
+      // A length goes upstream only when the pump counts exactly that many bytes; without a declared one the body is chunked.
+      // Nothing is declared for a request without a body.
+      const declaredLength = hasBody && declared !== null ? Number(declared) : undefined;
       const query = target.rawQuery === undefined ? "" : `?${target.rawQuery}`;
       return await forward({
         endpoint: route.endpoint,
         method: request.method,
         path: `${target.rawPath}${query}`,
-        headers: hasBody && headers["content-length"] === undefined ? { ...headers, "transfer-encoding": "chunked" } : headers,
+        headers: !hasBody ? headers : declaredLength !== undefined ? { ...headers, "content-length": String(declaredLength) } : { ...headers, "transfer-encoding": "chunked" },
         body: request.body,
         hasBody,
+        ...(declaredLength !== undefined ? { declaredLength } : {}),
         surface,
         layout: input.layout,
         release,
@@ -311,6 +331,8 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
     readonly headers: Record<string, string>;
     readonly body: ReadableStream<Uint8Array> | null;
     readonly hasBody: boolean;
+    /** The `Content-Length` sent upstream; the pump refuses a body that is not exactly this long. */
+    readonly declaredLength?: number;
     readonly surface: "site" | "preview";
     readonly layout: HostLayout;
     readonly release: () => void;
@@ -321,6 +343,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
     return new Promise<Response>((resolve) => {
       let settled = false;
       let bodyTooLarge = false;
+      let bodyMismatch = false;
       const timers: Array<ReturnType<typeof setTimeout>> = [];
       const clear = () => {
         for (const timer of timers) clearTimeout(timer);
@@ -357,7 +380,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
       });
       req.on("error", () => {
         if (settled) return;
-        fail(bodyTooLarge ? 413 : 502);
+        fail(bodyTooLarge ? 413 : bodyMismatch ? 400 : 502);
       });
       req.on("response", (res) => {
         // Headers arrived: the headers timer ends, the total deadline keeps running.
@@ -388,8 +411,10 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
       );
 
       if (f.hasBody && f.body !== null) {
-        void pump(f.body, req, maxRequestBytes, () => {
+        void pump(f.body, req, maxRequestBytes, f.declaredLength, () => {
           bodyTooLarge = true;
+        }, () => {
+          bodyMismatch = true;
         }).catch(() => req.destroy());
       } else {
         req.end();
@@ -397,8 +422,19 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
     });
   }
 
-  /** Streams the request body into the upstream request, cutting it off above the cap. */
-  async function pump(body: ReadableStream<Uint8Array>, req: ReturnType<typeof httpRequest>, limit: number, onTooLarge: () => void): Promise<void> {
+  /**
+   * Streams the request body into the upstream request, cutting it off above the cap. With a declared length the body
+   * must be exactly that long (counted here, as it is sent): a longer or a shorter one is refused, never passed on with a
+   * length that is not the truth.
+   */
+  async function pump(
+    body: ReadableStream<Uint8Array>,
+    req: ReturnType<typeof httpRequest>,
+    limit: number,
+    expected: number | undefined,
+    onTooLarge: () => void,
+    onMismatch: () => void,
+  ): Promise<void> {
     const reader = body.getReader();
     let total = 0;
     try {
@@ -411,7 +447,17 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
           req.destroy(new Error("request body too large"));
           return;
         }
+        if (expected !== undefined && total > expected) {
+          onMismatch();
+          req.destroy(new Error("request body longer than its Content-Length"));
+          return;
+        }
         if (!req.write(value)) await new Promise<void>((resolve) => req.once("drain", resolve));
+      }
+      if (expected !== undefined && total !== expected) {
+        onMismatch();
+        req.destroy(new Error("request body shorter than its Content-Length"));
+        return;
       }
       req.end();
     } finally {
@@ -434,6 +480,8 @@ function buildResponse(res: IncomingMessage, f: { readonly method: string; reado
       const value = res.rawHeaders[i + 1] as string;
       const lower = name.toLowerCase();
       if (HOP_BY_HOP.has(lower) || connection.has(lower)) continue;
+      // Headers a proxy in front of us (nginx, NPM) acts on: they must never be the tenant's to set.
+      if (lower.startsWith("x-accel-") || lower === "x-sendfile" || lower === "x-lighttpd-send-file") continue;
       if (lower === "set-cookie") {
         if (!dropSetCookie(value, f.layout)) headers.append("Set-Cookie", value);
         continue;

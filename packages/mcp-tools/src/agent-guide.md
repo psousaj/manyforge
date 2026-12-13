@@ -122,7 +122,8 @@ Values are secrets. Rules you must follow:
 
 - Use **test credentials for preview**. Production credentials go only into `production`, and only when the user gave them to you for this project. Never copy a production value into preview.
 - Never repeat a value in chat, in files, in logs or in any other tool call. The tools never return one, so you cannot read a value back; keep that in mind before replacing one.
-- Names are `A-Z`, `0-9` and `_`, not starting with a digit. `PORT`, `HOST`, `NODE_ENV` and names starting `MANYFORGE_` belong to the platform. At most 64 variables per scope, values up to 32 KiB.
+- Names are `A-Z`, `0-9` and `_`, not starting with a digit. `PORT`, `HOST`, `NODE_ENV`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS` and names starting `MANYFORGE_` or `BUN_` belong to the platform. At most 64 variables per scope, values up to 32 KiB.
+- **Write-only through the API, readable by the deployed code.** No tool returns a value, but the dynamic app you deploy receives them in its process environment and can print, send or store them. Never deploy code you did not write or review to a project that holds production credentials, and treat anything the app logs as potentially containing a secret (the redaction only masks exact values).
 - A static site never reads them. For a dynamic app, a `production` change is rolled out unless you pass `apply: false`; do not tell the user the app uses a new value until `rollout` shows `completed` (or `get_rollout` does).
 
 ## When something fails

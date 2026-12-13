@@ -133,7 +133,7 @@ describe("Elysia through the real gateways", () => {
     const cookies = await viaGateway(host, "/__cookies", { headers: { cookie } });
     const set = cookies.headers.getSetCookie();
     expect(set.some((line) => line.startsWith("app=1"))).toBe(true);
-    expect(set.some((line) => line.startsWith("__Host-mf_preview") || line.startsWith("__Secure-mf_auth"))).toBe(false);
+    expect(set.some((line) => line.startsWith("__Host-mf_preview") || line.startsWith("__Host-mf_auth"))).toBe(false);
 
     // streaming: the first event arrives long before the response ends (3 ticks, 400 ms apart)
     const sse = await viaGateway(host, "/__sse", { headers: { cookie } });

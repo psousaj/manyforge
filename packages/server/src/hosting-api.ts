@@ -23,7 +23,7 @@ const LOG_LINE_OVERHEAD_BYTES = 48;
 export type HostingBackend = {
   readonly supervisor: Pick<
     Supervisor,
-    "previewCreated" | "previewDeleted" | "restartPreview" | "publish" | "rollback" | "applyEnv" | "routeFor" | "logs" | "status"
+    "previewCreated" | "previewDeleted" | "restartPreview" | "publish" | "rollback" | "applyEnv" | "routeFor" | "stateOf" | "logs" | "status"
   >;
   readonly rollouts: Pick<RolloutStore, "get" | "unfinishedFor" | "list" | "events">;
   readonly projectRuntime: Pick<ProjectRuntimeStore, "egress">;
@@ -43,18 +43,16 @@ export type PreviewInstanceState = "static" | "starting" | "ready" | "restarting
 /** The state of a preview's instance, from what the gateway would answer right now. A held lease is released at once. */
 export function previewInstanceState(hosting: HostingBackend | undefined, previewId: string): PreviewInstanceState {
   if (hosting === undefined) return "static";
-  const route = hosting.supervisor.routeFor({ kind: "preview", previewId });
-  if (route.ok) {
-    route.release();
-    return "ready";
-  }
-  switch (route.reason) {
+  // `stateOf` takes no lease and does not refresh the instance's `lastUsed`: polling a status must not keep a preview "in use".
+  const state = hosting.supervisor.stateOf({ kind: "preview", previewId });
+  if (state === "ready") return "ready";
+  switch (state) {
     case "not_dynamic":
       return "static";
     case "unknown":
       return "unknown";
     default:
-      return route.reason;
+      return state;
   }
 }
 

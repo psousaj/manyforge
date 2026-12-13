@@ -258,15 +258,37 @@ export function createSupervisor(deps: SupervisorDeps) {
    * rollout needs its candidate to run beside the old instance); without it a full runtime is a refusal.
    */
   async function admit(evict: boolean): Promise<AdmissionRefusal | undefined> {
+    let evicted = 0;
     for (;;) {
       const refusal = admissionRefusal();
       if (refusal === undefined) return undefined;
-      // The host floors cannot be fixed by pausing a preview unless the preview's VM is what holds the memory.
       if (!evict) return refusal;
       const victim = lruPreview();
       if (victim === undefined) return refusal;
+      // Pausing a preview must be able to fix what was refused, or it is a preview lost for nothing.
+      const allowed = evictionsThatFix(refusal);
+      if (allowed === 0 || evicted >= allowed) return refusal;
       await retire(victim, { status: "destroyed", event: "evicted", note: "paused to make room for a production rollout" });
+      evicted += 1;
     }
+  }
+
+  /**
+   * How many previews may be paused to fix `refusal`: unlimited for the budget (an instance slot or guest memory is exactly
+   * what a preview holds); for a host floor, as many as it takes if the previews' VMs hold enough memory to satisfy it, and
+   * none if even all of them would not; never for the disk, which a paused VM does not free.
+   */
+  function evictionsThatFix(refusal: AdmissionRefusal): number {
+    if (refusal === "instances" || refusal === "memory") return Number.POSITIVE_INFINITY;
+    if (refusal === "disk_floor") return 0;
+    const previews = [...lives.values()].filter((live) => live.kind === "preview" && !isClosed(live)).length;
+    const perVm = config.instanceMemoryMiB + config.vmmOverheadMiB;
+    const shortfall =
+      refusal === "memory_floor"
+        ? config.minAvailableMemoryMiB - deps.host.memAvailableMiB()
+        : config.instanceMemoryMiB + config.vmmOverheadMiB - (deps.host.cgroupHeadroomMiB() ?? Number.POSITIVE_INFINITY);
+    const needed = Math.ceil(shortfall / perVm);
+    return needed <= previews ? Math.max(1, needed) : 0;
   }
 
   // ---------------------------------------------------------------------------------------------- live instances
@@ -812,27 +834,46 @@ export function createSupervisor(deps: SupervisorDeps) {
     return live.state === "provisioning" ? "starting" : live.state === "restarting" ? "restarting" : "unavailable";
   }
 
-  function routeFor(target: RouteTarget): RouteResult {
+  /** Which instance would serve `target`, or why none can. Pure: no lease, no `lastUsed`. */
+  function resolveTarget(target: RouteTarget): { readonly live: Live } | { readonly reason: RouteUnavailable } {
     if (target.kind === "preview") {
       const resolved = deps.previews.resolve(target.previewId);
-      if (resolved === undefined) return { ok: false, reason: "unknown" };
-      if (deps.runtimes.get(resolved.projectId, resolved.digest) === undefined) return { ok: false, reason: "not_dynamic" };
+      if (resolved === undefined) return { reason: "unknown" };
+      if (deps.runtimes.get(resolved.projectId, resolved.digest) === undefined) return { reason: "not_dynamic" };
       const instanceId = previewInstances.get(hashPreviewId(target.previewId));
       const live = instanceId === undefined ? undefined : lives.get(instanceId);
-      if (live !== undefined) return live.state === "ready" && live.endpoint !== undefined ? leaseOf(live) : { ok: false, reason: unavailableOf(live) };
+      if (live !== undefined) return { live };
       const record = deps.instances.forPreview(hashPreviewId(target.previewId))[0];
-      if (record?.status === "failed") return { ok: false, reason: "failed" };
-      return { ok: false, reason: "paused" };
+      if (record?.status === "failed") return { reason: "failed" };
+      return { reason: "paused" };
     }
     const current = deps.releases.current(target.projectId);
-    if (current === undefined) return { ok: false, reason: "unknown" };
-    if (deps.runtimes.get(target.projectId, current.digest) === undefined) return { ok: false, reason: "not_dynamic" };
+    if (current === undefined) return { reason: "unknown" };
+    if (deps.runtimes.get(target.projectId, current.digest) === undefined) return { reason: "not_dynamic" };
     const route = routes.get(target.projectId);
-    if (route === undefined) return { ok: false, reason: reconciling ? "starting" : "unavailable" };
+    if (route === undefined) return { reason: reconciling ? "starting" : "unavailable" };
     const live = lives.get(route.instanceId);
-    if (live !== undefined) return live.state === "ready" && live.endpoint !== undefined ? leaseOf(live) : { ok: false, reason: unavailableOf(live) };
+    if (live !== undefined) return { live };
     const record = deps.instances.get(route.instanceId);
-    return { ok: false, reason: record?.status === "failed" ? "failed" : "unavailable" };
+    return { reason: record?.status === "failed" ? "failed" : "unavailable" };
+  }
+
+  function routeFor(target: RouteTarget): RouteResult {
+    const resolved = resolveTarget(target);
+    if (!("live" in resolved)) return { ok: false, reason: resolved.reason };
+    const live = resolved.live;
+    return live.state === "ready" && live.endpoint !== undefined ? leaseOf(live) : { ok: false, reason: unavailableOf(live) };
+  }
+
+  /**
+   * What `routeFor` would answer, as a state, without taking a lease or refreshing the instance's `lastUsed`. Status
+   * routes use it: polling a status must not keep an idle preview from being the least recently used.
+   */
+  function stateOf(target: RouteTarget): "ready" | RouteUnavailable {
+    const resolved = resolveTarget(target);
+    if (!("live" in resolved)) return resolved.reason;
+    const live = resolved.live;
+    return live.state === "ready" && live.endpoint !== undefined ? "ready" : unavailableOf(live);
   }
 
   // ---------------------------------------------------------------------------------------------- production rollouts
@@ -1226,6 +1267,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     },
 
     routeFor,
+    stateOf,
 
     /** The newest `tail` lines (redacted) of an instance, optionally from `since` (epoch ms). */
     async logs(target: LogTarget, options: { readonly tail?: number; readonly since?: number } = {}): Promise<LogSnapshot> {

@@ -132,3 +132,97 @@ describe("preview starts per project", () => {
     }
   });
 });
+
+describe("eviction only where it can fix the refusal (audit L3)", () => {
+  async function withPreview(config: Record<string, number>) {
+    h = await harness({ config: { maxInstances: 4, maxMemoryMiB: 1024, ...config } });
+    const { projectId, digest: v1 } = await liveProduction(h, "v1");
+    const other = h.project();
+    const digest = await h.dynamicArtifact(other, "p");
+    const { previewId } = await startPreview(h, other, digest);
+    const v2 = await published(h, projectId, "v2");
+    return { projectId, v1, v2, previewId, other };
+  }
+  const previewRoute = (h2: Harness, previewId: string) => {
+    const r = h2.supervisor.routeFor({ kind: "preview", previewId });
+    if (r.ok) r.release();
+    return r;
+  };
+
+  test("a host memory floor that pausing the previews cannot satisfy leaves them running", async () => {
+    const { projectId, v1, v2, previewId } = await withPreview({});
+    h.world.hostMemAvailableMiB = 100; // 100 + one preview's ~384 MiB is still under the 600 MiB floor
+    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
+    expect(outcome).toMatchObject({ ok: false, reason: "runtime_capacity", refusal: "memory_floor" });
+    expect(previewRoute(h, previewId).ok).toBe(true); // not paused for nothing
+  });
+
+  test("a disk floor is never fixed by pausing a preview", async () => {
+    const { projectId, v1, v2, previewId } = await withPreview({});
+    h.world.hostFreeDiskBytes = 1024 * 1024; // far under the 3 GiB floor
+    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
+    expect(outcome).toMatchObject({ ok: false, reason: "runtime_capacity", refusal: "disk_floor" });
+    expect(previewRoute(h, previewId).ok).toBe(true);
+  });
+
+  test("a full budget is fixed by pausing a preview, as before", async () => {
+    const { projectId, v1, v2, previewId } = await withPreview({ maxInstances: 2, maxMemoryMiB: 512 });
+    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
+    expect(outcome).toMatchObject({ ok: true, changed: true });
+    expect(previewRoute(h, previewId)).toMatchObject({ ok: false, reason: "paused" });
+  });
+
+  test("a memory floor that one preview's memory would satisfy pauses one preview, not all of them", async () => {
+    h = await harness({ config: { maxInstances: 4, maxMemoryMiB: 1024 } });
+    const { projectId, digest: v1 } = await liveProduction(h, "v1");
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const other = h.project();
+      const digest = await h.dynamicArtifact(other, `p${i}`);
+      ids.push((await startPreview(h, other, digest)).previewId);
+    }
+    h.world.hostMemAvailableMiB = 300; // 300 + 384 >= 600: one VM's memory is enough
+    const v2 = await published(h, projectId, "v2");
+    await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
+    const paused = ids.filter((id) => !previewRoute(h, id).ok);
+    expect(paused).toHaveLength(1);
+  });
+});
+
+describe("status queries have no side effects (audit L4)", () => {
+  test("polling stateOf does not refresh an idle preview's lastUsed: it stays the one that is paused first", async () => {
+    h = await harness({ config: { maxInstances: 3, maxMemoryMiB: 768 } });
+    const { projectId, digest: v1 } = await liveProduction(h, "v1");
+    const ids: string[] = [];
+    for (const name of ["a", "b"]) {
+      const project = h.project();
+      const digest = await h.dynamicArtifact(project, name);
+      ids.push((await startPreview(h, project, digest)).previewId);
+      await h.clock.advance(1000);
+    }
+    const [older, newer] = ids as [string, string];
+    for (let i = 0; i < 50; i++) {
+      expect(h.supervisor.stateOf({ kind: "preview", previewId: older })).toBe("ready");
+      await h.clock.advance(10);
+    }
+    expect(h.supervisor.status().instances.filter((i) => i.kind === "preview").map((i) => i.lastUsedAt).every((t) => t < h.clock.now() - 400)).toBe(true);
+    const v2 = await published(h, projectId, "v2");
+    await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
+    expect(h.supervisor.stateOf({ kind: "preview", previewId: older })).toBe("paused"); // still the least recently used
+    expect(h.supervisor.stateOf({ kind: "preview", previewId: newer })).toBe("ready");
+  });
+
+  test("stateOf answers what routeFor would, and takes no lease", async () => {
+    h = await harness();
+    const { projectId } = await liveProduction(h, "v1");
+    expect(h.supervisor.stateOf({ kind: "site", projectId })).toBe("ready");
+    expect(h.supervisor.stateOf({ kind: "site", projectId: h.project() })).toBe("unknown");
+    expect(h.supervisor.stateOf({ kind: "preview", previewId: "0".repeat(32) })).toBe("unknown");
+    const live = h.supervisor.status().instances[0]!;
+    expect(live.status).toBe("ready");
+    // no lease was taken: a drain would not wait on anything
+    const r = h.supervisor.routeFor({ kind: "site", projectId });
+    expect(r.ok).toBe(true);
+    if (r.ok) r.release();
+  });
+});

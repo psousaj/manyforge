@@ -123,7 +123,7 @@ Per-project environment variables for dynamic workloads ([ADR 0012](adr/0012-dyn
   - `scope`: `preview`, `production` or `both`. `set` maps names to text values (at most 32 KiB of UTF-8 each, no NUL); `unset` lists names to remove (a name that is not set is ignored). At least one name is required; a name in both lists is `400`.
   - **One call creates one new revision per affected scope**, all or nothing, even if a value is unchanged. `both` creates a revision in each scope; each scope has its own revision numbers.
   - `expectedRevision` is a compare-and-set against the revision you last saw (`0` means never set): a number for one scope, and for `both` an object `{preview?, production?}` naming the scopes to check. On a mismatch nothing is written in any scope and the answer is `409 env_revision_conflict` with `details: {scope, current}`.
-  - Names match `^[A-Z_][A-Z0-9_]{0,127}$`; `PORT`, `HOST`, `NODE_ENV` and anything starting `MANYFORGE_` are reserved (`422 invalid_env`, `details.reason`). At most 64 variables per scope (`422 env_limit_exceeded`).
+  - Names match `^[A-Z_][A-Z0-9_]{0,127}$`; `PORT`, `HOST`, `NODE_ENV`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS` and anything starting `MANYFORGE_` or `BUN_` are reserved (`422 invalid_env`, `details.reason`). At most 64 variables per scope (`422 env_limit_exceeded`).
   - `200 {updated: [scopes], scopes: [...]}` with the same entries as `GET`.
   - The JSON body may be up to 2.5 MB (the other JSON routes allow 16 KiB), `413` beyond that. Failures never echo a name or a value from the request.
 - Authorization is per project like every other project route: no token or a bad one is `401`; another project's token and an unknown project are the same `404 project_not_found`. A server without `MANYFORGE_SECRETS_KEY` answers both routes `503 env_unavailable` after that. `MANYFORGE_MODE=disabled` does not switch them off (this is configuration, like [ManyForge Auth](#manyforge-auth-configuration)). `503 env_unavailable` also means the stored values cannot be read with the configured key (see `MANYFORGE_SECRETS_KEY` under [Process and routing](#process-and-routing)); the operator log has the event, never a value.
@@ -148,7 +148,7 @@ Per-project environment variables for dynamic workloads ([ADR 0012](adr/0012-dyn
 
 - `schema` is `1`. `kind` is `astro-ssr` or `elysia`. `runtime` is an alias from ManyForge's built-in catalog (never an image): the only one is `bun-1.4.5`. `entry` is a file of the artifact ending in `.js`, `.mjs` or `.cjs`, not under `.manyforge/`.
 - Optional: `port` (1024 to 65535, default 3000); `health.timeoutSeconds` (5 to 120, default 30); `env` and each of its lists (default empty). `health` and `health.path` are required: the path is origin-form (starts with one `/`, at most 256 bytes of printable ASCII, no query, fragment, backslash or `..` segment).
-- `env` names match `^[A-Z_][A-Z0-9_]{0,127}$`, at most 64 in total without duplicates; `PORT`, `HOST`, `NODE_ENV` and anything starting `MANYFORGE_` are reserved. The descriptor declares names, never values, and never resources (CPU, memory, disk, lifetime): those are the operator's.
+- `env` names match `^[A-Z_][A-Z0-9_]{0,127}$`, at most 64 in total without duplicates; `PORT`, `HOST`, `NODE_ENV`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS` and anything starting `MANYFORGE_` or `BUN_` are reserved. The descriptor declares names, never values, and never resources (CPU, memory, disk, lifetime): those are the operator's.
 
 Validation happens while the upload streams. An invalid descriptor fails the commit before the stream ends, so nothing is stored or recorded: `422 runtime_descriptor_invalid` with `details: {field, reason}` (`field` is a path such as `port`, `health.path`, `env.required[2]` or `$` for the whole document; `reason` is a fixed code such as `out-of-range`, `unknown-alias`, `not-in-manifest`, `reserved-name`, `too-large`). No value from the descriptor is echoed. A dynamic artifact is capped at 128 MiB in total (`413 artifact_too_large`, `details.reason: dynamic-artifact-too-large`; static artifacts keep the 256 MiB limit).
 
@@ -182,7 +182,7 @@ Dynamic artifacts are accepted only in `artifact-hosting` mode (below). In `stat
 | `<managementHost>` (exact, optional port) | management API |
 | `<32 hex>.preview.<previewBaseDomain>` (flat layout: `pv-<32 hex>.<baseDomain>`) | preview gateway (signed token, then host-only cookie) |
 | `prj-<uuid>.<siteBaseDomain>` (flat layout: `prj-<uuid>.<baseDomain>`) | production gateway (public, unauthenticated artifact serving) |
-| `/api/auth` and `/api/auth/*` on a site or preview host | ManyForge Auth through the gateway when it is configured, otherwise an empty `404` (see [ManyForge Auth](auth.md#routing)). The gateway filters the response there: only `__Secure-mf_auth.*` cookies are passed on. |
+| `/api/auth` and `/api/auth/*` on a site or preview host | ManyForge Auth through the gateway when it is configured, otherwise an empty `404` (see [ManyForge Auth](auth.md#routing)). The gateway filters the response there: only `__Host-mf_auth.*` cookies are passed on. |
 | anything else | empty `404` |
 
 Configuration comes only from environment variables and is validated strictly; unknown `MANYFORGE_*` names are rejected, error messages name variables and never echo values.

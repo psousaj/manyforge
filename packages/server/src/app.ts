@@ -693,12 +693,8 @@ export function createManagementApp(deps: ManagementDeps) {
   /** Production's state for the runtime view: what the gateway would answer for the site right now. */
   function productionState(hosting: HostingBackend, projectId: string, dynamic: boolean): PreviewInstanceState {
     if (!dynamic) return "static";
-    const route = hosting.supervisor.routeFor({ kind: "site", projectId });
-    if (route.ok) {
-      route.release();
-      return "ready";
-    }
-    return route.reason === "not_dynamic" ? "static" : route.reason === "unknown" ? "unknown" : route.reason;
+    const state = hosting.supervisor.stateOf({ kind: "site", projectId });
+    return state === "ready" ? "ready" : state === "not_dynamic" ? "static" : state === "unknown" ? "unknown" : state;
   }
 
   const instanceView = (i: ReturnType<HostingBackend["supervisor"]["status"]>["instances"][number]) => ({

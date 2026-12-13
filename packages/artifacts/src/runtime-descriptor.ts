@@ -53,13 +53,18 @@ export const MAX_ENV_NAMES = 64;
 
 /** Environment variable names (descriptor `env` lists and per-project env values share these rules). */
 export const ENV_NAME_PATTERN = /^[A-Z_][A-Z0-9_]{0,127}$/;
-const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set(["PORT", "HOST", "NODE_ENV"]);
-const RESERVED_ENV_PREFIX = "MANYFORGE_";
+/**
+ * Names the platform owns: the process's address and mode, and what decides which code runs and how (`PATH`, the dynamic
+ * loader's `LD_*`, `NODE_OPTIONS`, and Bun's own `BUN_*` switches). A tenant that wants any of them is asking to change how
+ * its own runtime starts, which the descriptor (not the environment) is for.
+ */
+const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set(["PORT", "HOST", "NODE_ENV", "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS"]);
+const RESERVED_ENV_PREFIXES = ["MANYFORGE_", "BUN_"] as const;
 
 /** Why `name` cannot be an environment variable of a workload, or `undefined` when it can. */
 export function envNameProblem(name: unknown): "invalid-name" | "reserved-name" | undefined {
   if (typeof name !== "string" || !ENV_NAME_PATTERN.test(name)) return "invalid-name";
-  if (RESERVED_ENV_NAMES.has(name) || name.startsWith(RESERVED_ENV_PREFIX)) return "reserved-name";
+  if (RESERVED_ENV_NAMES.has(name) || RESERVED_ENV_PREFIXES.some((prefix) => name.startsWith(prefix))) return "reserved-name";
   return undefined;
 }
 const ENTRY_EXTENSION = /\.(?:js|mjs|cjs)$/;

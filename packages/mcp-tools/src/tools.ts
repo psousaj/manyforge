@@ -78,7 +78,7 @@ const authConfigShape = {
 const ENV_NAME = z
   .string()
   .regex(/^[A-Z_][A-Z0-9_]{0,127}$/, "malformed variable name")
-  .describe("Environment variable name: A-Z, 0-9 and _, not starting with a digit, at most 128 characters. PORT, HOST, NODE_ENV and anything starting MANYFORGE_ are reserved.");
+  .describe("Environment variable name: A-Z, 0-9 and _, not starting with a digit, at most 128 characters. PORT, HOST, NODE_ENV, PATH, LD_PRELOAD, LD_LIBRARY_PATH, NODE_OPTIONS and anything starting MANYFORGE_ or BUN_ are reserved.");
 const ENV_SCOPE_NAME = z.enum(["preview", "production"]);
 const ENV_REVISION = z.number().int().min(0);
 /** What `list_env` and `update_env` return: names, revisions and times. Never a value, a length or a fingerprint. */
