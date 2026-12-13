@@ -18,6 +18,9 @@ const GOOD_ENV = {
   MANYFORGE_LISTEN_PORT: "8080",
 };
 
+const RUNTIME_ENV = { MANYFORGE_RUNTIME_JAILER: "off", MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES: "15.235.63.92" };
+const HOSTING_ENV = { ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting", ...RUNTIME_ENV };
+
 function problems(env: Record<string, string | undefined>): readonly string[] {
   try {
     loadConfig(env);
@@ -45,14 +48,14 @@ describe("loadConfig", () => {
   });
 
   test("accepts the artifact-hosting mode (ADR 0012) for parsing, and still rejects any other value", () => {
-    expect(loadConfig({ ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting", MANYFORGE_SECRETS_KEY: "ab".repeat(32) }).mode).toBe("artifact-hosting");
+    expect(loadConfig({ ...HOSTING_ENV, MANYFORGE_SECRETS_KEY: "ab".repeat(32) }).mode).toBe("artifact-hosting");
     const found = problems({ ...GOOD_ENV, MANYFORGE_MODE: "dynamic" });
     expect(found.join("\n")).toContain('"artifact-hosting"');
     expect(found.join("\n")).not.toContain("dynamic\n"); // the offending value is not echoed
   });
 
   test("MANYFORGE_SECRETS_KEY: required with artifact-hosting, refused in every other mode, hex of at least 32 bytes", () => {
-    const hosting = { ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting" };
+    const hosting = HOSTING_ENV;
     const key = "ab".repeat(32);
     expect(problems(hosting)).toContain("MANYFORGE_SECRETS_KEY is required with MANYFORGE_MODE=artifact-hosting");
     expect(problems({ ...hosting, MANYFORGE_SECRETS_KEY: "" })).toContain("MANYFORGE_SECRETS_KEY is required with MANYFORGE_MODE=artifact-hosting");
@@ -68,7 +71,7 @@ describe("loadConfig", () => {
   });
 
   test("MANYFORGE_SECRETS_KEY errors never echo the value, and the key is invisible in the config", () => {
-    const hosting = { ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting" };
+    const hosting = HOSTING_ENV;
     for (const bad of ["not-hex-value-that-must-not-leak", "ab".repeat(31), `${"ab".repeat(32)}a`, "zz".repeat(32)]) {
       const found = problems({ ...hosting, MANYFORGE_SECRETS_KEY: bad });
       expect(found.join("\n")).toContain("MANYFORGE_SECRETS_KEY must be hex-encoded, at least 32 bytes");
@@ -84,6 +87,80 @@ describe("loadConfig", () => {
     expect(Bun.inspect(config)).not.toContain(key);
     expect(Bun.inspect(config)).not.toContain(Buffer.from(key, "hex").toString("base64"));
     expect({ ...config.secretsKey }).toEqual({});
+  });
+
+  describe("the hosting runtime settings (ADR 0012, block 7)", () => {
+    const KEY = { MANYFORGE_SECRETS_KEY: "ab".repeat(32) };
+    const hosting = { ...HOSTING_ENV, ...KEY };
+
+    test("defaults: 2 instances, 512 MiB, 600 MiB and 3072 MiB floors, 10 MiB bodies, state under the data root", () => {
+      const { runtime } = loadConfig(hosting);
+      expect(runtime).toMatchObject({
+        jailer: "off",
+        excludeAddresses: ["15.235.63.92"],
+        maxRequestBytes: 10 * 1024 * 1024,
+        boxliteHome: "/var/lib/manyforge/boxlite",
+        sandboxStateDir: "/var/lib/manyforge/sandbox-state",
+        hosting: { maxInstances: 2, maxMemoryMiB: 512, minAvailableMemoryMiB: 600, minFreeDiskBytes: 3072 * 1024 * 1024, logDir: "/var/lib/manyforge/runtime/logs" },
+      });
+    });
+
+    test("every variable can be set; an empty one means unset", () => {
+      const { runtime } = loadConfig({
+        ...hosting,
+        MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES: "15.235.63.92, 51.1.2.3,15.235.63.92",
+        MANYFORGE_RUNTIME_MAX_INSTANCES: "3",
+        MANYFORGE_RUNTIME_MAX_MEMORY_MIB: "768",
+        MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB: "800",
+        MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB: "4096",
+        MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "1048576",
+      });
+      expect(runtime?.excludeAddresses).toEqual(["15.235.63.92", "51.1.2.3"]);
+      expect([runtime?.hosting.maxInstances, runtime?.hosting.maxMemoryMiB, runtime?.hosting.minAvailableMemoryMiB, runtime?.hosting.minFreeDiskBytes, runtime?.maxRequestBytes]).toEqual([3, 768, 800, 4096 * 1024 * 1024, 1048576]);
+      const empty = loadConfig({ ...hosting, MANYFORGE_RUNTIME_MAX_INSTANCES: "", MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB: "", MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "" });
+      expect([empty.runtime?.hosting.maxInstances, empty.runtime?.maxRequestBytes]).toEqual([2, 10 * 1024 * 1024]);
+    });
+
+    test("the jailer must be stated and must be off; the exclude addresses are required IPv4 literals", () => {
+      const { MANYFORGE_RUNTIME_JAILER: _j, ...noJailer } = hosting;
+      expect(problems(noJailer).join("\n")).toContain("MANYFORGE_RUNTIME_JAILER is required");
+      expect(problems({ ...hosting, MANYFORGE_RUNTIME_JAILER: "" }).join("\n")).toContain("MANYFORGE_RUNTIME_JAILER is required");
+      for (const bad of ["on", "OFF", "true", "0"]) expect(problems({ ...hosting, MANYFORGE_RUNTIME_JAILER: bad }).join("\n")).toContain('MANYFORGE_RUNTIME_JAILER must be exactly "off"');
+      const { MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES: _e, ...noAddresses } = hosting;
+      expect(problems(noAddresses).join("\n")).toContain("MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES is required");
+      for (const bad of ["not-an-ip", "::1", "1.2.3", "1.2.3.4,", "1.2.3.4,,5.6.7.8", "999.1.1.1", "1.2.3.4 5.6.7.8"]) {
+        expect(problems({ ...hosting, MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES: bad }).join("\n")).toContain("MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES must be 1 to 16 IPv4");
+      }
+    });
+
+    test("bad numbers are refused by name and never echoed", () => {
+      for (const [name, value] of [
+        ["MANYFORGE_RUNTIME_MAX_INSTANCES", "0"],
+        ["MANYFORGE_RUNTIME_MAX_INSTANCES", "many-secret-x"],
+        ["MANYFORGE_RUNTIME_MAX_MEMORY_MIB", "100"],
+        ["MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB", "10"],
+        ["MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB", "10"],
+        ["MANYFORGE_RUNTIME_MAX_REQUEST_BYTES", "1"],
+        ["MANYFORGE_RUNTIME_MAX_REQUEST_BYTES", "999999999999"],
+        ["MANYFORGE_RUNTIME_MAX_REQUEST_BYTES", "10MiB-secret"],
+      ] as const) {
+        const found = problems({ ...hosting, [name]: value }).join("\n");
+        expect(found).toContain(name);
+        if (value.length > 3) expect(found).not.toContain(value);
+      }
+    });
+
+    test("unknown MANYFORGE_RUNTIME_ names are still rejected, and the variables are refused outside artifact-hosting mode", () => {
+      expect(problems({ ...hosting, MANYFORGE_RUNTIME_JAILER_MODE: "off" }).join("\n")).toContain("MANYFORGE_RUNTIME_JAILER_MODE is not a known setting");
+      for (const mode of ["static-artifact-only", "disabled"]) {
+        const found = problems({ ...GOOD_ENV, MANYFORGE_MODE: mode, ...RUNTIME_ENV, MANYFORGE_RUNTIME_MAX_INSTANCES: "3" }).join("\n");
+        for (const name of ["MANYFORGE_RUNTIME_JAILER", "MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES", "MANYFORGE_RUNTIME_MAX_INSTANCES"]) {
+          expect(found).toContain(`${name} is only used with MANYFORGE_MODE=artifact-hosting; remove it`);
+        }
+        // empty values (the compose defaults) mean unset
+        expect(loadConfig({ ...GOOD_ENV, MANYFORGE_MODE: mode, MANYFORGE_RUNTIME_JAILER: "", MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES: "", MANYFORGE_RUNTIME_MAX_INSTANCES: "" }).runtime).toBeUndefined();
+      }
+    });
   });
 
   test("every required setting has no default", () => {
@@ -243,15 +320,45 @@ describe("startServer", () => {
     listenPort: 0,
   });
 
-  test("artifact-hosting mode refuses to start until the hosting runtime is wired, naming what is missing and touching nothing", async () => {
+  test("artifact-hosting without its runtime settings or secrets key refuses to start before anything is created", async () => {
     const dataRoot = await root();
     const config = { ...configFor(dataRoot), mode: "artifact-hosting" as const };
-    await expect(startServer(config)).rejects.toThrow(/BoxLite hosting runtime.*not wired/);
+    await expect(startServer(config)).rejects.toThrow(/needs the hosting runtime settings/);
     await expect(startServer(config)).rejects.toThrow(/never served as static files/);
     expect(() => assertHostingRuntimeAvailable(config)).toThrow(/MANYFORGE_MODE=artifact-hosting/);
     expect(() => assertHostingRuntimeAvailable({ mode: "static-artifact-only" })).not.toThrow();
     expect(() => assertHostingRuntimeAvailable({ mode: "disabled" })).not.toThrow();
+    const complete = loadConfig({ ...HOSTING_ENV, MANYFORGE_SECRETS_KEY: "ab".repeat(32) });
+    expect(() => assertHostingRuntimeAvailable(complete)).not.toThrow();
     expect(await readdir(dataRoot)).toEqual([]); // not even the database or the store was created
+  });
+
+  test("artifact-hosting on a host that cannot run it names every failed check and creates no database", async () => {
+    const dataRoot = await root();
+    const loaded = loadConfig({ ...HOSTING_ENV, MANYFORGE_SECRETS_KEY: "ab".repeat(32), MANYFORGE_DATA_ROOT: dataRoot });
+    // an impossible floor: whatever this machine has, it is below it
+    const config: ServerConfig = {
+      ...loaded,
+      dataRoot,
+      listenPort: 0,
+      runtime: { ...(loaded.runtime as NonNullable<ServerConfig["runtime"]>), hosting: { ...(loaded.runtime as NonNullable<ServerConfig["runtime"]>).hosting, minAvailableMemoryMiB: 10 ** 9 } },
+    };
+    const error = (await startServer(config).catch((e: unknown) => e)) as Error;
+    expect(error.name).toBe("PreflightError");
+    expect(error.message).toContain("refusing to serve without one");
+    expect(error.message).toContain("below the floor");
+    expect(await readdir(dataRoot)).not.toContain("manyforge.db");
+  });
+
+  test("static mode starts with no BoxLite state at all", async () => {
+    const dataRoot = await root();
+    const running = await startServer(configFor(dataRoot), { print: () => undefined });
+    try {
+      expect(await readdir(dataRoot)).toContain("store");
+      for (const name of await readdir(dataRoot)) expect(["boxlite", "sandbox-state", "home", "runtime"]).not.toContain(name);
+    } finally {
+      await running.stop();
+    }
   });
 
   test("refuses a data root that is missing or open to group/others", async () => {

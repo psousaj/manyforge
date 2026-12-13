@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { MIN_KEY_BYTES, parseHexKey } from "@manyforge/secrets";
 import { DEFAULT_ARTIFACT_LIMITS, DEFAULT_BLOB_CACHE_BYTES } from "@manyforge/artifacts";
 import { AUTH_ENV_NAMES, AuthConfigError, loadAuthConfig, type AuthConfig } from "@manyforge/auth-service";
@@ -12,6 +12,7 @@ import {
   normalizeBaseDomain,
   type HostLayout,
 } from "@manyforge/gateway";
+import { HOSTING_ENV_NAMES, HostingConfigError, readHostingConfig, type HostingConfig } from "@manyforge/hosting";
 import { isAcceptableOperatorPasswordHash } from "./operator-password";
 
 /** The only active mode this build implements (ADR 0007). Activation is an explicit opt-in. */
@@ -198,6 +199,37 @@ export type ServerConfig = {
   readonly blobStore?: S3BlobStoreConfig;
   /** Master key of per-project environment values; present exactly in `artifact-hosting` mode (ADR 0012). */
   readonly secretsKey?: SecretsKeyConfig;
+  /** The hosting runtime; present exactly in `artifact-hosting` mode (ADR 0012). */
+  readonly runtime?: RuntimeConfig;
+};
+
+/** Where the hosting runtime keeps its state under the data root (ADR 0012). Both stay on the data volume. */
+export const BOXLITE_HOME_DIRECTORY = "boxlite";
+export const SANDBOX_STATE_DIRECTORY = "sandbox-state";
+export const DEFAULT_RUNTIME_MAX_REQUEST_BYTES = 10 * 1024 * 1024;
+export const MIN_RUNTIME_MAX_REQUEST_BYTES = 1024;
+export const MAX_RUNTIME_MAX_REQUEST_BYTES = 256 * 1024 * 1024;
+export const RUNTIME_ENV_NAMES = [
+  ...HOSTING_ENV_NAMES,
+  "MANYFORGE_RUNTIME_JAILER",
+  "MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES",
+  "MANYFORGE_RUNTIME_MAX_REQUEST_BYTES",
+] as const;
+
+/**
+ * The hosting runtime's settings; present exactly in `artifact-hosting` mode. The jailer cannot start inside a
+ * container and its absence has to be an explicit decision, so `MANYFORGE_RUNTIME_JAILER=off` is required and nothing
+ * else is accepted (jailer-on native mode is not supported by this build).
+ */
+export type RuntimeConfig = {
+  readonly hosting: HostingConfig;
+  readonly jailer: "off";
+  /** Public IPv4 addresses of this host, which a container cannot see; guests must never reach them. */
+  readonly excludeAddresses: readonly string[];
+  /** Largest request body a dynamic app receives (the gateway's cap). */
+  readonly maxRequestBytes: number;
+  readonly boxliteHome: string;
+  readonly sandboxStateDir: string;
 };
 
 export class ConfigError extends Error {
@@ -226,6 +258,8 @@ const KNOWN = new Set([
   ...DATA_ENV_NAMES,
   // Owned and validated here (`readTls`).
   ...TLS_ENV_NAMES,
+  // Owned and validated here (`readRuntimeConfig`).
+  ...RUNTIME_ENV_NAMES,
   // Owned and validated here (`readMcp`).
   ...MCP_ENV_NAMES,
   // Owned and validated here (`readBlobStore`).
@@ -410,6 +444,87 @@ function readSecretsKey(
     return undefined;
   }
   return new SecretsKeySettings(key);
+}
+
+/**
+ * Reads and validates the hosting runtime's settings from `env`. Used by `loadConfig` in `artifact-hosting` mode and by
+ * `manyforge runtime prepare`. Problems name variables and never echo a value.
+ */
+export function readRuntimeConfig(env: Readonly<Record<string, string | undefined>>, dataRoot: string): RuntimeConfig {
+  const problems: string[] = [];
+  const isSet = (name: string) => env[name] !== undefined && env[name] !== "";
+  let hosting: HostingConfig | undefined;
+  try {
+    hosting = readHostingConfig(env, dataRoot);
+  } catch (error) {
+    if (!(error instanceof HostingConfigError)) throw error;
+    problems.push(...error.problems);
+  }
+
+  if (!isSet("MANYFORGE_RUNTIME_JAILER")) {
+    problems.push('MANYFORGE_RUNTIME_JAILER is required and must be "off" (the jailer cannot start inside a container; say so explicitly)');
+  } else if (env.MANYFORGE_RUNTIME_JAILER !== "off") {
+    problems.push('MANYFORGE_RUNTIME_JAILER must be exactly "off" (jailer-on mode is not supported by this build)');
+  }
+
+  const excludeAddresses: string[] = [];
+  if (!isSet("MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES")) {
+    problems.push("MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES is required: the public IPv4 addresses of this host, comma-separated (a container cannot see them, and guests must never reach them)");
+  } else {
+    const parts = (env.MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES as string).split(",").map((part) => part.trim());
+    if (parts.length > 16 || parts.some((part) => isIP(part) !== 4)) {
+      problems.push("MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES must be 1 to 16 IPv4 address literals, comma-separated");
+    } else {
+      for (const part of parts) {
+        const canonical = canonicalIp(part);
+        if (canonical !== undefined && !excludeAddresses.includes(canonical)) excludeAddresses.push(canonical);
+      }
+    }
+  }
+
+  let maxRequestBytes = DEFAULT_RUNTIME_MAX_REQUEST_BYTES;
+  if (isSet("MANYFORGE_RUNTIME_MAX_REQUEST_BYTES")) {
+    const text = env.MANYFORGE_RUNTIME_MAX_REQUEST_BYTES as string;
+    const value = /^[0-9]{1,12}$/.test(text) ? Number(text) : NaN;
+    if (!(value >= MIN_RUNTIME_MAX_REQUEST_BYTES && value <= MAX_RUNTIME_MAX_REQUEST_BYTES)) {
+      problems.push(`MANYFORGE_RUNTIME_MAX_REQUEST_BYTES must be an integer from ${MIN_RUNTIME_MAX_REQUEST_BYTES} to ${MAX_RUNTIME_MAX_REQUEST_BYTES}`);
+    } else maxRequestBytes = value;
+  }
+
+  if (problems.length > 0 || hosting === undefined) throw new ConfigError(problems);
+  return {
+    hosting,
+    jailer: "off",
+    excludeAddresses,
+    maxRequestBytes,
+    boxliteHome: join(dataRoot, BOXLITE_HOME_DIRECTORY),
+    sandboxStateDir: join(dataRoot, SANDBOX_STATE_DIRECTORY),
+  };
+}
+
+/** `MANYFORGE_RUNTIME_*` is meaningful only in `artifact-hosting` mode; elsewhere it is refused, like the secrets key. */
+function readRuntime(
+  env: Readonly<Record<string, string | undefined>>,
+  mode: string | undefined,
+  dataRoot: string | undefined,
+  problems: string[],
+): RuntimeConfig | undefined {
+  if (mode !== ARTIFACT_HOSTING_MODE) {
+    if (mode === STATIC_MODE || mode === DISABLED_MODE) {
+      for (const name of RUNTIME_ENV_NAMES) {
+        if (env[name] !== undefined && env[name] !== "") problems.push(`${name} is only used with MANYFORGE_MODE=${ARTIFACT_HOSTING_MODE}; remove it`);
+      }
+    }
+    return undefined;
+  }
+  if (dataRoot === undefined) return undefined; // already a problem
+  try {
+    return readRuntimeConfig(env, dataRoot);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    for (const problem of error.problems) if (!problems.includes(problem)) problems.push(problem);
+    return undefined;
+  }
 }
 
 function readBlobStore(env: Readonly<Record<string, string | undefined>>, problems: string[]): S3BlobStoreConfig | undefined {
@@ -666,6 +781,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
 
   const blobStore = readBlobStore(env, problems);
   const secretsKey = readSecretsKey(env, mode, problems);
+  const runtime = readRuntime(env, mode, dataRoot, problems);
 
   const tls = readTls(env, problems);
   if (tls !== undefined) {
@@ -722,5 +838,6 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     ...(tls !== undefined ? { tls } : {}),
     ...(blobStore !== undefined ? { blobStore } : {}),
     ...(secretsKey !== undefined ? { secretsKey } : {}),
+    ...(runtime !== undefined ? { runtime } : {}),
   };
 }

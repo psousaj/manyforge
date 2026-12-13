@@ -57,6 +57,7 @@ import {
   type Storage,
 } from "@manyforge/storage";
 import { createManagementApp, maxUploadBodyBytes, type AuthAdmin } from "./app";
+import { runtimePreflight } from "./runtime-preflight";
 import type { HostingBackend } from "./hosting-api";
 import {
   ASK_LISTEN_ADDRESS,
@@ -511,24 +512,31 @@ function startData(auth: NonNullable<ServerConfig["auth"]>, storage: Storage): D
  * bootstraps (and shows) a fresh one instead of being blocked by a token nobody saw.
  */
 /**
- * `MANYFORGE_MODE=artifact-hosting` (ADR 0012) promises that dynamic artifacts run in BoxLite microVMs. Until the
- * hosting runtime is wired into this process the promise cannot be kept, and the alternative (accept the
- * artifacts and let the static gateways serve them) would publish a tenant's server code as downloadable files.
- * So the mode refuses to start, naming what is missing, before anything is opened or created.
+ * `MANYFORGE_MODE=artifact-hosting` (ADR 0012) promises that dynamic artifacts run in BoxLite microVMs. A process in that
+ * mode without the runtime's settings or the secrets key (only possible when a caller builds the config by hand;
+ * `loadConfig` always supplies both) must not start: the alternative, accepting artifacts and letting the static
+ * gateways serve them, would publish a tenant's server code as downloadable files.
  */
-export function assertHostingRuntimeAvailable(config: Pick<ServerConfig, "mode">): void {
+export function assertHostingRuntimeAvailable(config: Pick<ServerConfig, "mode"> & Partial<Pick<ServerConfig, "runtime" | "secretsKey">>): void {
   if (config.mode !== ARTIFACT_HOSTING_MODE) return;
-  throw new Error(
-    `MANYFORGE_MODE=${ARTIFACT_HOSTING_MODE} needs the BoxLite hosting runtime (ADR 0012, issue #14), which is not wired into this build: ` +
-      "no tenant code can run here and dynamic artifacts are never served as static files. Use MANYFORGE_MODE=static-artifact-only.",
-  );
+  if (config.runtime === undefined || config.secretsKey === undefined) {
+    throw new Error(
+      `MANYFORGE_MODE=${ARTIFACT_HOSTING_MODE} needs the hosting runtime settings (MANYFORGE_RUNTIME_*) and MANYFORGE_SECRETS_KEY: ` +
+        "no tenant code can run without them and dynamic artifacts are never served as static files. Use MANYFORGE_MODE=static-artifact-only.",
+    );
+  }
 }
 
 export async function startServer(config: ServerConfig, options: StartOptions = {}): Promise<RunningServer> {
   assertHostingRuntimeAvailable(config);
   const limits = options.limits ?? DEFAULT_ARTIFACT_LIMITS;
   const storeRoot = await prepareDataRoot(config.dataRoot);
+  // Static and disabled modes never reach this: no BoxLite module is loaded, no directory or lock is created.
+  if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined) {
+    runtimePreflight(config.runtime, { dataRoot: config.dataRoot });
+  }
   const storage = openStorage(join(config.dataRoot, "manyforge.db"));
+  let hostingRuntime: import("./hosting-runtime").HostingRuntime | undefined;
   let listener: ReturnType<typeof Bun.serve> | undefined;
   let askListener: ReturnType<typeof Bun.serve> | undefined;
   let authRuntime: AuthRuntime | undefined;
@@ -537,6 +545,13 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   let shutdownUploads: (() => Promise<void>) | undefined;
   try {
     const { store: artifacts } = await openConfiguredArtifactStore(config, storeRoot, limits);
+    const envBox =
+      config.secretsKey === undefined ? undefined : createSecretBox({ masterKey: config.secretsKey.masterKey, info: ENV_HKDF_INFO });
+    if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && envBox !== undefined) {
+      // Opens the adapter (its lock, the SDK, KVM) before anything is bound: a failure here is a refusal to start.
+      const { startHostingRuntime } = await import("./hosting-runtime");
+      hostingRuntime = await startHostingRuntime({ config, runtime: config.runtime, storage, artifacts, envBox });
+    }
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage);
     if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
     const stagingRoot = config.mcp === undefined ? undefined : join(config.dataRoot, "mcp-staging");
@@ -550,9 +565,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       limits,
       trustedProxies: config.trustedProxies,
       ...(authRuntime !== undefined ? { auth: authRuntime.manager, authAdmin: authRuntime.admin } : {}),
-      ...(config.secretsKey !== undefined
-        ? { envBox: createSecretBox({ masterKey: config.secretsKey.masterKey, info: ENV_HKDF_INFO }) }
-        : {}),
+      ...(envBox !== undefined ? { envBox } : {}),
+      ...(hostingRuntime !== undefined ? { hosting: hostingRuntime.backend } : {}),
       ...(config.mcp !== undefined ? { mcp: config.mcp } : {}),
       ...(stagingRoot !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     });
@@ -586,6 +600,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     }
     authRuntime?.reconcileInBackground();
     dataRuntime?.reconcileInBackground();
+    // Production and previews are recreated from SQLite in the background; until an instance is ready the gateways answer 503.
+    if (hostingRuntime !== undefined) void hostingRuntime.reconcile();
     const adminToken = server.tokens.createAdminTokenIfNone();
     if (adminToken !== undefined) {
       try {
@@ -611,6 +627,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     await shutdownUploads?.().catch(() => undefined);
     await dataRuntime?.close();
     await authRuntime?.close();
+    await hostingRuntime?.close();
     storage.close();
     throw error;
   }
@@ -618,6 +635,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   const ask = askListener;
   const runtime = authRuntime;
   const data = dataRuntime;
+  const hosting = hostingRuntime;
   return {
     hostname: bound.hostname ?? config.listenAddress,
     port: bound.port ?? config.listenPort,
@@ -628,6 +646,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       await shutdownUploads?.().catch(() => undefined);
       await data?.close();
       await runtime?.close();
+      await hosting?.close();
       storage.close();
     },
   };

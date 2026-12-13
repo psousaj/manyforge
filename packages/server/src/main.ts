@@ -18,7 +18,7 @@ const running = await startServer(config).catch((error: unknown) => {
   process.exit(1);
 });
 console.error(
-  `manyforge (static artifact-only mode) listening on ${running.hostname}:${running.port}; management host ${config.managementHost}`,
+  `manyforge (${config.mode} mode) listening on ${running.hostname}:${running.port}; management host ${config.managementHost}`,
 );
 if (config.tls !== undefined) {
   console.error(`manyforge: certificate ask endpoint on 127.0.0.1:${config.tls.askPort} (loopback only, for Caddy)`);

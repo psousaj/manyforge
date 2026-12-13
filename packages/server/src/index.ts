@@ -6,14 +6,18 @@ export {
   BLOB_ENV_NAMES,
   loadConfig,
   MCP_ENV_NAMES,
+  readRuntimeConfig,
+  RUNTIME_ENV_NAMES,
   STATIC_MODE,
   TLS_ENV_NAMES,
   type McpConfig,
+  type RuntimeConfig,
   type S3BlobStoreConfig,
   type ServerConfig,
   type ServerMode,
   type TlsConfig,
 } from "./config";
+export { PreflightError, runtimePreflight } from "./runtime-preflight";
 export { hashOperatorPassword, isAcceptableOperatorPasswordHash } from "./operator-password";
 export { generateCaddyfile, HSTS_VALUE, tlsWarnings } from "./caddyfile";
 export {
