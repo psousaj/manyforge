@@ -24,25 +24,34 @@
 import type { ArtifactStore } from "@manyforge/artifacts";
 import type { ReleaseStore } from "@manyforge/storage";
 import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
-import { assertSiteDomainSeparate, normalizeBaseDomain, parseSiteHost } from "./host";
+import { assertFlatLayout, assertSiteDomainSeparate, normalizeBaseDomain, parseSiteHost, type HostLayout } from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
 import { bare, createDescriptorCache, serveArtifactPath, type ServePolicy } from "./serve";
 
 export type ProductionGatewayOptions = {
   /** e.g. `sites.example.com`; projects are served at `<projectSiteLabel>.sites.example.com`. */
   readonly siteBaseDomain: string;
+  /**
+   * Host layout (see `HostLayout`); defaults to `nested`. In the flat layout the sites share the
+   * one base domain with previews and management, and the separation guards below are replaced by
+   * the flat ones.
+   */
+  readonly layout?: HostLayout;
   readonly releases: Pick<ReleaseStore, "current">;
   readonly artifacts: Pick<ArtifactStore, "lookup">;
   /**
-   * Host of the management interface, if the operator wants it checked: construction throws if
-   * it equals the site base domain, sits under it, or is an ancestor of it.
+   * Host of the management interface, if the operator wants it checked. Nested layout:
+   * construction throws if it equals the site base domain, sits under it, or is an ancestor of it.
+   * Flat layout: it must be exactly one label under the base domain that does not start with
+   * `prj-` or `pv-` (see `assertFlatLayout`).
    */
   readonly managementHost?: string;
   /**
-   * Base domain of the preview gateway, if the operator wants it checked (previews live at
-   * `<id>.preview.<previewBaseDomain>`): construction throws if the site base domain equals,
-   * is an ancestor of, or sits anywhere under `previewBaseDomain` (so `sites.example.com` is
-   * refused when `previewBaseDomain` is `example.com`).
+   * Base domain of the preview gateway, if the operator wants it checked. Nested layout (previews
+   * live at `<id>.preview.<previewBaseDomain>`): construction throws if the site base domain
+   * equals, is an ancestor of, or sits anywhere under `previewBaseDomain` (so `sites.example.com`
+   * is refused when `previewBaseDomain` is `example.com`). Flat layout: it must equal
+   * `siteBaseDomain`.
    */
   readonly previewBaseDomain?: string;
   /**
@@ -66,10 +75,17 @@ const PRODUCTION_POLICY: ServePolicy = {
 
 export function createProductionGateway(options: ProductionGatewayOptions): ProductionGateway {
   const siteBaseDomain = normalizeBaseDomain(options.siteBaseDomain);
-  const separation: { previewBaseDomain?: string; managementHost?: string } = {};
-  if (options.previewBaseDomain !== undefined) separation.previewBaseDomain = options.previewBaseDomain;
-  if (options.managementHost !== undefined) separation.managementHost = options.managementHost;
-  assertSiteDomainSeparate(siteBaseDomain, separation);
+  if (options.layout === "flat") {
+    if (options.previewBaseDomain !== undefined && normalizeBaseDomain(options.previewBaseDomain) !== siteBaseDomain) {
+      throw new TypeError("in the flat layout previewBaseDomain must equal siteBaseDomain");
+    }
+    if (options.managementHost !== undefined) assertFlatLayout(options.managementHost, siteBaseDomain);
+  } else {
+    const separation: { previewBaseDomain?: string; managementHost?: string } = {};
+    if (options.previewBaseDomain !== undefined) separation.previewBaseDomain = options.previewBaseDomain;
+    if (options.managementHost !== undefined) separation.managementHost = options.managementHost;
+    assertSiteDomainSeparate(siteBaseDomain, separation);
+  }
   const { releases, artifacts } = options;
   const { load } = createDescriptorCache(artifacts);
 

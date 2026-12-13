@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openArtifactStore, type ArtifactLimits, type ArtifactStore } from "@manyforge/artifacts";
-import { projectSiteLabel } from "@manyforge/gateway";
+import { projectSiteLabel, type HostLayout } from "@manyforge/gateway";
 import { createAuthCrypto, type ProvisionError, type ProvisionResult } from "@manyforge/auth-service";
 import { ProjectAuthStore, openStorage, type Storage } from "@manyforge/storage";
 import type { AuthAdmin } from "./app";
@@ -15,6 +15,9 @@ export { DEFAULT_AUTH_PROVISION_TIMEOUT_MS } from "./app";
 export const MGMT = "manage.forge.example";
 export const PREVIEW_BASE = "forge-previews.example";
 export const SITE_BASE = "forge-sites.example";
+/** The flat layout's one shared base domain and its management host (one label under it). */
+export const FLAT_BASE = "forge-flat.example";
+export const FLAT_MGMT = `forge.${FLAT_BASE}`;
 export const SECRET = new Uint8Array(32).fill(9);
 export const NOW = 1_800_000_000_000;
 
@@ -156,9 +159,14 @@ export type Env = {
 };
 
 export async function setup(
-  tuning: TuningOptions & { readonly authAdmin?: (storage: Storage) => FakeAuth; readonly mode?: ServerMode } = {},
+  tuning: TuningOptions & {
+    readonly authAdmin?: (storage: Storage) => FakeAuth;
+    readonly mode?: ServerMode;
+    /** `flat`: one shared base domain (`FLAT_BASE`), management at `FLAT_MGMT`. Default: nested. */
+    readonly layout?: HostLayout;
+  } = {},
 ): Promise<Env> {
-  const { authAdmin: makeAuth, mode = "static-artifact-only", ...serverTuning } = tuning;
+  const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", ...serverTuning } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
   const storeRoot = join(workDir, "store");
@@ -175,7 +183,17 @@ export async function setup(
   const internalErrors: unknown[] = [];
   const auth = makeAuth?.(storage);
   const server = createServer({
-    config: { mode, managementHost: MGMT, previewBaseDomain: PREVIEW_BASE, siteBaseDomain: SITE_BASE, previewSecret: SECRET },
+    config:
+      layout === "flat"
+        ? {
+            mode,
+            hostLayout: "flat",
+            managementHost: FLAT_MGMT,
+            previewBaseDomain: FLAT_BASE,
+            siteBaseDomain: FLAT_BASE,
+            previewSecret: SECRET,
+          }
+        : { mode, managementHost: MGMT, previewBaseDomain: PREVIEW_BASE, siteBaseDomain: SITE_BASE, previewSecret: SECRET },
     storage,
     artifacts,
     clock: () => clock.now,

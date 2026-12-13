@@ -23,8 +23,10 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_LISTEN_ADDRESS` | no | `0.0.0.0` | IP literal. |
 | `MANYFORGE_LISTEN_PORT` | yes | `8080` | If you change it, change the proxy target and the exposed port. |
 | `MANYFORGE_MANAGEMENT_HOST` | **you set** | no | DNS name, no scheme/port. The management API (`/v1/...`) is served only on this host. |
-| `MANYFORGE_PREVIEW_BASE_DOMAIN` | **you set** | no | Previews are served at `<32 hex>.preview.<this>`. |
-| `MANYFORGE_SITE_BASE_DOMAIN` | **you set** | no | Published sites are served at `prj-<uuid>.<this>`. |
+| `MANYFORGE_HOST_LAYOUT` | no | no | `nested` (default) or `flat`. `flat` puts every host one label under one shared base domain; see [Flat host layout](#flat-host-layout-cloudflare-tunnel--nginx-proxy-manager). |
+| `MANYFORGE_PREVIEW_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Previews are served at `<32 hex>.preview.<this>`. Refused when the layout is `flat`. |
+| `MANYFORGE_SITE_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Published sites are served at `prj-<uuid>.<this>`. Refused when the layout is `flat`. |
+| `MANYFORGE_BASE_DOMAIN` | **you set** (flat) | no | Flat layout only (required there, refused otherwise). The one shared base domain: sites `prj-<uuid>.<this>`, previews `pv-<32 hex>.<this>`. |
 | `MANYFORGE_PREVIEW_SECRET` | **you set** | no | At least 32 bytes as hex. Keep it secret and keep it stable (see below). |
 
 Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_TRUSTED_PROXIES`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment.
@@ -49,9 +51,62 @@ Three groups of names, all pointing at the same container port through your prox
 
 Constraints enforced at startup (an overlap makes the process refuse to start): the management host must not equal, be under or be above the preview base domain; the site base domain must not equal, be above or be under the preview base domain or the management host. ADR 0007 adds a rule the startup guard cannot check: give previews a **dedicated registrable domain** (ideally on the Public Suffix List) not shared with the management host or the sites, so tenant pages cannot set cookies on each other or on management.
 
-Certificates must cover the wildcards. With Cloudflare, Universal SSL covers the apex and one wildcard level only, so `*.preview.<base>` (two labels under the registrable domain) needs another certificate (for example Cloudflare's Advanced Certificate Manager) or a different base layout; check this before choosing names. Whichever component terminates TLS must present certificates for all three groups.
+Certificates must cover the wildcards. With Cloudflare, Universal SSL covers the apex and one wildcard level only, so `*.preview.<base>` (two labels under the registrable domain) needs another certificate (for example Cloudflare's Advanced Certificate Manager) or a different base layout; check this before choosing names. Whichever component terminates TLS must present certificates for all three groups. **If a single-level wildcard is all you have, use the [flat host layout](#flat-host-layout-cloudflare-tunnel--nginx-proxy-manager) below.**
 
 The URLs ManyForge returns are always `https://<host>` with no port.
+
+## Flat host layout (Cloudflare Tunnel + Nginx Proxy Manager)
+
+For an operator whose only certificate is Cloudflare's free Universal SSL, which covers exactly `<base>` and `*.<base>`, every host ManyForge serves must be **one label directly under one shared base domain**. Set `MANYFORGE_HOST_LAYOUT=flat` and a single `MANYFORGE_BASE_DOMAIN` instead of the preview and site base domains. The default (`nested`) layout is unchanged.
+
+```sh
+MANYFORGE_MODE=static-artifact-only
+MANYFORGE_HOST_LAYOUT=flat
+MANYFORGE_BASE_DOMAIN=example.com.br              # your Cloudflare zone, e.g. pinheirodev.com.br
+MANYFORGE_MANAGEMENT_HOST=forge.example.com.br    # exactly one label under the base
+MANYFORGE_PREVIEW_SECRET=<openssl rand -hex 32>
+# MANYFORGE_PREVIEW_BASE_DOMAIN and MANYFORGE_SITE_BASE_DOMAIN must NOT be set in this layout.
+```
+
+| Host | Surface |
+| --- | --- |
+| `forge.<base>` (the management host) | management API (`/v1/...`) |
+| `prj-<uuid>.<base>` | published site (lowercase canonical uuid) |
+| `pv-<32 lowercase hex>.<base>` | preview (token, then host-only cookie) |
+| anything else, including `<base>` itself | empty `404` |
+
+Routing is by exact pattern only, so a site host is never served as a preview or as management, and the reverse. Startup refuses a management host that is not exactly one label under the base, or whose label starts with `prj-` or `pv-`, or that equals the base. The URLs ManyForge hands out (`siteUrl`, preview `url` and `accessUrl`) use this flat form, e.g. `https://pv-<hex>.<base>/?mf_token=...`.
+
+### Cloudflare Tunnel
+
+- DNS: the zone's `<base>` is proxied by Cloudflare. Create a proxied (orange cloud) CNAME to the tunnel for `forge` and a wildcard `*` (so `*.<base>`), or let the tunnel's public hostname routes create them.
+- Tunnel public hostnames: `forge.<base>` and `*.<base>`, both with service `http://<nginx-proxy-manager>:80` (the HTTP port of NPM). Universal SSL presents `*.<base>`; no Advanced Certificate Manager is needed because nothing sits two labels deep.
+- Cloudflare terminates TLS. Browsers see `https`, which is what the `Secure`, `__Host-`-prefixed preview cookie and the `https://` URLs assume. Enable "Always Use HTTPS" on the zone so those names are never reachable over plain HTTP.
+
+### Nginx Proxy Manager
+
+Two proxy hosts, both `http` to ManyForge's listener (`127.0.0.1:3080` in this recipe; if NPM runs in a container, `127.0.0.1` is the NPM container itself, so use the host's address or the container network name and the port you gave `MANYFORGE_LISTEN_PORT`):
+
+1. **Explicit management host**: Domain `forge.<base>`, forward to `127.0.0.1:3080`, plus any edge restriction you want (a Cloudflare Access policy or an NPM access list).
+2. **Wildcard**: Domain `*.<base>`, forward to `127.0.0.1:3080`.
+
+An explicit server name beats a wildcard in nginx, so `forge.<base>` always matches the first proxy host and every other label falls to the wildcard. Even if it did not, both go to the same ManyForge listener, which routes by `Host` alone. The wildcard is not an open door: ManyForge serves only `prj-<uuid>` and `pv-<hex>` labels and answers anything else with an empty `404`.
+
+On **both** proxy hosts, open the Advanced tab and add:
+
+```nginx
+access_log off;               # preview URLs carry ?mf_token= credentials; do not write them to disk
+client_max_body_size 300m;    # artifacts may be up to 256 MiB; nginx's own default is 1 MiB
+proxy_request_buffering off;  # stream uploads to ManyForge instead of spooling them to NPM's disk
+```
+
+NPM preserves the original `Host` header (it forwards `$host`), which ManyForge needs. Notes on credentials in logs: `access_log off` covers nginx's access log only. nginx's *error* log can still print a request line (the URL, token included) when an upstream error occurs, Cloudflare's own logs and tunnel logs can see URLs, and a preview URL is a credential until `expiresAt`, so keep the logs of every hop private and use short preview TTLs. The preview token is swapped for a host-only cookie on first use and stripped from the URL by a `303` with `Referrer-Policy: no-referrer`.
+
+Cloudflare's free plan limits a request body to 100 MB; a larger artifact fails before it reaches NPM. This recipe was **not** run against a real Cloudflare Tunnel or NPM (see [Verified locally](#verified-locally)); the ManyForge side is covered by tests that call `server.fetch` and a real loopback socket with `Host` headers.
+
+### What the shared base domain costs
+
+All tenants' sites, every preview and the management host now share one registrable domain, so browsers treat them as the same site. See [the threat model](threat-model.md) for the consequences (cookie scope, the preview cookie staying host-only, no isolation between tenants at the `Domain=<base>` cookie level). Do not put anything else with its own cookies or login on `<base>` or on other labels of it.
 
 ## Network
 

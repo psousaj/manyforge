@@ -63,6 +63,8 @@ export MANYFORGE_LISTEN_PORT=8080
 bun run packages/server/src/main.ts
 ```
 
+If your only certificate is a single-level wildcard (for example Cloudflare Universal SSL), use the opt-in flat host layout instead of the two base domains: `MANYFORGE_HOST_LAYOUT=flat` and one `MANYFORGE_BASE_DOMAIN`, so sites are `prj-<uuid>.<base>`, previews `pv-<hex>.<base>` and management one label under it. See [REST API](docs/api.md#flat-host-layout) and the [Cloudflare Tunnel + Nginx Proxy Manager recipe](docs/deploy-docker.md#flat-host-layout-cloudflare-tunnel--nginx-proxy-manager); read the cookie-scope consequences in the [threat model](docs/threat-model.md) first.
+
 On the first start it prints one admin token to stdout; save it, it is not stored. Use it with `POST /v1/projects` to create a project and its token. `MANYFORGE_MODE=disabled` keeps serving and rollback but refuses new artifacts, previews and publishes. TLS is external: put Caddy in front, using the Caddyfile that `bun run --cwd packages/server caddyfile` generates from the same environment ([TLS and Caddy](docs/tls.md), including what a real server still needs). The socket is plain HTTP and binds to loopback unless you set `MANYFORGE_LISTEN_ADDRESS` (it must stay loopback when TLS is configured); do not expose it to customers before the owner approves exposure.
 
 ### Using it from an agent (MCP)

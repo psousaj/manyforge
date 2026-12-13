@@ -107,8 +107,8 @@ Admission limits default to 5,000 files, 256 MiB total, 64 MiB per file and 512 
 | Host | Handler |
 | --- | --- |
 | `<managementHost>` (exact, optional port) | management API |
-| `<32 hex>.preview.<previewBaseDomain>` | preview gateway (signed token, then host-only cookie) |
-| `prj-<uuid>.<siteBaseDomain>` | production gateway (public, unauthenticated artifact serving) |
+| `<32 hex>.preview.<previewBaseDomain>` (flat layout: `pv-<32 hex>.<baseDomain>`) | preview gateway (signed token, then host-only cookie) |
+| `prj-<uuid>.<siteBaseDomain>` (flat layout: `prj-<uuid>.<baseDomain>`) | production gateway (public, unauthenticated artifact serving) |
 | `/api/auth` and `/api/auth/*` on a site or preview host | ManyForge Auth through the gateway when it is configured, otherwise an empty `404` (see [ManyForge Auth](auth.md#routing)). The gateway filters the response there: only `__Secure-mf_auth.*` cookies are passed on. |
 | anything else | empty `404` |
 
@@ -119,8 +119,10 @@ Configuration comes only from environment variables and is validated strictly; u
 | `MANYFORGE_MODE` | Required, exactly `static-artifact-only` (the explicit opt-in required by ADR 0007) or `disabled` (see [Modes](#modes)). There is no default. |
 | `MANYFORGE_DATA_ROOT` | Required. Normalized absolute path of an existing directory owned by the process user with mode `0700`. Holds `manyforge.db` and `store/` (the artifact store). |
 | `MANYFORGE_MANAGEMENT_HOST` | Required. DNS name, no port or IP. |
-| `MANYFORGE_PREVIEW_BASE_DOMAIN` | Required. Previews are served at `<id>.preview.<this>`. |
-| `MANYFORGE_SITE_BASE_DOMAIN` | Required. Sites are served at `prj-<uuid>.<this>`. |
+| `MANYFORGE_HOST_LAYOUT` | Optional, exactly `nested` (the default) or `flat`. See [Flat host layout](#flat-host-layout). |
+| `MANYFORGE_PREVIEW_BASE_DOMAIN` | Required in the nested layout, refused in the flat one. Previews are served at `<id>.preview.<this>`. |
+| `MANYFORGE_SITE_BASE_DOMAIN` | Required in the nested layout, refused in the flat one. Sites are served at `prj-<uuid>.<this>`. |
+| `MANYFORGE_BASE_DOMAIN` | Required in the flat layout, refused otherwise. The one shared base domain (see below). |
 | `MANYFORGE_PREVIEW_SECRET` | Required. Hex, at least 32 bytes (64 characters), for preview tokens and cookies. |
 | `MANYFORGE_LISTEN_PORT` | Required, 1 to 65535. |
 | `MANYFORGE_LISTEN_ADDRESS` | Optional IP literal. Defaults to `127.0.0.1`; it is never a wildcard unless the operator sets one. |
@@ -129,3 +131,21 @@ Configuration comes only from environment variables and is validated strictly; u
 | `MANYFORGE_DATA_ENABLED` | Optional, `1` or `0`. `1` provisions per-project data databases (no routes yet) and requires the auth settings and a larger PostgreSQL connection capacity. See [ManyForge Data](data.md#configuration). |
 
 Startup rejects overlapping domains with the existing gateway guards (management host equal to, under or above the preview domain; site base equal to, above or under the preview base or the management host). The URLs handed out are always `https://` with no port, because TLS is terminated outside this process (a reverse proxy; Caddy, see [TLS and Caddy](tls.md)); the preview cookie is `Secure`. **Domain separation is partial.** The startup guard compares the configured names only; it has no Public Suffix List, so it cannot tell whether two names share a registrable domain, and it adds no heuristic for that. As ADR 0007 requires, the operator must give previews a dedicated registrable domain (ideally one on the Public Suffix List) that is not shared with the management host or the sites, so tenant pages cannot set cookies on each other or on management. The guard only refuses the overlaps it can see by name (equal, ancestor or descendant). The process opens the SQLite database, applies migrations, binds the socket and only then bootstraps the admin token.
+
+### Flat host layout
+
+`MANYFORGE_HOST_LAYOUT=flat` with one `MANYFORGE_BASE_DOMAIN` is for operators whose only certificate is a single-level wildcard (`*.<base>`, for example Cloudflare Universal SSL on the free plan): every host is exactly one label under the base.
+
+| Host | Handler |
+| --- | --- |
+| `<managementHost>` (exact, optional port; one label under the base) | management API |
+| `pv-<32 lowercase hex>.<base>` | preview gateway |
+| `prj-<uuid>.<base>` | production gateway |
+| anything else, the bare base included | empty `404` |
+
+- Classification is by exact pattern, case-insensitive with one optional port stripped. Extra labels, a trailing dot, a `pv-` label whose hex is not exactly 32 lowercase characters, a `prj-` label that is not a canonical uuid and any foreign base are an empty `404` on every surface. A preview host never serves a site, a site host never serves a preview and neither serves `/v1`; the `/api/auth` rules of the nested layout apply unchanged (see [Process and routing](#process-and-routing) above and [ManyForge Auth](auth.md#routing)).
+- Startup refuses a management host that is the base itself, is not exactly one label under it, or whose label starts with `prj-` or `pv-`. `MANYFORGE_BASE_DOMAIN` replaces both nested base-domain settings, which are refused when the layout is `flat`; `MANYFORGE_BASE_DOMAIN` is refused when it is not. The nested overlap guards are unchanged and still apply in the nested layout.
+- The preview token and the `__Host-mf_preview` cookie are bound to the preview id, and in this layout the id maps to exactly one host. The cookie has no `Domain` attribute (host-only) and cannot be set from a sibling label.
+- `siteUrl` (project creation, publish, rollback, release listing) is `https://prj-<uuid>.<base>/`; a preview's `url` is `https://pv-<id>.<base>/` and its `accessUrl` adds `?mf_token=…`. The SDK and the MCP tools return these values unchanged; neither builds a host name itself.
+- The TLS `ask` decision and the generated Caddyfile follow the layout (the Caddyfile proxies the management host and `*.<base>`).
+- The nested guards that keep sites, previews and management on separate domains **cannot hold here by definition**: all of them share one registrable domain. See the [threat model](threat-model.md) and the [Cloudflare Tunnel and Nginx Proxy Manager recipe](deploy-docker.md#flat-host-layout-cloudflare-tunnel--nginx-proxy-manager).

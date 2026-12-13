@@ -7,7 +7,8 @@
  * Approved:
  * - the management host;
  * - `prj-<uuid>.<siteBaseDomain>` for a project that exists;
- * - `<32 hex>.preview.<previewBaseDomain>` for a preview that is live (known, unexpired, not deleted).
+ * - `<32 hex>.preview.<previewBaseDomain>` for a preview that is live (known, unexpired, not deleted);
+ *   in the flat layout `pv-<32 hex>.<base>`.
  *
  * Everything else is refused, including names with a port, a trailing dot, non-ASCII (IDN names
  * arrive from browsers as punycode and match nothing), wildcards or any other shape. Names are
@@ -17,7 +18,7 @@
  * additionally requires the exact `Host` the generated Caddy configuration uses, which defeats a
  * DNS-rebinding page in a browser on the same machine.
  */
-import { parsePreviewHost, parseSiteHost } from "@manyforge/gateway";
+import { parsePreviewHost, parseSiteHost, type HostLayout } from "@manyforge/gateway";
 
 export type CertificateDecision =
   | { readonly allow: true; readonly kind: "management" | "site" | "preview" }
@@ -25,6 +26,8 @@ export type CertificateDecision =
 
 export type CertificateDeciderOptions = {
   readonly managementHost: string;
+  /** Defaults to `nested`; `flat` approves `pv-<32 hex>.<base>` instead of `<32 hex>.preview.<base>`. */
+  readonly hostLayout?: HostLayout;
   readonly previewBaseDomain: string;
   readonly siteBaseDomain: string;
   readonly projects: { readonly projectExists: (projectId: string) => boolean };
@@ -49,7 +52,7 @@ export function createCertificateDecider(options: CertificateDeciderOptions): (n
     if (projectId !== undefined) {
       return options.projects.projectExists(projectId) ? { allow: true, kind: "site" } : DENY;
     }
-    const previewId = parsePreviewHost(host, options.previewBaseDomain);
+    const previewId = parsePreviewHost(host, options.previewBaseDomain, options.hostLayout);
     if (previewId !== undefined) {
       return options.previews.resolve(previewId) !== undefined ? { allow: true, kind: "preview" } : DENY;
     }

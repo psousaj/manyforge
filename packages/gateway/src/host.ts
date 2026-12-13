@@ -13,18 +13,58 @@ export function normalizeBaseDomain(baseDomain: string): string {
 }
 
 /**
- * Extracts the preview id from a request authority (`host[:port]`) of the form
- * `<previewId>.preview.<baseDomain>`. Case-insensitive; the port is stripped. Anything else
- * (extra labels, other domains, userinfo, IP literals, trailing dot, malformed ids) is
- * `undefined`. `baseDomain` must already be normalized.
+ * How hosts are laid out under the configured base domains.
+ *
+ * - `nested` (default): previews are `<32 hex>.preview.<previewBase>`, sites are
+ *   `prj-<uuid>.<siteBase>`, and the management host lives on its own domain.
+ * - `flat`: one shared base domain and every host is exactly ONE label under it, for operators
+ *   whose only certificate is a single-level wildcard (`*.<base>`). Sites are `prj-<uuid>.<base>`,
+ *   previews are `pv-<32 hex>.<base>` and management is one other label that starts with neither
+ *   prefix. The patterns are disjoint by construction, so routing by exact pattern can never serve
+ *   a host as the wrong surface.
  */
-export function parsePreviewHost(authority: string, baseDomain: string): string | undefined {
+export type HostLayout = "nested" | "flat";
+
+/** Label prefix of a flat-layout preview host. */
+export const FLAT_PREVIEW_PREFIX = "pv-";
+/** Label prefix of a site host (both layouts; see `projectSiteLabel`). */
+export const SITE_LABEL_PREFIX = "prj-";
+
+const FLAT_PREVIEW_LABEL = /^pv-([0-9a-f]{32})$/;
+
+/** The full host name of a preview, in the given layout. `baseDomain` must already be normalized. */
+export function previewHostname(previewId: string, baseDomain: string, layout: HostLayout = "nested"): string {
+  if (typeof previewId !== "string" || !PREVIEW_ID_LABEL.test(previewId)) {
+    throw new TypeError("previewId must be 32 lowercase hex characters");
+  }
+  return layout === "flat"
+    ? `${FLAT_PREVIEW_PREFIX}${previewId}.${baseDomain}`
+    : `${previewId}.preview.${baseDomain}`;
+}
+
+/**
+ * Extracts the preview id from a request authority (`host[:port]`): `<previewId>.preview.<baseDomain>`
+ * in the nested layout, `pv-<previewId>.<baseDomain>` in the flat one. Case-insensitive; the port is
+ * stripped. Anything else (extra labels, other domains, userinfo, IP literals, trailing dot,
+ * malformed ids) is `undefined`. `baseDomain` must already be normalized.
+ */
+export function parsePreviewHost(
+  authority: string,
+  baseDomain: string,
+  layout: HostLayout = "nested",
+): string | undefined {
   if (typeof authority !== "string" || authority.length === 0 || authority.length > 300) return undefined;
   let host = authority.toLowerCase();
   const port = PORT_SUFFIX.exec(host);
   if (port) {
     if (Number(port[1]) > 65535) return undefined;
     host = host.slice(0, port.index);
+  }
+  if (layout === "flat") {
+    const suffix = `.${baseDomain}`;
+    if (!host.endsWith(suffix)) return undefined;
+    const match = FLAT_PREVIEW_LABEL.exec(host.slice(0, host.length - suffix.length));
+    return match ? (match[1] as string) : undefined;
   }
   const suffix = `.preview.${baseDomain}`;
   if (!host.endsWith(suffix)) return undefined;
@@ -106,6 +146,28 @@ export function assertSiteDomainSeparate(
       throw new TypeError("siteBaseDomain must not equal, sit under, or be an ancestor of managementHost");
     }
   }
+}
+
+/**
+ * Flat layout guard: the management host must be exactly one label under the shared base domain
+ * and must not look like a site (`prj-*`) or a preview (`pv-*`), so no host can ever be claimed by
+ * two surfaces. The base domain itself is refused too (it is none of the three surfaces). Both
+ * arguments are validated; returns the normalized management host. Unlike the nested guards this
+ * does not (and cannot) keep the surfaces on separate registrable domains: they all share `baseDomain`.
+ */
+export function assertFlatLayout(managementHost: string, baseDomain: string): string {
+  const host = normalizeBaseDomain(managementHost);
+  const base = normalizeBaseDomain(baseDomain);
+  const suffix = `.${base}`;
+  if (!host.endsWith(suffix)) {
+    throw new TypeError("managementHost must be exactly one label under the base domain");
+  }
+  const label = host.slice(0, host.length - suffix.length);
+  if (label.includes(".")) throw new TypeError("managementHost must be exactly one label under the base domain");
+  if (label.startsWith(SITE_LABEL_PREFIX) || label.startsWith(FLAT_PREVIEW_PREFIX)) {
+    throw new TypeError(`managementHost label must not start with "${SITE_LABEL_PREFIX}" or "${FLAT_PREVIEW_PREFIX}"`);
+  }
+  return host;
 }
 
 /**

@@ -145,6 +145,7 @@ describe.skipIf(CADDY === undefined)("Caddy in front of ManyForge (real Caddy, i
       const config: ServerConfig = {
         mode: "static-artifact-only",
         dataRoot,
+        hostLayout: "nested",
         managementHost: MGMT,
         previewBaseDomain: PREVIEW_BASE,
         siteBaseDomain: SITE_BASE,

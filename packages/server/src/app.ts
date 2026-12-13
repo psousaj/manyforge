@@ -32,7 +32,7 @@ import {
   type AuthProvisioner,
   type ProvisionError,
 } from "@manyforge/auth-service";
-import { createPreviewAccessToken, projectSiteLabel } from "@manyforge/gateway";
+import { createPreviewAccessToken, previewHostname, projectSiteLabel, type HostLayout } from "@manyforge/gateway";
 import {
   AUTH_PROVIDERS,
   MAX_HISTORY_LIMIT,
@@ -88,6 +88,8 @@ export type ManagementDeps = {
   readonly auth?: AuthAdmin | undefined;
   /** `disabled` keeps serving and rollback/listing, and refuses new artifacts, previews and publishes. */
   readonly mode: ServerMode;
+  /** Host layout the preview URLs follow; defaults to `nested`. Site URLs are the same in both. */
+  readonly hostLayout?: HostLayout;
   readonly previewBaseDomain: string;
   readonly siteBaseDomain: string;
   readonly previewSecret: Uint8Array;
@@ -539,7 +541,7 @@ export function createManagementApp(deps: ManagementDeps) {
         await requireArtifact(params.id, digest);
         const created = previews.create({ projectId: params.id, digest, ttlMs: ttl * 1000 });
         if (!created.ok) throw notFound();
-        const url = `https://${created.previewId}.preview.${deps.previewBaseDomain}/`;
+        const url = `https://${previewHostname(created.previewId, deps.previewBaseDomain, deps.hostLayout)}/`;
         const token = createPreviewAccessToken({
           secret: deps.previewSecret,
           previewId: created.previewId,

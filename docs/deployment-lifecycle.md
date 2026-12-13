@@ -110,7 +110,7 @@ The operator approved this target for previews:
 
 `packages/gateway` implements the request handler only: `createPreviewGateway({ baseDomain, secret, previews, artifacts, now? })` returns `{ fetch(Request): Promise<Response> }`. The handler itself has no listener, TLS or Caddy configuration of its own; `packages/server` mounts it and its REST API creates previews and mints the access tokens.
 
-- Host: exactly one 32-hex label under `.preview.<baseDomain>`, case-insensitive, port stripped; anything else (extra labels, trailing dot, userinfo, other domains) is an empty 404.
+- Host: exactly one 32-hex label under `.preview.<baseDomain>`, case-insensitive, port stripped; anything else (extra labels, trailing dot, userinfo, other domains) is an empty 404. With the opt-in flat layout (`layout: "flat"`, `MANYFORGE_HOST_LAYOUT=flat`) the host is exactly `pv-<32 lowercase hex>.<baseDomain>` instead, and the nested shape is a 404; see [REST API](api.md#flat-host-layout).
 - Method: only GET and HEAD; anything else is 405 with `Allow`.
 - Access: an HMAC-SHA256 token (`createPreviewAccessToken`, `?mf_token=`) bound to the preview id and an expiry is exchanged for a `__Host-mf_preview` cookie (host-only, `Path=/`, `HttpOnly`, `Secure`, `SameSite=Lax`, signed with the earlier of the token and preview expiries) and a 303 that strips the token. The secret (at least 32 bytes) is trusted configuration. Without a valid token or cookie the response is an empty 404 before the preview is looked up, so unknown and unauthorized previews are indistinguishable. The preview id alone grants nothing.
 - Expiry: an unknown, expired or deleted preview is an empty 404 (for holders of valid credentials).

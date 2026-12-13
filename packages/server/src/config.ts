@@ -3,10 +3,12 @@ import { isAbsolute, resolve } from "node:path";
 import { AUTH_ENV_NAMES, AuthConfigError, loadAuthConfig, type AuthConfig } from "@manyforge/auth-service";
 import { DATA_ENV_NAMES, readDataEnabled } from "@manyforge/data-service";
 import {
+  assertFlatLayout,
   assertManagementHostSeparate,
   assertSiteDomainSeparate,
   canonicalIp,
   normalizeBaseDomain,
+  type HostLayout,
 } from "@manyforge/gateway";
 
 /** The only active mode this build implements (ADR 0007). Activation is an explicit opt-in. */
@@ -56,7 +58,14 @@ export type ServerConfig = {
   readonly dataRoot: string;
   /** Host name (no port) of the management API. */
   readonly managementHost: string;
-  /** Previews are served at `<id>.preview.<previewBaseDomain>`. */
+  /**
+   * How hosts sit under the base domains (`MANYFORGE_HOST_LAYOUT`). `nested` (default): previews at
+   * `<id>.preview.<previewBaseDomain>`. `flat`: one shared base domain
+   * (`MANYFORGE_BASE_DOMAIN`), previews at `pv-<id>.<base>`, sites at `prj-<uuid>.<base>` and
+   * management one label under it; `previewBaseDomain` and `siteBaseDomain` both equal that base.
+   */
+  readonly hostLayout: HostLayout;
+  /** Previews are served at `<id>.preview.<previewBaseDomain>` (flat: `pv-<id>.<previewBaseDomain>`). */
   readonly previewBaseDomain: string;
   /** Production sites are served at `prj-<uuid>.<siteBaseDomain>`. */
   readonly siteBaseDomain: string;
@@ -88,6 +97,8 @@ const KNOWN = new Set([
   "MANYFORGE_MODE",
   "MANYFORGE_DATA_ROOT",
   "MANYFORGE_MANAGEMENT_HOST",
+  "MANYFORGE_HOST_LAYOUT",
+  "MANYFORGE_BASE_DOMAIN",
   "MANYFORGE_PREVIEW_BASE_DOMAIN",
   "MANYFORGE_SITE_BASE_DOMAIN",
   "MANYFORGE_PREVIEW_SECRET",
@@ -212,9 +223,40 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
       return undefined;
     }
   };
+  const isSet = (name: string) => env[name] !== undefined && env[name] !== "";
+  let hostLayout: HostLayout | undefined = "nested";
+  if (isSet("MANYFORGE_HOST_LAYOUT")) {
+    const text = env.MANYFORGE_HOST_LAYOUT;
+    if (text === "nested" || text === "flat") hostLayout = text;
+    else {
+      hostLayout = undefined;
+      problems.push('MANYFORGE_HOST_LAYOUT must be "nested" or "flat"');
+    }
+  }
+
   const managementHost = domain("MANYFORGE_MANAGEMENT_HOST");
-  const previewBaseDomain = domain("MANYFORGE_PREVIEW_BASE_DOMAIN");
-  const siteBaseDomain = domain("MANYFORGE_SITE_BASE_DOMAIN");
+  let previewBaseDomain: string | undefined;
+  let siteBaseDomain: string | undefined;
+  if (hostLayout === "flat") {
+    // One shared base domain: previews, sites and management are each a single label under it.
+    for (const name of ["MANYFORGE_PREVIEW_BASE_DOMAIN", "MANYFORGE_SITE_BASE_DOMAIN"]) {
+      if (isSet(name)) problems.push(`${name} must not be set when MANYFORGE_HOST_LAYOUT is "flat" (use MANYFORGE_BASE_DOMAIN)`);
+    }
+    previewBaseDomain = siteBaseDomain = domain("MANYFORGE_BASE_DOMAIN");
+    if (managementHost !== undefined && siteBaseDomain !== undefined) {
+      try {
+        assertFlatLayout(managementHost, siteBaseDomain);
+      } catch (error) {
+        problems.push(`management host is not valid for the flat host layout: ${(error as Error).message}`);
+      }
+    }
+  } else if (hostLayout === "nested") {
+    if (isSet("MANYFORGE_BASE_DOMAIN")) {
+      problems.push('MANYFORGE_BASE_DOMAIN must not be set unless MANYFORGE_HOST_LAYOUT is "flat"');
+    }
+    previewBaseDomain = domain("MANYFORGE_PREVIEW_BASE_DOMAIN");
+    siteBaseDomain = domain("MANYFORGE_SITE_BASE_DOMAIN");
+  }
 
   let previewSecret: Uint8Array | undefined;
   const secretHex = need("MANYFORGE_PREVIEW_SECRET");
@@ -241,14 +283,15 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     else listenPort = port;
   }
 
-  if (managementHost !== undefined && previewBaseDomain !== undefined) {
+  // The nested overlap guards stay exactly as they were; the flat layout has its own guard above.
+  if (hostLayout === "nested" && managementHost !== undefined && previewBaseDomain !== undefined) {
     try {
       assertManagementHostSeparate(managementHost, previewBaseDomain);
     } catch (error) {
       problems.push(`management host and preview base domain overlap: ${(error as Error).message}`);
     }
   }
-  if (siteBaseDomain !== undefined) {
+  if (hostLayout === "nested" && siteBaseDomain !== undefined) {
     try {
       assertSiteDomainSeparate(siteBaseDomain, {
         ...(previewBaseDomain !== undefined ? { previewBaseDomain } : {}),
@@ -304,6 +347,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
 
   if (
     problems.length > 0 ||
+    hostLayout === undefined ||
     dataRoot === undefined ||
     managementHost === undefined ||
     previewBaseDomain === undefined ||
@@ -316,6 +360,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
   return {
     mode: mode as ServerMode,
     dataRoot,
+    hostLayout,
     managementHost,
     previewBaseDomain,
     siteBaseDomain,

@@ -3,10 +3,12 @@
  * by the request authority only.
  *
  * - `<managementHost>[:port]` (exact match, nothing else) -> management API
- * - `<32-hex>.preview.<previewBaseDomain>` -> preview gateway
+ * - `<32-hex>.preview.<previewBaseDomain>` -> preview gateway (flat layout: `pv-<32-hex>.<base>`)
  * - `prj-<uuid>.<siteBaseDomain>` -> production gateway
  * - anything else -> empty 404
  *
+ * Every pattern is an exact match; in the flat layout (one shared base domain) the three are
+ * disjoint by construction, the management label being guarded against `prj-*` and `pv-*`.
  * The gateway constructors re-run the domain-separation guards, so an overlapping layout fails
  * at construction. TLS is terminated outside this process (a reverse proxy), which is why the
  * URLs handed out are `https://` and the preview cookie is `Secure`. Customer exposure remains
@@ -35,6 +37,7 @@ import {
   parseSiteHost,
   projectSiteLabel,
   type AuthRoutes,
+  type HostLayout,
   type PeerInfo,
 } from "@manyforge/gateway";
 import {
@@ -70,7 +73,10 @@ export type TuningOptions = {
 };
 
 export type CreateServerOptions = TuningOptions & {
-  readonly config: Pick<ServerConfig, "mode" | "managementHost" | "previewBaseDomain" | "siteBaseDomain" | "previewSecret">;
+  readonly config: Pick<ServerConfig, "mode" | "managementHost" | "previewBaseDomain" | "siteBaseDomain" | "previewSecret"> & {
+    /** Defaults to `nested`. In `flat`, previews, sites and management share one base domain. */
+    readonly hostLayout?: HostLayout;
+  };
   readonly storage: Storage;
   readonly artifacts: ArtifactStore;
   /** ManyForge Auth, mounted at `/api/auth` on site and preview hosts. Without it those paths are 404. */
@@ -119,8 +125,10 @@ export function createServer(options: CreateServerOptions): Server {
   };
 
   // Constructing the gateways applies the domain-separation guards (throws on any overlap).
+  const layout: HostLayout = config.hostLayout ?? "nested";
   const previewGateway = createPreviewGateway({
     baseDomain: config.previewBaseDomain,
+    layout,
     secret: config.previewSecret,
     previews,
     artifacts,
@@ -130,6 +138,7 @@ export function createServer(options: CreateServerOptions): Server {
   });
   const productionGateway = createProductionGateway({
     siteBaseDomain: config.siteBaseDomain,
+    layout,
     releases,
     artifacts,
     managementHost: config.managementHost,
@@ -139,6 +148,7 @@ export function createServer(options: CreateServerOptions): Server {
   const app = createManagementApp({
     auth: options.authAdmin,
     mode: config.mode,
+    hostLayout: layout,
     previewBaseDomain: config.previewBaseDomain,
     siteBaseDomain: config.siteBaseDomain,
     previewSecret: config.previewSecret,
@@ -164,7 +174,7 @@ export function createServer(options: CreateServerOptions): Server {
     if (authority === managementHost || (authority.startsWith(`${managementHost}:`) && /^[0-9]{1,5}$/.test(authority.slice(managementHost.length + 1)))) {
       return app.handle(request);
     }
-    if (parsePreviewHost(authority, config.previewBaseDomain) !== undefined) return previewGateway.fetch(request, peer);
+    if (parsePreviewHost(authority, config.previewBaseDomain, layout) !== undefined) return previewGateway.fetch(request, peer);
     if (parseSiteHost(authority, config.siteBaseDomain) !== undefined) return productionGateway.fetch(request, peer);
     return empty(404);
   }
@@ -174,6 +184,7 @@ export function createServer(options: CreateServerOptions): Server {
     maxRequestBodyBytes: maxUploadBodyBytes(limits),
     decideCertificate: createCertificateDecider({
       managementHost: config.managementHost,
+      hostLayout: layout,
       previewBaseDomain: config.previewBaseDomain,
       siteBaseDomain: config.siteBaseDomain,
       projects,

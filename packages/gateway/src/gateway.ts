@@ -1,5 +1,6 @@
 /**
- * Preview-serving core: `{previewId}.preview.<baseDomain>` -> one stored artifact's `serve/` files.
+ * Preview-serving core: `{previewId}.preview.<baseDomain>` (flat layout: `pv-{previewId}.<baseDomain>`)
+ * -> one stored artifact's `serve/` files.
  *
  * Trust model and assumptions:
  * - Tenant data (artifact paths and bytes, request URLs) is untrusted; nothing is executed or
@@ -22,7 +23,13 @@ import type { ArtifactStore } from "@manyforge/artifacts";
 import type { PreviewStore } from "@manyforge/storage";
 import { assertSecret, PREVIEW_COOKIE_NAME, signAccess, verifyAccess } from "./access";
 import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
-import { assertManagementHostSeparate, normalizeBaseDomain, parsePreviewHost } from "./host";
+import {
+  assertFlatLayout,
+  assertManagementHostSeparate,
+  normalizeBaseDomain,
+  parsePreviewHost,
+  type HostLayout,
+} from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
 import { bare, createDescriptorCache, serveArtifactPath, type ServePolicy } from "./serve";
 
@@ -32,15 +39,22 @@ export const TOKEN_PARAM = "mf_token";
 export const COOKIE_NAME = PREVIEW_COOKIE_NAME;
 
 export type PreviewGatewayOptions = {
-  /** e.g. `example.com`; previews are served at `<id>.preview.example.com`. */
+  /**
+   * e.g. `example.com`; previews are served at `<id>.preview.example.com` (nested layout, the
+   * default) or `pv-<id>.example.com` (flat layout).
+   */
   readonly baseDomain: string;
+  /** Host layout (see `HostLayout`); defaults to `nested`. */
+  readonly layout?: HostLayout;
   /** HMAC key for access tokens and cookies; at least 32 bytes, from trusted configuration. */
   readonly secret: Uint8Array;
   readonly previews: Pick<PreviewStore, "resolve">;
   readonly artifacts: Pick<ArtifactStore, "lookup">;
   /**
-   * Host of the management interface, if the gateway's operator wants it checked: construction
-   * throws if it equals the base domain, sits under it, or is an ancestor of the preview domain.
+   * Host of the management interface, if the gateway's operator wants it checked. Nested layout:
+   * construction throws if it equals the base domain, sits under it, or is an ancestor of the
+   * preview domain. Flat layout: it must be exactly one label under the base domain that does not
+   * start with `prj-` or `pv-` (see `assertFlatLayout`).
    */
   readonly managementHost?: string;
   /** Epoch-millisecond clock for token and cookie expiry; defaults to `Date.now`. */
@@ -78,8 +92,12 @@ function cookieValues(header: string | null, name: string): string[] {
 
 export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGateway {
   const baseDomain = normalizeBaseDomain(options.baseDomain);
+  const layout: HostLayout = options.layout ?? "nested";
   const secret = assertSecret(options.secret);
-  if (options.managementHost !== undefined) assertManagementHostSeparate(options.managementHost, baseDomain);
+  if (options.managementHost !== undefined) {
+    if (layout === "flat") assertFlatLayout(options.managementHost, baseDomain);
+    else assertManagementHostSeparate(options.managementHost, baseDomain);
+  }
   const { previews, artifacts } = options;
   const now = options.now ?? Date.now;
   const { load } = createDescriptorCache(artifacts);
@@ -94,7 +112,7 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
 
   async function handle(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const target = splitRequestTarget(request.url);
-    const previewId = target && parsePreviewHost(target.authority, baseDomain);
+    const previewId = target && parsePreviewHost(target.authority, baseDomain, layout);
     if (!target || !previewId) return bare(404);
 
     // Reserved before anything else, so no artifact file can ever answer it.

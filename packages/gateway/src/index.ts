@@ -13,11 +13,15 @@ export {
 } from "./auth-route";
 export { createPreviewGateway, type PreviewGateway, type PreviewGatewayOptions } from "./gateway";
 export {
+  assertFlatLayout,
   assertManagementHostSeparate,
   assertSiteDomainSeparate,
+  FLAT_PREVIEW_PREFIX,
   normalizeBaseDomain,
   parsePreviewHost,
   parseSiteHost,
+  previewHostname,
   projectSiteLabel,
+  type HostLayout,
 } from "./host";
 export { createProductionGateway, type ProductionGateway, type ProductionGatewayOptions } from "./production";
