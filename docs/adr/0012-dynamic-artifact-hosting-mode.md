@@ -1,5 +1,5 @@
 # ADR 0012 — Dynamic artifact hosting mode
-Status: Accepted (owner decisions in the issue #14 planning session). This record is the contract for issue #14 (v0.2.0). Block 1 (runtime descriptor and catalog) is implemented in the commit that follows it; the hosting runtime, routing, environment and logs follow in later blocks and this ADR is updated as each lands. Customer exposure remains unapproved ([ADR 0007](0007-static-artifact-only-mode.md)); nothing here lifts those gates.
+Status: Accepted (owner decisions in the issue #14 planning session). This record is the contract for issue #14 (v0.2.0). Block 1 (runtime descriptor, catalog, upload validation, `artifact_runtimes`) is implemented in the commit that follows it; the hosting runtime, routing, environment and logs follow in later blocks and this ADR is updated as each lands. Customer exposure remains unapproved ([ADR 0007](0007-static-artifact-only-mode.md)); nothing here lifts those gates.
 
 This extends [ADR 0007](0007-static-artifact-only-mode.md) and [ADR 0003](0003-microvm-isolation.md). ADR 0007's `static-artifact-only` mode is **unchanged** and still refuses to run any tenant code. Where ADR 0007 lists "Astro SSR, Elysia, any dynamic workload, any tenant code execution" as out of scope, that is now true only of that mode.
 
@@ -13,7 +13,7 @@ It hosts **pre-built artifacts**, static and dynamic, and never builds source. S
 
 `static-artifact-only` keeps its meaning and its refusal: an artifact that contains a runtime descriptor is rejected there (`422 dynamic_hosting_disabled`), because serving it as static files would publish the server bundle (and anything baked into it) as downloadable files. `disabled` keeps its meaning.
 
-Until the hosting runtime is wired (later blocks of #14), the server **refuses to start** with `MANYFORGE_MODE=artifact-hosting`, naming what is missing. The alternative, running as static plus descriptor validation, was rejected: it would accept dynamic artifacts and let previews and publishes serve their server code as static files. The mode value is accepted by configuration parsing so the variables of the later blocks can be added without another breaking change; tests that build the application directly (not through `startServer`) can exercise it.
+Until the hosting runtime is wired (later blocks of #14), `startServer` **refuses to start** (before opening or creating anything) with `MANYFORGE_MODE=artifact-hosting`, naming what is missing. The alternative, running as static plus descriptor validation, was rejected: it would accept dynamic artifacts and let previews and publishes serve their server code as static files. The mode value is accepted by configuration parsing so the variables of the later blocks can be added without another breaking change; tests that build the application directly (not through `startServer`) can exercise it.
 
 ### Tenant code runs in BoxLite microVMs inside the hardened ManyForge container, jailer off
 This is the validated deployment profile (docker image, `--cap-drop ALL`, `no-new-privileges`, read-only root, `/dev/kvm` plus the `kvm` group added, no Docker socket, no blanket privileged mode). BoxLite's own jailer cannot start inside Docker, so isolation rests on the hardware boundary (KVM), the container's confinement of the VMM process, and the controls below. This is a recorded decision, not a claim that the jailer's additional layer is unnecessary: the threat model keeps that residual risk ([threat model](../threat-model.md)). Native Linux installs may turn the jailer on.
@@ -36,8 +36,8 @@ The catalog and the descriptor parser live in `packages/artifacts` (`runtime-des
 | `runtime` | an alias in the catalog (`bun-1.4.5`) |
 | `entry` | a manifest path ending in `.js`, `.mjs` or `.cjs`, not under `.manyforge/` |
 | `port` | optional integer 1024–65535, default 3000 |
-| `health` | `{ path, timeoutSeconds }`: `path` is origin-form (starts with `/`, at most 256 bytes, no query, no fragment, printable ASCII), `timeoutSeconds` 5–120, default 30 |
-| `env` | `{ required: [...], optional: [...] }`: names `^[A-Z_][A-Z0-9_]{0,127}$`, at most 64 in total, no duplicates; `PORT`, `HOST`, `NODE_ENV` and `MANYFORGE_*` are reserved for the platform |
+| `health` | required: `{ path, timeoutSeconds }`. `path` (required) is origin-form: one leading `/` (not `//`), at most 256 bytes of printable ASCII, no query, fragment, backslash or `..` segment. `timeoutSeconds` is optional, 5–120, default 30 |
+| `env` | optional (default empty), `{ required: [...], optional: [...] }`, each list optional: names `^[A-Z_][A-Z0-9_]{0,127}$`, at most 64 in total, no duplicates; `PORT`, `HOST`, `NODE_ENV` and `MANYFORGE_*` are reserved for the platform |
 
 **Resources (CPU, memory, disk, lifetime) are never in the descriptor.** The tenant declares what the program needs to run, not what it may consume; limits are an operator decision applied by the platform.
 

@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openStorage, TokenStore } from "@manyforge/storage";
-import { ConfigError, loadConfig, startServer, type ServerConfig } from "./index";
+import { ConfigError, assertHostingRuntimeAvailable, loadConfig, startServer, type ServerConfig } from "./index";
 import { createServer } from "./server";
 import { setup, MGMT, PREVIEW_BASE, SECRET, SITE_BASE, testMcpConfig } from "./test-support";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE, encodeArtifactUpload } from "./upload-format";
@@ -42,6 +42,13 @@ describe("loadConfig", () => {
     });
     expect(config.previewSecret).toHaveLength(32);
     expect(loadConfig({ ...GOOD_ENV, MANYFORGE_LISTEN_ADDRESS: "::1" }).listenAddress).toBe("::1");
+  });
+
+  test("accepts the artifact-hosting mode (ADR 0012) for parsing, and still rejects any other value", () => {
+    expect(loadConfig({ ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting" }).mode).toBe("artifact-hosting");
+    const found = problems({ ...GOOD_ENV, MANYFORGE_MODE: "dynamic" });
+    expect(found.join("\n")).toContain('"artifact-hosting"');
+    expect(found.join("\n")).not.toContain("dynamic\n"); // the offending value is not echoed
   });
 
   test("every required setting has no default", () => {
@@ -199,6 +206,17 @@ describe("startServer", () => {
     dataRoot,
     previewSecret: SECRET,
     listenPort: 0,
+  });
+
+  test("artifact-hosting mode refuses to start until the hosting runtime is wired, naming what is missing and touching nothing", async () => {
+    const dataRoot = await root();
+    const config = { ...configFor(dataRoot), mode: "artifact-hosting" as const };
+    await expect(startServer(config)).rejects.toThrow(/BoxLite hosting runtime.*not wired/);
+    await expect(startServer(config)).rejects.toThrow(/never served as static files/);
+    expect(() => assertHostingRuntimeAvailable(config)).toThrow(/MANYFORGE_MODE=artifact-hosting/);
+    expect(() => assertHostingRuntimeAvailable({ mode: "static-artifact-only" })).not.toThrow();
+    expect(() => assertHostingRuntimeAvailable({ mode: "disabled" })).not.toThrow();
+    expect(await readdir(dataRoot)).toEqual([]); // not even the database or the store was created
   });
 
   test("refuses a data root that is missing or open to group/others", async () => {

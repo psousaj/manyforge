@@ -8,6 +8,7 @@
  * server implements (`packages/server/src/mcp-uploads.ts`).
  */
 import { z } from "zod";
+import { RUNTIME_SUMMARY, type RuntimeSummaryView } from "./runtime-summary";
 import { defineTool, type ToolDefinition } from "./tools";
 
 export type UploadLimitsView = {
@@ -32,7 +33,7 @@ export type PutFileChunk = {
 export type FileState = { readonly path: string; readonly received: number; readonly complete: boolean };
 
 export type FinishOutcome =
-  | { readonly status: "committed"; readonly projectId: string; readonly digest: string; readonly created: boolean; readonly fileCount: number; readonly totalBytes: number }
+  | { readonly status: "committed"; readonly projectId: string; readonly digest: string; readonly created: boolean; readonly fileCount: number; readonly totalBytes: number; readonly runtime: RuntimeSummaryView | null }
   | { readonly status: "committing" };
 
 export type UploadHooks = {
@@ -117,6 +118,7 @@ export function createRemoteUploadTools(hooks: UploadHooks): readonly ToolDefini
         created: z.boolean().optional().describe("false when the identical artifact already existed"),
         fileCount: z.number().int().optional(),
         totalBytes: z.number().int().optional(),
+        runtime: RUNTIME_SUMMARY.optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       run: async ({ upload_id }) => ({ uploadId: upload_id, ...(await hooks.finish(upload_id)) }),

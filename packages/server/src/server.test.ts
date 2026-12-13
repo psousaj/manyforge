@@ -77,6 +77,7 @@ describe("agent journey", () => {
       created: true,
       fileCount: 4,
       totalBytes: Object.values(SITE_V1).reduce((n, v) => n + (typeof v === "string" ? enc.encode(v).length : v.length), 0),
+      runtime: null,
     });
     const again = await upload(id, token, SITE_V1);
     expect(again.reply.status).toBe(200);

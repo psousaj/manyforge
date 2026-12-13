@@ -93,6 +93,8 @@ A failed call returns `isError` and JSON `{"error": {"kind", "code", "message", 
 | `digest_not_retained` (409) | That older release is no longer kept for rollback. | Pick a more recent digest from `history`. |
 | `artifact_too_large` (413) | A limit was exceeded; `details.reason` names it. | Reduce the site (fewer or smaller files) and upload again. |
 | `invalid_manifest`, `artifact_invalid` (422) | A path or file is invalid. | Fix the path or content named in `details` and upload again. |
+| `runtime_descriptor_invalid` (422) | The artifact's `.manyforge/runtime.json` is not valid; `details.field` names the field and `details.reason` a fixed code. | Fix that field in the descriptor and upload again. Nothing was stored. |
+| `dynamic_hosting_disabled` (422) | The artifact contains `.manyforge/runtime.json` (a dynamic site) and this server only hosts static artifacts. | Tell the user. Upload a compiled static site instead. |
 | `too_many_uploads` (429) | Too many uploads are running. | Wait `retryAfterSeconds` (or a few seconds), then retry once. |
 | `static_mode_disabled` (503) | Publishing is paused by the operator. | Tell the user. Do not retry. |
 | `auth_not_enabled` (409) | Sign-in is not enabled for the project. | Call `set_auth_enabled` with `enabled: true` first. |

@@ -42,6 +42,7 @@ import {
   type PeerInfo,
 } from "@manyforge/gateway";
 import {
+  ArtifactRuntimeStore,
   DeploymentStore,
   OAuthStore,
   openStorage,
@@ -59,7 +60,7 @@ import {
   createCertificateDecider,
   type CertificateDecision,
 } from "./certificate-ask";
-import type { McpConfig, ServerConfig } from "./config";
+import { ARTIFACT_HOSTING_MODE, type McpConfig, type ServerConfig } from "./config";
 import { createOAuthServer, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
 import { createDocsSite } from "./docs-site";
 import { InternalCredentials } from "./internal-credentials";
@@ -147,6 +148,7 @@ export function createServer(options: CreateServerOptions): Server {
   const previews = new PreviewStore(storage.db, { clock });
   const releases = new ReleaseStore(storage.db, { clock });
   const oauth = new OAuthStore(storage.db, { clock });
+  const runtimes = new ArtifactRuntimeStore(storage.db, { clock });
 
   const trustedProxies = new Set<string>();
   for (const proxy of options.trustedProxies ?? []) {
@@ -200,6 +202,7 @@ export function createServer(options: CreateServerOptions): Server {
     previews,
     releases,
     artifacts,
+    runtimes,
     oauth,
     unlockLogin: () => (oauthServer === undefined ? oauth.audit({ event: "unlock" }) : oauthServer.unlock()),
     limits,
@@ -477,7 +480,22 @@ function startData(auth: NonNullable<ServerConfig["auth"]>, storage: Storage): D
  * fails, the token just created is revoked before the error is rethrown, so the next start
  * bootstraps (and shows) a fresh one instead of being blocked by a token nobody saw.
  */
+/**
+ * `MANYFORGE_MODE=artifact-hosting` (ADR 0012) promises that dynamic artifacts run in BoxLite microVMs. Until the
+ * hosting runtime is wired into this process the promise cannot be kept, and the alternative (accept the
+ * artifacts and let the static gateways serve them) would publish a tenant's server code as downloadable files.
+ * So the mode refuses to start, naming what is missing, before anything is opened or created.
+ */
+export function assertHostingRuntimeAvailable(config: Pick<ServerConfig, "mode">): void {
+  if (config.mode !== ARTIFACT_HOSTING_MODE) return;
+  throw new Error(
+    `MANYFORGE_MODE=${ARTIFACT_HOSTING_MODE} needs the BoxLite hosting runtime (ADR 0012, issue #14), which is not wired into this build: ` +
+      "no tenant code can run here and dynamic artifacts are never served as static files. Use MANYFORGE_MODE=static-artifact-only.",
+  );
+}
+
 export async function startServer(config: ServerConfig, options: StartOptions = {}): Promise<RunningServer> {
+  assertHostingRuntimeAvailable(config);
   const limits = options.limits ?? DEFAULT_ARTIFACT_LIMITS;
   const storeRoot = await prepareDataRoot(config.dataRoot);
   const storage = openStorage(join(config.dataRoot, "manyforge.db"));

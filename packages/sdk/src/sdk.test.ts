@@ -79,7 +79,7 @@ describe("full agent journey from a real dist directory", () => {
 
     const v1 = await tree(SITE_V1);
     const up1 = await agent.uploadArtifactFromDirectory(created.id, v1.dist);
-    expect(up1).toEqual({ digest: encodeArtifactUpload(SITE_V1).digest, created: true, fileCount: 5, totalBytes: expect.any(Number) });
+    expect(up1).toEqual({ digest: encodeArtifactUpload(SITE_V1).digest, created: true, fileCount: 5, totalBytes: expect.any(Number), runtime: null });
     // The digest the SDK computed locally is the digest of the same bytes sent in memory.
     const again = await agent.uploadArtifactFromDirectory(created.id, v1.dist);
     expect(again).toMatchObject({ digest: up1.digest, created: false });

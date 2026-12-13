@@ -1,5 +1,6 @@
 export { ApiError } from "./errors";
 export {
+  ARTIFACT_HOSTING_MODE,
   ConfigError,
   DEFAULT_LISTEN_ADDRESS,
   BLOB_ENV_NAMES,
@@ -10,6 +11,7 @@ export {
   type McpConfig,
   type S3BlobStoreConfig,
   type ServerConfig,
+  type ServerMode,
   type TlsConfig,
 } from "./config";
 export { hashOperatorPassword, isAcceptableOperatorPasswordHash } from "./operator-password";
@@ -22,6 +24,7 @@ export {
 } from "./certificate-ask";
 export { createManagementApp, maxManifestBytes, maxUploadBodyBytes, type ManagementDeps } from "./app";
 export {
+  assertHostingRuntimeAvailable,
   createServer,
   DEFAULT_ARTIFACT_LIMITS,
   startServer,

@@ -30,7 +30,7 @@ Order of checks on every route: missing, malformed, unknown or revoked token is 
 | Route | Auth | Result |
 | --- | --- | --- |
 | `POST /v1/projects` | admin | `201 {id, token, createdAt, siteUrl}`. The project and its token are created in one transaction; `token` is returned only here. |
-| `POST /v1/projects/:id/artifacts` | project/admin | Streaming artifact upload (below). `201 {digest, created: true, fileCount, totalBytes}`, or `200` with `created: false` when the identical artifact already exists. |
+| `POST /v1/projects/:id/artifacts` | project/admin | Streaming artifact upload (below). `201 {digest, created: true, fileCount, totalBytes, runtime}`, or `200` with `created: false` when the identical artifact already exists. `runtime` is `null` for a static artifact and the [runtime summary](#dynamic-artifacts-and-the-runtime-descriptor) of a dynamic one. |
 | `POST /v1/projects/:id/previews` | project/admin | Body `{digest, ttlSeconds}` (integer 1 to 604800). `201 {previewId, digest, url, accessUrl, expiresAt}`. `404 artifact_not_found` unless the artifact exists in this project. `accessUrl` carries a signed access token and is a credential until `expiresAt`; `previewId` is returned only here. |
 | `DELETE /v1/projects/:id/previews/:previewId` | project/admin | `204`. Matches the preview within the project in the path and ignores expiry, so an expired preview can still be deleted, which withdraws its approval of the digest. `404 preview_not_found` for an unknown, already deleted or another project's preview. Works in the disabled mode. |
 | `POST /v1/projects/:id/publish` | project/admin | Body `{digest, expectedCurrentDigest}`; `expectedCurrentDigest` is required (`null` for the first publish). `200 {digest, seq, changed, at, siteUrl}`. Publishes the exact stored digest; nothing is rebuilt. |
@@ -48,7 +48,7 @@ Order of checks on every route: missing, malformed, unknown or revoked token is 
 
 Release errors map the `ReleaseStore` results: `409 stale_current` (`details.current` is the live digest or `null`), `409 digest_not_publishable` (the digest has no non-deleted preview in this project and was never published; a preview that merely expired still counts until it is deleted), `409 digest_not_published` (rollback target never published), `409 digest_not_retained`. A publish or rollback of the digest that is already live succeeds with `changed: false` even if `expectedCurrentDigest` is stale, so retries are safe. The artifact is looked up in the store before every publish, rollback and preview.
 
-Other error codes: `400 invalid_request | invalid_json | invalid_upload | length_mismatch | truncated_body | trailing_bytes | upload_aborted`, `408 request_timeout | upload_timeout`, `411 length_required`, `413 payload_too_large | artifact_too_large`, `415 unsupported_media_type`, `422 invalid_manifest | artifact_invalid` (`details.reason` is the artifact store or manifest code), `429 too_many_uploads` (`Retry-After: 5`), `500 internal_error`, `503 static_mode_disabled | storage_unavailable` (see [Modes](#modes); `storage_unavailable` carries `Retry-After: 10` and means object storage, [ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md), could not be reached in time or an object failed verification: nothing was half-written, retry).
+Other error codes: `400 invalid_request | invalid_json | invalid_upload | length_mismatch | truncated_body | trailing_bytes | upload_aborted`, `408 request_timeout | upload_timeout`, `411 length_required`, `413 payload_too_large | artifact_too_large`, `415 unsupported_media_type`, `422 invalid_manifest | artifact_invalid | runtime_descriptor_invalid | dynamic_hosting_disabled` (`details.reason` is the artifact store or manifest code; for `runtime_descriptor_invalid` `details` is `{field, reason}`, see [Dynamic artifacts](#dynamic-artifacts-and-the-runtime-descriptor)), `429 too_many_uploads` (`Retry-After: 5`), `500 internal_error`, `503 static_mode_disabled | storage_unavailable` (see [Modes](#modes); `storage_unavailable` carries `Retry-After: 10` and means object storage, [ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md), could not be reached in time or an object failed verification: nothing was half-written, retry).
 
 ## ManyForge Auth configuration
 
@@ -102,9 +102,37 @@ Bounds, all fixed before any file byte is read or staged:
 
 Admission limits default to 5,000 files, 256 MiB total, 64 MiB per file and 512 bytes per path. They are code defaults (`DEFAULT_ARTIFACT_LIMITS`), not environment settings.
 
+## Dynamic artifacts and the runtime descriptor
+
+[ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md). An artifact is **dynamic** when it contains the file `.manyforge/runtime.json`. The manifest format and the digest algorithm are unchanged: the descriptor is an ordinary entry, so the digest covers it. It is UTF-8 JSON of at most 16 KiB with exactly these keys (anything else is refused):
+
+```json
+{
+  "schema": 1,
+  "kind": "astro-ssr",
+  "runtime": "bun-1.4.5",
+  "entry": "server/entry.mjs",
+  "port": 3000,
+  "health": { "path": "/healthz", "timeoutSeconds": 30 },
+  "env": { "required": ["DATABASE_URL"], "optional": ["SENTRY_DSN"] }
+}
+```
+
+- `schema` is `1`. `kind` is `astro-ssr` or `elysia`. `runtime` is an alias from ManyForge's built-in catalog (never an image): the only one is `bun-1.4.5`. `entry` is a file of the artifact ending in `.js`, `.mjs` or `.cjs`, not under `.manyforge/`.
+- Optional: `port` (1024 to 65535, default 3000); `health.timeoutSeconds` (5 to 120, default 30); `env` and each of its lists (default empty). `health` and `health.path` are required: the path is origin-form (starts with one `/`, at most 256 bytes of printable ASCII, no query, fragment, backslash or `..` segment).
+- `env` names match `^[A-Z_][A-Z0-9_]{0,127}$`, at most 64 in total without duplicates; `PORT`, `HOST`, `NODE_ENV` and anything starting `MANYFORGE_` are reserved. The descriptor declares names, never values, and never resources (CPU, memory, disk, lifetime): those are the operator's.
+
+Validation happens while the upload streams. An invalid descriptor fails the commit before the stream ends, so nothing is stored or recorded: `422 runtime_descriptor_invalid` with `details: {field, reason}` (`field` is a path such as `port`, `health.path`, `env.required[2]` or `$` for the whole document; `reason` is a fixed code such as `out-of-range`, `unknown-alias`, `not-in-manifest`, `reserved-name`, `too-large`). No value from the descriptor is echoed. A dynamic artifact is capped at 128 MiB in total (`413 artifact_too_large`, `details.reason: dynamic-artifact-too-large`; static artifacts keep the 256 MiB limit).
+
+A valid dynamic artifact is answered with `runtime: {kind, runtime, entry, healthPath, env: {required, optional}}`, and its validated descriptor is recorded in `artifact_runtimes` (migration 0010, immutable, one row per project and digest). The artifact is the source of truth: a missing row (for example after restoring an older database while the artifact is still in the bucket) is rebuilt by re-parsing the descriptor.
+
+Dynamic artifacts are accepted only in `artifact-hosting` mode (below). In `static-artifact-only` mode an artifact containing a descriptor is refused with `422 dynamic_hosting_disabled`, valid or not, because serving it as static files would publish its server code.
+
+`/.manyforge/*` is never served on a preview or site host, for static artifacts too: it is an empty `404`, not even the artifact's own `404.html`.
+
 ## Modes
 
-`MANYFORGE_MODE=static-artifact-only` is the working mode. `MANYFORGE_MODE=disabled` is ADR 0007's off switch: the process still starts, both gateways keep serving existing previews and published sites, and rollback, release listing, preview deletion and project creation keep working. Anything that accepts new artifacts or new publications, that is artifact upload, preview creation and publish, returns `503 static_mode_disabled` after authentication and authorization (so an unauthenticated caller still gets 401 or 404). The `/auth` configuration routes are not affected by the mode (see [ManyForge Auth configuration](#manyforge-auth-configuration)). Publication pointers, release history and security gates are never reset by switching modes.
+`MANYFORGE_MODE=static-artifact-only` is the working mode. `MANYFORGE_MODE=artifact-hosting` ([ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md)) is accepted by configuration parsing, but **the process refuses to start in it** (`failed to start: MANYFORGE_MODE=artifact-hosting needs the BoxLite hosting runtime ...`) until the hosting runtime is wired into the server: running it as static plus validation would let the static gateways serve a dynamic artifact's server code as files. `MANYFORGE_MODE=disabled` is ADR 0007's off switch: the process still starts, both gateways keep serving existing previews and published sites, and rollback, release listing, preview deletion and project creation keep working. Anything that accepts new artifacts or new publications, that is artifact upload, preview creation and publish, returns `503 static_mode_disabled` after authentication and authorization (so an unauthenticated caller still gets 401 or 404). The `/auth` configuration routes are not affected by the mode (see [ManyForge Auth configuration](#manyforge-auth-configuration)). Publication pointers, release history and security gates are never reset by switching modes.
 
 ## Process and routing
 
@@ -122,7 +150,7 @@ Configuration comes only from environment variables and is validated strictly; u
 
 | Variable | Meaning |
 | --- | --- |
-| `MANYFORGE_MODE` | Required, exactly `static-artifact-only` (the explicit opt-in required by ADR 0007) or `disabled` (see [Modes](#modes)). There is no default. |
+| `MANYFORGE_MODE` | Required, exactly `static-artifact-only` (the explicit opt-in required by ADR 0007), `artifact-hosting` (ADR 0012; does not start yet) or `disabled` (see [Modes](#modes)). There is no default. |
 | `MANYFORGE_DATA_ROOT` | Required. Normalized absolute path of an existing directory owned by the process user with mode `0700`. Holds `manyforge.db` and `store/` (the artifact store). |
 | `MANYFORGE_MANAGEMENT_HOST` | Required. DNS name, no port or IP. |
 | `MANYFORGE_HOST_LAYOUT` | Optional, exactly `nested` (the default) or `flat`. See [Flat host layout](#flat-host-layout). |

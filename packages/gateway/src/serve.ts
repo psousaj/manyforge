@@ -3,7 +3,7 @@
  * per-file integrity checks and the bounded descriptor cache. Each gateway supplies only its own
  * host parsing, access control and `ServePolicy` (cache and robots headers).
  */
-import { ArtifactStoreError, type AnyArtifactStore, type ArtifactDescriptor, type ArtifactEntry, type ArtifactFile } from "@manyforge/artifacts";
+import { ArtifactStoreError, RUNTIME_DIRECTORY, type AnyArtifactStore, type ArtifactDescriptor, type ArtifactEntry, type ArtifactFile } from "@manyforge/artifacts";
 import { resolveEntry, type ServePath } from "./path";
 
 /** The descriptor cache holds at most this many artifacts and this many manifest entries in total. */
@@ -215,7 +215,9 @@ async function serveEntry(
 /**
  * Resolves `path` against the verified manifest only and serves the entry, else the manifest's
  * `404.html` with status 404, else an empty 404. Files on disk the manifest does not list are
- * never served.
+ * never served. `/.manyforge/*` is the platform's directory inside an artifact (the runtime descriptor,
+ * ADR 0012): it is an empty 404 for every artifact, static or dynamic, and not even the artifact's own
+ * `404.html` stands in for it.
  */
 export function serveArtifactPath(
   loaded: LoadedArtifact,
@@ -223,6 +225,7 @@ export function serveArtifactPath(
   request: Request,
   policy: ServePolicy,
 ): Promise<Response> | Response {
+  if (path.segments[0] === RUNTIME_DIRECTORY) return bare(404);
   const entry = resolveEntry(loaded.entries, path);
   if (entry) return serveEntry(loaded, entry, 200, request, policy);
   const notFound = loaded.entries.get("404.html");

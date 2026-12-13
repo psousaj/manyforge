@@ -1,0 +1,169 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { ArtifactRuntimeStore, type ArtifactRuntimeInput } from "./artifact-runtime-store";
+import { MIGRATIONS, migrate } from "./migrations";
+import { openStorage } from "./database";
+
+const DIGEST = "a".repeat(64);
+const IMAGE = "oven/bun@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b";
+
+const input = (over: Partial<ArtifactRuntimeInput> = {}): ArtifactRuntimeInput => ({
+  kind: "astro-ssr",
+  runtime: "bun-1.4.5",
+  imageRef: IMAGE,
+  entry: "server/entry.mjs",
+  port: 3000,
+  health: { path: "/healthz", timeoutSeconds: 30 },
+  env: { required: ["DATABASE_URL"], optional: ["SENTRY_DSN"] },
+  ...over,
+});
+
+function open() {
+  const storage = openStorage(":memory:");
+  storage.sqlite.exec("INSERT INTO projects (id, created_at) VALUES ('p1', 'x'), ('p2', 'x')");
+  return storage;
+}
+
+describe("migration 0010_artifact_runtimes", () => {
+  test("is the last migration, appended after 0009, and the table has the planned columns", () => {
+    expect(MIGRATIONS.at(-1)?.id).toBe("0010_artifact_runtimes");
+    expect(MIGRATIONS.at(-2)?.id).toBe("0009_oauth_hardening");
+    const storage = open();
+    const columns = storage.sqlite
+      .query<{ name: string }, []>("SELECT name FROM pragma_table_info('artifact_runtimes') ORDER BY cid")
+      .all()
+      .map((row) => row.name);
+    expect(columns).toEqual([
+      "project_id",
+      "digest",
+      "kind",
+      "runtime_alias",
+      "image_ref",
+      "entry",
+      "port",
+      "health_path",
+      "health_timeout_s",
+      "env_required",
+      "env_optional",
+      "created_at",
+    ]);
+    const pk = storage.sqlite
+      .query<{ name: string }, []>("SELECT name FROM pragma_table_info('artifact_runtimes') WHERE pk > 0 ORDER BY pk")
+      .all()
+      .map((row) => row.name);
+    expect(pk).toEqual(["project_id", "digest"]);
+    storage.close();
+  });
+
+  test("upgrades a populated 0009 database without touching its data", () => {
+    const sqlite = new Database(":memory:", { strict: true });
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    const before = MIGRATIONS.slice(0, MIGRATIONS.findIndex((m) => m.id === "0010_artifact_runtimes"));
+    expect(before.at(-1)?.id).toBe("0009_oauth_hardening");
+    migrate(sqlite, before);
+    sqlite.exec("INSERT INTO projects (id, created_at) VALUES ('keep-me', '2026-01-01T00:00:00.000Z')");
+    sqlite.exec(
+      "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at) VALUES ('" +
+        "b".repeat(64) + "', 'keep-me', '" + DIGEST + "', 1000, 5000)",
+    );
+    const checksumsBefore = sqlite.query("SELECT id, checksum FROM schema_migrations ORDER BY id").all();
+
+    migrate(sqlite); // the full list, as the server does on start
+
+    expect(sqlite.query("SELECT id, checksum FROM schema_migrations ORDER BY id").all().slice(0, checksumsBefore.length)).toEqual(checksumsBefore);
+    expect(sqlite.query("SELECT id FROM projects").all()).toEqual([{ id: "keep-me" }]);
+    expect(sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM previews").get()?.n).toBe(1);
+    expect(sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM artifact_runtimes").get()?.n).toBe(0);
+    sqlite.close();
+  });
+});
+
+describe("ArtifactRuntimeStore", () => {
+  test("records a descriptor and reads it back, keyed by project and digest", () => {
+    const storage = open();
+    const store = new ArtifactRuntimeStore(storage.db, { clock: () => 1234 });
+    expect(store.get("p1", DIGEST)).toBeUndefined();
+    const recorded = store.record("p1", DIGEST, input());
+    expect(recorded).toEqual({
+      projectId: "p1",
+      digest: DIGEST,
+      createdAt: 1234,
+      ...input(),
+    });
+    expect(store.get("p1", DIGEST)).toEqual(recorded);
+    expect(store.get("p2", DIGEST)).toBeUndefined(); // another project's identical digest is a different key
+    storage.close();
+  });
+
+  test("recording again returns the first row unchanged (the row is immutable)", () => {
+    const storage = open();
+    let now = 1;
+    const store = new ArtifactRuntimeStore(storage.db, { clock: () => now++ });
+    const first = store.record("p1", DIGEST, input());
+    const second = store.record("p1", DIGEST, input({ port: 8080, entry: "other.mjs" }));
+    expect(second).toEqual(first);
+    expect(storage.sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM artifact_runtimes").get()?.n).toBe(1);
+    storage.close();
+  });
+
+  test("the same digest in two projects is two rows", () => {
+    const storage = open();
+    const store = new ArtifactRuntimeStore(storage.db);
+    store.record("p1", DIGEST, input());
+    store.record("p2", DIGEST, input({ kind: "elysia" }));
+    expect(store.get("p1", DIGEST)?.kind).toBe("astro-ssr");
+    expect(store.get("p2", DIGEST)?.kind).toBe("elysia");
+    storage.close();
+  });
+
+  test("rejects malformed keys and an unknown project", () => {
+    const storage = open();
+    const store = new ArtifactRuntimeStore(storage.db);
+    expect(() => store.record("../x", DIGEST, input())).toThrow(RangeError);
+    expect(() => store.record("p1", "ABC", input())).toThrow(RangeError);
+    expect(store.get("../x", DIGEST)).toBeUndefined();
+    expect(store.get("p1", "short")).toBeUndefined();
+    expect(() => store.record("ghost", DIGEST, input())).toThrow(); // foreign key
+    storage.close();
+  });
+
+  test("the database refuses to update, delete or replace a row", () => {
+    const storage = open();
+    const store = new ArtifactRuntimeStore(storage.db);
+    store.record("p1", DIGEST, input());
+    const { sqlite } = storage;
+    expect(() => sqlite.exec("UPDATE artifact_runtimes SET port = 4000")).toThrow(/immutable/);
+    expect(() => sqlite.exec("UPDATE artifact_runtimes SET created_at = 0")).toThrow(/immutable/);
+    expect(() => sqlite.exec("DELETE FROM artifact_runtimes")).toThrow(/immutable/);
+    expect(() =>
+      sqlite.exec(
+        `INSERT OR REPLACE INTO artifact_runtimes (project_id, digest, kind, runtime_alias, image_ref, entry, port, health_path, health_timeout_s, env_required, env_optional, created_at)
+         VALUES ('p1', '${DIGEST}', 'elysia', 'bun-1.4.5', 'i', 'e.js', 3000, '/', 30, '[]', '[]', 1)`,
+      ),
+    ).toThrow(/immutable/);
+    expect(store.get("p1", DIGEST)?.kind).toBe("astro-ssr");
+    storage.close();
+  });
+
+  test("the table's CHECK constraints reject values the descriptor can never hold", () => {
+    const storage = open();
+    const insert = (over: Record<string, string>) => {
+      const row = {
+        project_id: "'p1'", digest: `'${DIGEST}'`, kind: "'elysia'", runtime_alias: "'bun-1.4.5'", image_ref: "'i'", entry: "'e.js'",
+        port: "3000", health_path: "'/'", health_timeout_s: "30", env_required: "'[]'", env_optional: "'[]'", created_at: "1", ...over,
+      };
+      storage.sqlite.exec(`INSERT INTO artifact_runtimes (${Object.keys(row).join(",")}) VALUES (${Object.values(row).join(",")})`);
+    };
+    expect(() => insert({ kind: "'nextjs'" })).toThrow();
+    expect(() => insert({ port: "80" })).toThrow();
+    expect(() => insert({ port: "70000" })).toThrow();
+    expect(() => insert({ health_path: "'x'" })).toThrow();
+    expect(() => insert({ health_timeout_s: "4" })).toThrow();
+    expect(() => insert({ health_timeout_s: "121" })).toThrow();
+    expect(() => insert({ env_required: "'{}'" })).toThrow();
+    expect(() => insert({ env_optional: "'not json'" })).toThrow();
+    expect(() => insert({ digest: "'XYZ'" })).toThrow();
+    expect(() => insert({})).not.toThrow();
+    storage.close();
+  });
+});

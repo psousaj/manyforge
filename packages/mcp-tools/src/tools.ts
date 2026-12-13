@@ -7,6 +7,7 @@
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ManyForgeApiError, ManyForgeClientError, type ManyForgeClient } from "@manyforge/sdk";
+import { RUNTIME_SUMMARY } from "./runtime-summary";
 import { confineDirectory, UploadRootError, type LocalUploads } from "./uploads";
 import { z } from "zod";
 
@@ -172,6 +173,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
     created: z.boolean().describe("false when the identical artifact already existed"),
     fileCount: z.number().int(),
     totalBytes: z.number().int(),
+    runtime: RUNTIME_SUMMARY,
   };
 
   return [

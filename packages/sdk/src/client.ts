@@ -39,7 +39,22 @@ export const DEFAULT_AUTH_ENABLE_TIMEOUT_MS = 45_000;
 export type RequestOptions = { readonly signal?: AbortSignal };
 
 export type CreatedProject = { id: string; token: string; createdAt: string; siteUrl: string | null };
-export type UploadedArtifact = { digest: string; created: boolean; fileCount: number; totalBytes: number };
+/** What the server understood of a dynamic artifact's `.manyforge/runtime.json` (ADR 0012). */
+export type ArtifactRuntimeSummary = {
+  kind: "astro-ssr" | "elysia";
+  runtime: string;
+  entry: string;
+  healthPath: string;
+  env: { required: string[]; optional: string[] };
+};
+/** `runtime` is `null` for a static artifact (and from a server that predates dynamic artifacts). */
+export type UploadedArtifact = {
+  digest: string;
+  created: boolean;
+  fileCount: number;
+  totalBytes: number;
+  runtime: ArtifactRuntimeSummary | null;
+};
 export type CreatedPreview = { previewId: string; digest: string; url: string; accessUrl: string; expiresAt: string };
 export type ReleaseChange = { digest: string; seq: number; changed: boolean; at: string; siteUrl: string | null };
 export type ReleaseHistoryEntry = {
@@ -156,6 +171,23 @@ const nullableStr = (o: Rec, k: string): string | null =>
   o[k] === null ? null : typeof o[k] === "string" ? (o[k] as string) : invalidResponse(k);
 const int = (o: Rec, k: string): number => (Number.isSafeInteger(o[k]) ? (o[k] as number) : invalidResponse(k));
 const bool = (o: Rec, k: string): boolean => (typeof o[k] === "boolean" ? (o[k] as boolean) : invalidResponse(k));
+const strings = (v: unknown, what: string): string[] =>
+  Array.isArray(v) && v.every((item) => typeof item === "string") ? (v as string[]) : invalidResponse(what);
+
+function runtimeSummary(value: unknown): ArtifactRuntimeSummary | null {
+  if (value === undefined || value === null) return null;
+  const o = rec(value, "runtime");
+  const kind = str(o, "kind");
+  if (kind !== "astro-ssr" && kind !== "elysia") return invalidResponse("runtime.kind");
+  const env = rec(o.env, "runtime.env");
+  return {
+    kind,
+    runtime: str(o, "runtime"),
+    entry: str(o, "entry"),
+    healthPath: str(o, "healthPath"),
+    env: { required: strings(env.required, "runtime.env.required"), optional: strings(env.optional, "runtime.env.optional") },
+  };
+}
 
 async function readBounded(response: Response): Promise<string> {
   const declared = Number(response.headers.get("content-length"));
@@ -294,6 +326,7 @@ export function createClient(options: ClientOptions) {
       created: bool(result, "created"),
       fileCount: int(result, "fileCount"),
       totalBytes: int(result, "totalBytes"),
+      runtime: runtimeSummary(result.runtime),
     };
     if (uploaded.digest !== manifest.digest) invalidResponse("artifact digest differs from the local manifest");
     return uploaded;

@@ -1,0 +1,356 @@
+/**
+ * The runtime descriptor of a dynamic artifact (ADR 0012) and the built-in runtime catalog.
+ *
+ * A dynamic artifact is an ordinary artifact (manifest v1, same digest algorithm) that contains one
+ * extra file, `.manyforge/runtime.json`, saying how its server code is started. Because the descriptor
+ * is a manifest entry the digest covers it: the same digest always means the same runtime configuration.
+ *
+ * Everything here is pure (no filesystem, process or network) and every input is untrusted tenant
+ * data. Errors carry a field path and a fixed reason code and never echo a tenant-supplied value.
+ * Resources (CPU, memory, disk, lifetime) are deliberately not part of the descriptor: the tenant
+ * declares what the program needs to run, the operator decides what it may consume.
+ *
+ * Why this module lives in `@manyforge/artifacts`: the descriptor is a property of the artifact format,
+ * and both consumers (the server validating an upload, the future hosting package starting the workload)
+ * already depend on this package, which depends on nothing. The sandbox adapter (`boxlite-runtime`) does
+ * not, on purpose: it knows images, not tenants. The catalog is therefore defined once, here, and the
+ * hosting package hands the resolved `imageRef` to the adapter.
+ */
+import type { ArtifactEntry, ArtifactManifest } from "./manifest";
+import type { ArtifactFileInput } from "./store-common";
+import type { AnyArtifactStore } from "./types";
+
+/** Where the descriptor lives inside an artifact. The `.manyforge/` directory is never served. */
+export const RUNTIME_DESCRIPTOR_PATH = ".manyforge/runtime.json";
+export const RUNTIME_DIRECTORY = ".manyforge";
+export const RUNTIME_DESCRIPTOR_MAX_BYTES = 16 * 1024;
+/** Total size cap of a dynamic artifact (a static one keeps the admission limit of the store). */
+export const DYNAMIC_ARTIFACT_MAX_BYTES = 128 * 1024 * 1024;
+
+export const RUNTIME_KINDS = ["astro-ssr", "elysia"] as const;
+export type RuntimeKind = (typeof RUNTIME_KINDS)[number];
+
+export type RuntimeCatalogEntry = {
+  /** Immutable image reference by digest; never a tag. */
+  readonly image: string;
+};
+
+/**
+ * Runtime aliases a descriptor may name. An alias is immutable: its image never changes (a new Bun
+ * version is a new alias and a ManyForge release). `bun-1.4.5` is `oven/bun:1.4.5-alpine`, resolved on
+ * 2026-12-13 and the image the BoxLite integration suite validates (`DEFAULT_IMAGE` in
+ * `packages/boxlite-runtime/src/integration/support.ts`); change both together.
+ */
+export const RUNTIME_CATALOG: Readonly<Record<string, RuntimeCatalogEntry>> = Object.freeze({
+  "bun-1.4.5": Object.freeze({
+    image: "oven/bun@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b",
+  }),
+});
+
+export const DEFAULT_RUNTIME_PORT = 3000;
+export const DEFAULT_HEALTH_TIMEOUT_SECONDS = 30;
+export const MAX_ENV_NAMES = 64;
+
+const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
+const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set(["PORT", "HOST", "NODE_ENV"]);
+const RESERVED_ENV_PREFIX = "MANYFORGE_";
+const ENTRY_EXTENSION = /\.(?:js|mjs|cjs)$/;
+const HEALTH_PATH_MAX_BYTES = 256;
+
+export type RuntimeDescriptorReason =
+  | "too-large"
+  | "dynamic-artifact-too-large"
+  | "not-utf8"
+  | "not-json"
+  | "not-an-object"
+  | "unknown-key"
+  | "missing"
+  | "invalid"
+  | "unsupported"
+  | "unknown-alias"
+  | "not-in-manifest"
+  | "reserved-path"
+  | "out-of-range"
+  | "too-long"
+  | "too-many"
+  | "invalid-name"
+  | "reserved-name"
+  | "duplicate-name";
+
+/**
+ * `field` locates the problem (`"$"` is the whole document, `env.required[2]` an array element);
+ * `reason` is a fixed code. The message is built from those two and nothing the tenant wrote.
+ */
+export class RuntimeDescriptorError extends Error {
+  override readonly name = "RuntimeDescriptorError";
+  readonly field: string;
+  readonly reason: RuntimeDescriptorReason;
+  constructor(field: string, reason: RuntimeDescriptorReason) {
+    super(`runtime descriptor is not valid: ${field} (${reason})`);
+    this.field = field;
+    this.reason = reason;
+  }
+}
+
+function fail(field: string, reason: RuntimeDescriptorReason): never {
+  throw new RuntimeDescriptorError(field, reason);
+}
+
+/** The validated, normalized descriptor, with the catalog image resolved at validation time. */
+export interface RuntimeDescriptor {
+  readonly kind: RuntimeKind;
+  readonly runtime: string;
+  /** The catalog's immutable image for `runtime`, recorded so a later catalog change cannot alter it. */
+  readonly imageRef: string;
+  readonly entry: string;
+  readonly port: number;
+  readonly health: { readonly path: string; readonly timeoutSeconds: number };
+  readonly env: { readonly required: readonly string[]; readonly optional: readonly string[] };
+}
+
+type JsonRecord = Record<string, unknown>;
+
+function plainObject(value: unknown): JsonRecord | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null ? (value as JsonRecord) : undefined;
+}
+
+/** Throws unless every own key is in `allowed`. The offending key's name is never reported. */
+function onlyKeys(record: JsonRecord, allowed: readonly string[], field: string): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) fail(field, "unknown-key");
+  }
+}
+
+function integer(value: unknown, field: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) fail(field, "invalid");
+  if (value < min || value > max) fail(field, "out-of-range");
+  return value;
+}
+
+function healthPath(value: unknown): string {
+  const field = "health.path";
+  if (typeof value !== "string") fail(field, "invalid");
+  if (value.length > HEALTH_PATH_MAX_BYTES) fail(field, "too-long"); // bytes >= UTF-16 units
+  // Origin-form: one leading `/` (not `//`), printable ASCII only, no query, fragment, backslash or
+  // dot-dot segment. Bytes equal characters from here on.
+  if (!/^\/[\x21-\x7e]*$/.test(value) || value.startsWith("//") || /[?#\\]/.test(value)) fail(field, "invalid");
+  if (value.split("/").includes("..")) fail(field, "invalid");
+  return value;
+}
+
+function envNames(value: unknown, field: "env.required" | "env.optional", seen: Set<string>): readonly string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail(field, "invalid");
+  const names: string[] = [];
+  value.forEach((name: unknown, index) => {
+    const where = `${field}[${index}]`;
+    if (typeof name !== "string" || !ENV_NAME.test(name)) fail(where, "invalid-name");
+    if (RESERVED_ENV_NAMES.has(name) || name.startsWith(RESERVED_ENV_PREFIX)) fail(where, "reserved-name");
+    if (seen.has(name)) fail(where, "duplicate-name");
+    seen.add(name);
+    names.push(name);
+  });
+  return names;
+}
+
+function hasEntry(manifest: Pick<ArtifactManifest, "entries">, path: string): boolean {
+  return manifest.entries.some((entry) => entry.path === path);
+}
+
+/** True when the artifact carries a runtime descriptor, that is, when it is a dynamic artifact. */
+export function hasRuntimeDescriptor(manifest: Pick<ArtifactManifest, "entries">): boolean {
+  return hasEntry(manifest, RUNTIME_DESCRIPTOR_PATH);
+}
+
+/**
+ * Parses and validates the bytes of `.manyforge/runtime.json` against `manifest` (the entry must be one
+ * of its files). Throws {@link RuntimeDescriptorError}; nothing else.
+ */
+export function parseRuntimeDescriptor(bytes: Uint8Array, manifest: Pick<ArtifactManifest, "entries">): RuntimeDescriptor {
+  if (bytes.byteLength > RUNTIME_DESCRIPTOR_MAX_BYTES) fail("$", "too-large");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return fail("$", "not-utf8");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return fail("$", "not-json");
+  }
+  const root = plainObject(parsed);
+  if (root === undefined) return fail("$", "not-an-object");
+  onlyKeys(root, ["schema", "kind", "runtime", "entry", "port", "health", "env"], "$");
+
+  const own = (record: JsonRecord, key: string): unknown => (Object.hasOwn(record, key) ? record[key] : undefined);
+
+  const schema = own(root, "schema");
+  if (schema === undefined) fail("schema", "missing");
+  if (schema !== 1) fail("schema", "unsupported");
+
+  const kind = own(root, "kind");
+  if (kind === undefined) fail("kind", "missing");
+  if (typeof kind !== "string" || !(RUNTIME_KINDS as readonly string[]).includes(kind)) fail("kind", "unsupported");
+
+  const alias = own(root, "runtime");
+  if (alias === undefined) fail("runtime", "missing");
+  if (typeof alias !== "string" || !Object.hasOwn(RUNTIME_CATALOG, alias)) fail("runtime", "unknown-alias");
+  const catalogEntry = RUNTIME_CATALOG[alias] as RuntimeCatalogEntry;
+
+  const entry = own(root, "entry");
+  if (entry === undefined) fail("entry", "missing");
+  if (typeof entry !== "string") fail("entry", "invalid");
+  if (entry === RUNTIME_DIRECTORY || entry.startsWith(`${RUNTIME_DIRECTORY}/`)) fail("entry", "reserved-path");
+  // Membership in the manifest is what rules out traversal, absolute and dot segments: a manifest path
+  // is already canonical.
+  if (!hasEntry(manifest, entry)) fail("entry", "not-in-manifest");
+  if (!ENTRY_EXTENSION.test(entry)) fail("entry", "invalid");
+
+  const rawPort = own(root, "port");
+  const port = rawPort === undefined ? DEFAULT_RUNTIME_PORT : integer(rawPort, "port", 1024, 65535);
+
+  const rawHealth = own(root, "health");
+  if (rawHealth === undefined) fail("health", "missing");
+  const health = plainObject(rawHealth);
+  if (health === undefined) return fail("health", "invalid");
+  onlyKeys(health, ["path", "timeoutSeconds"], "health");
+  const rawPath = own(health, "path");
+  if (rawPath === undefined) fail("health.path", "missing");
+  const path = healthPath(rawPath);
+  const rawTimeout = own(health, "timeoutSeconds");
+  const timeoutSeconds =
+    rawTimeout === undefined ? DEFAULT_HEALTH_TIMEOUT_SECONDS : integer(rawTimeout, "health.timeoutSeconds", 5, 120);
+
+  const rawEnv = own(root, "env");
+  let required: readonly string[] = [];
+  let optional: readonly string[] = [];
+  if (rawEnv !== undefined) {
+    const env = plainObject(rawEnv);
+    if (env === undefined) return fail("env", "invalid");
+    onlyKeys(env, ["required", "optional"], "env");
+    const count = (list: unknown) => (Array.isArray(list) ? list.length : 0);
+    if (count(own(env, "required")) + count(own(env, "optional")) > MAX_ENV_NAMES) fail("env", "too-many");
+    const seen = new Set<string>();
+    required = envNames(own(env, "required"), "env.required", seen);
+    optional = envNames(own(env, "optional"), "env.optional", seen);
+  }
+
+  return Object.freeze({
+    kind: kind as RuntimeKind,
+    runtime: alias,
+    imageRef: catalogEntry.image,
+    entry,
+    port,
+    health: Object.freeze({ path, timeoutSeconds }),
+    env: Object.freeze({ required: Object.freeze([...required]), optional: Object.freeze([...optional]) }),
+  });
+}
+
+export interface RuntimeDescriptorGuard {
+  /** The same files, with the descriptor validated as it streams. Pass this to `store.commit`. */
+  readonly files: AsyncIterable<ArtifactFileInput>;
+  /** The validated descriptor once the descriptor file has been consumed; `undefined` for a static artifact. */
+  readonly descriptor: () => RuntimeDescriptor | undefined;
+}
+
+/**
+ * Wraps the file input of an upload so that an invalid descriptor fails the commit before the input ends
+ * and therefore before anything is published. Cheap checks that need only the manifest (descriptor size,
+ * the 128 MiB cap of a dynamic artifact) throw here, before a byte is read. A static artifact (no
+ * descriptor entry) passes through unchanged. Throws {@link RuntimeDescriptorError}.
+ */
+export function guardRuntimeDescriptor(
+  manifest: ArtifactManifest,
+  files: Iterable<ArtifactFileInput> | AsyncIterable<ArtifactFileInput>,
+): RuntimeDescriptorGuard {
+  const entry: ArtifactEntry | undefined = manifest.entries.find((candidate) => candidate.path === RUNTIME_DESCRIPTOR_PATH);
+  let validated: RuntimeDescriptor | undefined;
+  if (entry === undefined) {
+    return { files: passthrough(files), descriptor: () => undefined };
+  }
+  if (entry.size > RUNTIME_DESCRIPTOR_MAX_BYTES) fail("$", "too-large");
+  if (manifest.totalBytes > DYNAMIC_ARTIFACT_MAX_BYTES) fail("$", "dynamic-artifact-too-large");
+
+  async function* guarded(): AsyncGenerator<ArtifactFileInput> {
+    for await (const file of files) {
+      if (file.path !== RUNTIME_DESCRIPTOR_PATH) {
+        yield file;
+        continue;
+      }
+      const source = file.chunks;
+      async function* inspect(): AsyncGenerator<Uint8Array> {
+        const collected: Uint8Array[] = [];
+        let length = 0;
+        for await (const chunk of source) {
+          length += chunk.byteLength;
+          if (length > RUNTIME_DESCRIPTOR_MAX_BYTES) fail("$", "too-large");
+          collected.push(chunk);
+          yield chunk;
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of collected) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        // Throwing here, at the end of this file's chunks, aborts the commit while later files are
+        // still unread. Content the store later finds differs from the manifest is its error to report.
+        validated = parseRuntimeDescriptor(bytes, manifest);
+      }
+      yield { path: file.path, chunks: inspect() };
+    }
+  }
+  return { files: guarded(), descriptor: () => validated };
+}
+
+async function* passthrough(
+  files: Iterable<ArtifactFileInput> | AsyncIterable<ArtifactFileInput>,
+): AsyncGenerator<ArtifactFileInput> {
+  yield* files;
+}
+
+/**
+ * Re-parses the descriptor of a stored artifact: `undefined` for an unknown or static artifact. Throws
+ * {@link RuntimeDescriptorError} if the stored descriptor is no longer valid (for example the catalog
+ * dropped its alias) and the store's own errors if the artifact cannot be read.
+ */
+export async function readRuntimeDescriptor(
+  artifacts: Pick<AnyArtifactStore, "lookup" | "open">,
+  projectId: string,
+  digest: string,
+): Promise<RuntimeDescriptor | undefined> {
+  const artifact = await artifacts.lookup(projectId, digest);
+  if (artifact === undefined) return undefined;
+  const entry = artifact.manifest.entries.find((candidate) => candidate.path === RUNTIME_DESCRIPTOR_PATH);
+  if (entry === undefined) return undefined;
+  if (entry.size > RUNTIME_DESCRIPTOR_MAX_BYTES) fail("$", "too-large");
+  const file = await artifacts.open(artifact, entry);
+  const bytes = new Uint8Array(await (await file.body()).arrayBuffer());
+  return parseRuntimeDescriptor(bytes, artifact.manifest);
+}
+
+/**
+ * The derived runtime row of `(projectId, digest)`, rebuilt from the artifact when it is missing (for
+ * example after restoring the database while the artifact is still in the bucket). The artifact, not the
+ * row, is the source of truth. `undefined` when the artifact is unknown or static.
+ */
+export async function ensureArtifactRuntime<R extends RuntimeDescriptor>(
+  deps: {
+    readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
+    readonly runtimes: {
+      get(projectId: string, digest: string): R | undefined;
+      record(projectId: string, digest: string, descriptor: RuntimeDescriptor): R;
+    };
+  },
+  projectId: string,
+  digest: string,
+): Promise<R | undefined> {
+  const existing = deps.runtimes.get(projectId, digest);
+  if (existing !== undefined) return existing;
+  const descriptor = await readRuntimeDescriptor(deps.artifacts, projectId, digest);
+  return descriptor === undefined ? undefined : deps.runtimes.record(projectId, digest, descriptor);
+}

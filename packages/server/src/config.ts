@@ -20,7 +20,13 @@ export const STATIC_MODE = "static-artifact-only";
  * and anything that accepts new artifacts or new publications answers `503 static_mode_disabled`.
  */
 export const DISABLED_MODE = "disabled";
-export type ServerMode = typeof STATIC_MODE | typeof DISABLED_MODE;
+/**
+ * ADR 0012: static and dynamic pre-built artifacts; dynamic code runs only in BoxLite microVMs. The value is
+ * accepted by `loadConfig` so the variables of the hosting runtime can be added to it; `startServer` refuses it
+ * until that runtime is wired (see `assertHostingRuntimeAvailable`).
+ */
+export const ARTIFACT_HOSTING_MODE = "artifact-hosting";
+export type ServerMode = typeof STATIC_MODE | typeof DISABLED_MODE | typeof ARTIFACT_HOSTING_MODE;
 export const DEFAULT_LISTEN_ADDRESS = "127.0.0.1";
 
 /** Certificate authority the generated Caddy configuration asks (ADR 0004). */
@@ -476,8 +482,10 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
   }
 
   const mode = need("MANYFORGE_MODE");
-  if (mode !== undefined && mode !== STATIC_MODE && mode !== DISABLED_MODE) {
-    problems.push(`MANYFORGE_MODE must be exactly "${STATIC_MODE}" (explicit opt-in, ADR 0007) or "${DISABLED_MODE}"`);
+  if (mode !== undefined && mode !== STATIC_MODE && mode !== DISABLED_MODE && mode !== ARTIFACT_HOSTING_MODE) {
+    problems.push(
+      `MANYFORGE_MODE must be exactly "${STATIC_MODE}" (explicit opt-in, ADR 0007), "${ARTIFACT_HOSTING_MODE}" (ADR 0012) or "${DISABLED_MODE}"`,
+    );
   }
 
   const dataRoot = need("MANYFORGE_DATA_ROOT");

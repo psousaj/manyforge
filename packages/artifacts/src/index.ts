@@ -33,6 +33,28 @@ export {
   type EncodedUpload,
 } from "./upload-format";
 export {
+  DEFAULT_HEALTH_TIMEOUT_SECONDS,
+  DEFAULT_RUNTIME_PORT,
+  DYNAMIC_ARTIFACT_MAX_BYTES,
+  MAX_ENV_NAMES,
+  RUNTIME_CATALOG,
+  RUNTIME_DESCRIPTOR_MAX_BYTES,
+  RUNTIME_DESCRIPTOR_PATH,
+  RUNTIME_DIRECTORY,
+  RUNTIME_KINDS,
+  RuntimeDescriptorError,
+  ensureArtifactRuntime,
+  guardRuntimeDescriptor,
+  hasRuntimeDescriptor,
+  parseRuntimeDescriptor,
+  readRuntimeDescriptor,
+  type RuntimeCatalogEntry,
+  type RuntimeDescriptor,
+  type RuntimeDescriptorGuard,
+  type RuntimeDescriptorReason,
+  type RuntimeKind,
+} from "./runtime-descriptor";
+export {
   BlobBackendError,
   S3BlobBackend,
   type BlobBackend,

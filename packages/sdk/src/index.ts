@@ -19,6 +19,7 @@ export {
   type ReleaseHistoryEntry,
   type ReleaseList,
   type RequestOptions,
+  type ArtifactRuntimeSummary,
   type UploadedArtifact,
 } from "./client";
 export { ManyForgeApiError, ManyForgeClientError, ManyForgeError, type ClientErrorCode } from "./errors";

@@ -22,9 +22,13 @@
 import {
   ArtifactManifestError,
   ArtifactStoreError,
+  RuntimeDescriptorError,
+  guardRuntimeDescriptor,
+  hasRuntimeDescriptor,
   parseArtifactManifest,
   type ArtifactLimits,
   type AnyArtifactStore,
+  type RuntimeDescriptor,
 } from "@manyforge/artifacts";
 import {
   providerSecretColumn,
@@ -37,6 +41,7 @@ import {
   AUTH_PROVIDERS,
   MAX_HISTORY_LIMIT,
   MAX_PREVIEW_TTL_MS,
+  type ArtifactRuntimeStore,
   type AuthProvider,
   type DeploymentStore,
   type OAuthStore,
@@ -101,6 +106,8 @@ export type ManagementDeps = {
   readonly previews: Pick<PreviewStore, "create" | "deleteForProject">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
   readonly artifacts: Pick<AnyArtifactStore, "commit" | "lookup">;
+  /** The validated runtime descriptors of dynamic artifacts (ADR 0012), recorded when an artifact is accepted. */
+  readonly runtimes: Pick<ArtifactRuntimeStore, "record">;
   /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
   readonly unlockLogin: () => void;
   /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
@@ -279,6 +286,17 @@ function uploadError(error: unknown, signal: AbortSignal): unknown {
   if (error instanceof TrailingBytesError) {
     return new ApiError(400, "trailing_bytes", "the body has bytes beyond the declared content");
   }
+  if (error instanceof RuntimeDescriptorError) {
+    // The field path and a fixed reason code only: nothing the tenant wrote comes back.
+    if (error.reason === "dynamic-artifact-too-large") {
+      return new ApiError(413, "artifact_too_large", "the artifact exceeds an admission limit", {
+        details: { reason: error.reason },
+      });
+    }
+    return new ApiError(422, "runtime_descriptor_invalid", "the runtime descriptor is not valid", {
+      details: { field: error.field, reason: error.reason },
+    });
+  }
   if (error instanceof ArtifactManifestError) {
     const tooLarge = ["too-many-entries", "file-too-large", "total-too-large", "path-too-long"].includes(error.code);
     return tooLarge
@@ -300,8 +318,28 @@ function uploadError(error: unknown, signal: AbortSignal): unknown {
   return error;
 }
 
+/** What an upload answers about a dynamic artifact's runtime; `null` for a static artifact. */
+export type RuntimeSummary = {
+  readonly kind: RuntimeDescriptor["kind"];
+  readonly runtime: string;
+  readonly entry: string;
+  readonly healthPath: string;
+  readonly env: { readonly required: readonly string[]; readonly optional: readonly string[] };
+};
+
+function runtimeSummary(descriptor: RuntimeDescriptor | undefined): RuntimeSummary | null {
+  if (descriptor === undefined) return null;
+  return {
+    kind: descriptor.kind,
+    runtime: descriptor.runtime,
+    entry: descriptor.entry,
+    healthPath: descriptor.health.path,
+    env: { required: [...descriptor.env.required], optional: [...descriptor.env.optional] },
+  };
+}
+
 export function createManagementApp(deps: ManagementDeps) {
-  const { projects, tokens, previews, releases, artifacts, limits } = deps;
+  const { projects, tokens, previews, releases, artifacts, limits, runtimes } = deps;
   const manifestCap = maxManifestBytes(limits);
   const bodyCap = maxUploadBodyBytes(limits);
   const uploadsByProject = new Map<string, number>();
@@ -477,17 +515,28 @@ export function createManagementApp(deps: ManagementDeps) {
       if (contentLength !== UPLOAD_HEADER_BYTES + manifestLength + manifest.totalBytes) {
         throw new ApiError(400, "length_mismatch", "Content-Length does not match the declared content");
       }
-      const result = await artifacts.commit({
-        projectId,
-        manifest: raw,
-        files: framedFiles(body, manifest.entries),
-        signal,
-      });
+      // A dynamic artifact carries `.manyforge/runtime.json` (ADR 0012). Where dynamic hosting is off, it is
+      // refused outright: serving it as static files would publish the server bundle. Where it is on, the
+      // descriptor is validated while the files stream, so an invalid one fails the commit before it ends.
+      if (hasRuntimeDescriptor(manifest) && deps.mode !== "artifact-hosting") {
+        throw new ApiError(
+          422,
+          "dynamic_hosting_disabled",
+          "dynamic artifacts are not accepted in this mode; upload a compiled static artifact",
+        );
+      }
+      const guard = guardRuntimeDescriptor(manifest, framedFiles(body, manifest.entries));
+      const result = await artifacts.commit({ projectId, manifest: raw, files: guard.files, signal });
+      // Recorded after the commit, also for an artifact that already existed: the row is derived data and
+      // this repairs a missing one. The row is immutable, so repeating it is harmless.
+      const descriptor = guard.descriptor();
+      if (descriptor !== undefined) runtimes.record(projectId, result.artifact.digest, descriptor);
       return json(result.created ? 201 : 200, {
         digest: result.artifact.digest,
         created: result.created,
         fileCount: manifest.entries.length,
         totalBytes: manifest.totalBytes,
+        runtime: runtimeSummary(descriptor),
       });
     } catch (error) {
       throw uploadError(error, signal);

@@ -842,6 +842,54 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0010_artifact_runtimes",
+    // Appended (0000-0009 are untouched). The validated runtime descriptor of a dynamic artifact
+    // (ADR 0012), one row per (project, artifact digest). It is derived data: the artifact's own
+    // .manyforge/runtime.json is the source of truth and a missing row is rebuilt from it. The row is
+    // immutable (an artifact never changes) and is never replaced or deleted; image_ref records the
+    // catalog image the alias meant when the artifact was accepted.
+    sql: `
+CREATE TABLE artifact_runtimes (
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  kind TEXT NOT NULL CHECK (kind IN ('astro-ssr', 'elysia')),
+  runtime_alias TEXT NOT NULL CHECK (length(runtime_alias) BETWEEN 1 AND 64),
+  image_ref TEXT NOT NULL CHECK (length(image_ref) BETWEEN 1 AND 512),
+  entry TEXT NOT NULL CHECK (length(entry) BETWEEN 1 AND 512),
+  port INTEGER NOT NULL CHECK (port BETWEEN 1024 AND 65535),
+  health_path TEXT NOT NULL CHECK (length(health_path) BETWEEN 1 AND 256 AND substr(health_path, 1, 1) = '/'),
+  health_timeout_s INTEGER NOT NULL CHECK (health_timeout_s BETWEEN 5 AND 120),
+  env_required TEXT NOT NULL CHECK (
+    json_valid(env_required) AND json_type(env_required) = 'array' AND json_array_length(env_required) <= 64
+  ),
+  env_optional TEXT NOT NULL CHECK (
+    json_valid(env_optional) AND json_type(env_optional) = 'array' AND json_array_length(env_optional) <= 64
+  ),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  PRIMARY KEY (project_id, digest)
+) STRICT;
+
+CREATE TRIGGER artifact_runtimes_no_replace
+BEFORE INSERT ON artifact_runtimes
+WHEN EXISTS (SELECT 1 FROM artifact_runtimes WHERE project_id = NEW.project_id AND digest = NEW.digest)
+BEGIN
+  SELECT RAISE(ABORT, 'artifact_runtimes rows are immutable and never replaced');
+END;
+
+CREATE TRIGGER artifact_runtimes_no_update
+BEFORE UPDATE ON artifact_runtimes
+BEGIN
+  SELECT RAISE(ABORT, 'artifact_runtimes rows are immutable');
+END;
+
+CREATE TRIGGER artifact_runtimes_no_delete
+BEFORE DELETE ON artifact_runtimes
+BEGIN
+  SELECT RAISE(ABORT, 'artifact_runtimes rows are immutable and never deleted');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

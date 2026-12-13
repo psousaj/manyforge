@@ -140,6 +140,33 @@ export const previews = sqliteTable("previews", {
   deletedAt: integer("deleted_at"),
 });
 
+export const ARTIFACT_RUNTIME_KINDS = ["astro-ssr", "elysia"] as const;
+
+/**
+ * Validated runtime descriptor of a dynamic artifact (ADR 0012; migration 0010). Derived from the artifact's
+ * `.manyforge/runtime.json`, immutable, one row per (project, digest). Env names are JSON arrays of strings.
+ */
+export const artifactRuntimes = sqliteTable(
+  "artifact_runtimes",
+  {
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
+    digest: text("digest").notNull(),
+    kind: text("kind", { enum: ARTIFACT_RUNTIME_KINDS }).notNull(),
+    runtimeAlias: text("runtime_alias").notNull(),
+    imageRef: text("image_ref").notNull(),
+    entry: text("entry").notNull(),
+    port: integer("port").notNull(),
+    healthPath: text("health_path").notNull(),
+    healthTimeoutS: integer("health_timeout_s").notNull(),
+    envRequired: text("env_required").notNull(),
+    envOptional: text("env_optional").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.digest] })],
+);
+
 export const TOKEN_SCOPES = ["admin", "project"] as const;
 
 /** SHA-256 of a bearer secret -> scope. The plaintext secret is never stored. Times are epoch milliseconds. */

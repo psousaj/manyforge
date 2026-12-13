@@ -488,7 +488,7 @@ export class UploadStaging {
         (entry) => Bun.file(join(session.dir, String(byPath.get(entry.path)))).stream() as AsyncIterable<Uint8Array>,
         this.#options.limits,
       );
-      const result = { status: "committed" as const, projectId: session.projectId, digest: uploaded.digest, created: uploaded.created, fileCount: uploaded.fileCount, totalBytes: uploaded.totalBytes };
+      const result = { status: "committed" as const, projectId: session.projectId, digest: uploaded.digest, created: uploaded.created, fileCount: uploaded.fileCount, totalBytes: uploaded.totalBytes, runtime: uploaded.runtime };
       session.result = result;
       session.state = "done";
       session.doneAt = this.#options.now();
