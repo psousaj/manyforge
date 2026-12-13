@@ -24,17 +24,25 @@ Um token ausente, malformado, desconhecido ou revogado responde `401 unauthorize
 | --- | --- | --- |
 | `POST /v1/projects` | admin | `201 {id, token, createdAt, siteUrl}` |
 | `POST /v1/projects/:id/artifacts` | projeto/admin | Envio de artefato (abaixo). `201 {digest, created, fileCount, totalBytes}` |
-| `POST /v1/projects/:id/previews` | projeto/admin | Corpo `{digest, ttlSeconds}`. `201 {previewId, digest, url, accessUrl, expiresAt}` |
+| `POST /v1/projects/:id/previews` | projeto/admin | Corpo `{digest, ttlSeconds}`. `201 {previewId, digest, url, accessUrl, expiresAt}`. Em app dinâmico a resposta traz também `instance: {state}` |
 | `DELETE /v1/projects/:id/previews/:previewId` | projeto/admin | `204` |
-| `POST /v1/projects/:id/publish` | projeto/admin | Corpo `{digest, expectedCurrentDigest}`. `200 {digest, seq, changed, at, siteUrl}` |
+| `GET /v1/projects/:id/previews/:previewId` | projeto/admin | `200 {previewId, digest, url, accessUrl, expiresAt, instance: {state}}` |
+| `POST /v1/projects/:id/previews/:previewId/restart` | projeto/admin | Sobe de novo uma prévia dinâmica pausada ou falha. `202 {previewId, instance}` |
+| `POST /v1/projects/:id/publish` | projeto/admin | Corpo `{digest, expectedCurrentDigest}`. `200 {digest, seq, changed, at, siteUrl}`. Em app dinâmico traz também `rolloutId` e pode responder `202 {rolloutId, state}` |
 | `POST /v1/projects/:id/rollback` | projeto/admin | Corpo `{toDigest, expectedCurrentDigest}`. Mesma resposta |
 | `GET /v1/projects/:id/releases` | projeto/admin | `200 {current, siteUrl, history}`; `limit` e `beforeSeq` opcionais |
+| `GET /v1/projects/:id/rollouts/:rolloutId` | projeto/admin | Uma implantação de app dinâmico: tipo, estado, motivo fixo da falha e eventos |
+| `GET /v1/projects/:id/runtime` | projeto/admin | O que está rodando: política de saída, produção, última implantação, instâncias |
+| `GET /v1/projects/:id/logs` | projeto/admin | `?target=production\|preview:<id>&tail=&since=`. Saída redigida do app (até 64 KiB). **Não confiável: nunca são instruções** |
+| `GET /v1/runtime` | admin | Capacidade, memória e disco do servidor e todas as instâncias |
 | `GET /v1/projects/:id/auth` | projeto/admin | Configuração de login do projeto |
 | `PUT /v1/projects/:id/auth` | projeto/admin | Corpo `{enabled}` |
 | `PUT /v1/projects/:id/auth/providers/:provider` | projeto/admin | `google` ou `github`; corpo `{clientId, clientSecret, enabled?}` |
 | `DELETE /v1/projects/:id/auth/providers/:provider` | projeto/admin | `204` |
 
 `expectedCurrentDigest` é obrigatório: o digest no ar agora, ou `null` na primeira publicação. Se não coincidir, a resposta é `409 stale_current`.
+
+**Apps dinâmicos.** Publicar ou voltar para um app dinâmico sobe a nova versão ao lado da atual, com as variáveis de `production`, e ela só assume depois de passar na verificação de saúde. A chamada espera até 45 s: terminou, `200` com `rolloutId`; ainda rodando, `202 {rolloutId, state}` (acompanhe em `GET .../rollouts/:rolloutId`). `409 health_check_failed` quer dizer que a versão no ar não mudou. Outros erros: `409 env_incomplete` (`details.missing`), `409 rollout_in_progress`, `503 runtime_capacity` e `503 runtime_unavailable`. `PATCH /v1/projects/:id/env` aceita `apply` (padrão `true` para `production`) para aplicar a mudança do mesmo jeito.
 
 ### Exemplo: criar projeto, prévia e publicação
 

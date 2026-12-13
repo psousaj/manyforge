@@ -83,9 +83,9 @@ describe("surfaces", () => {
   test("local exposes the local-path tools and the project token option", async () => {
     const { names, agent } = await connect("local");
     expect(names).toEqual([
-      "create_preview", "create_project", "delete_preview", "deploy_preview", "get_auth_config", "get_releases",
-      "list_env", "publish", "remove_auth_provider", "rollback", "set_auth_enabled", "set_auth_provider", "update_env",
-      "upload_artifact",
+      "create_preview", "create_project", "delete_preview", "deploy_preview", "get_auth_config", "get_logs", "get_releases",
+      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "restart_preview", "rollback", "set_auth_enabled",
+      "set_auth_provider", "update_env", "upload_artifact",
     ]);
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
     expect(Object.keys((create.inputSchema as { properties: object }).properties)).toEqual(["include_project_token"]);
@@ -94,8 +94,9 @@ describe("surfaces", () => {
   test("remote has no local-path tools and create_project cannot return a project token", async () => {
     const { names, agent, use } = await connect("remote");
     expect(names).toEqual([
-      "create_preview", "create_project", "delete_preview", "get_auth_config", "get_guide", "get_releases",
-      "list_env", "publish", "remove_auth_provider", "rollback", "set_auth_enabled", "set_auth_provider", "update_env",
+      "create_preview", "create_project", "delete_preview", "get_auth_config", "get_guide", "get_logs", "get_releases",
+      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "restart_preview", "rollback",
+      "set_auth_enabled", "set_auth_provider", "update_env",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");

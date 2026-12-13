@@ -124,6 +124,7 @@
         "@manyforge/auth-service": "workspace:*",
         "@manyforge/data-service": "workspace:*",
         "@manyforge/gateway": "workspace:*",
+        "@manyforge/hosting": "workspace:*",
         "@manyforge/mcp-tools": "workspace:*",
         "@manyforge/sdk": "workspace:*",
         "@manyforge/secrets": "workspace:*",

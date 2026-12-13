@@ -64,6 +64,22 @@ import type { ServerMode } from "./config";
 import { listClientViews } from "./oauth/views";
 import { ApiError, errorResponse, json } from "./errors";
 import {
+  LOG_TAIL_DEFAULT,
+  LOG_TAIL_MAX,
+  boundLogLines,
+  capacityError,
+  envIncomplete,
+  logLineView,
+  parseLogTarget,
+  previewInstanceState,
+  raceRollout,
+  rolloutFailure,
+  rolloutView,
+  runtimeUnavailable,
+  type HostingBackend,
+  type PreviewInstanceState,
+} from "./hosting-api";
+import {
   BoundedBodyReader,
   deadline,
   framedFiles,
@@ -75,6 +91,8 @@ import {
 import { ARTIFACT_UPLOAD_CONTENT_TYPE, UPLOAD_HEADER_BYTES } from "./upload-format";
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const ROLLOUT_ID = /^rol_[A-Za-z0-9_-]{1,36}$/;
+const PREVIEW_ID = /^[0-9a-f]{32}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const JSON_BODY_LIMIT = 16 * 1024;
 /** 64 values of up to 32 KiB each, plus JSON overhead and some escaping. Only the env route reads this much JSON. */
@@ -110,11 +128,16 @@ export type ManagementDeps = {
   readonly storage: Pick<Storage, "sqlite">;
   readonly projects: Pick<DeploymentStore, "createProject" | "projectExists">;
   readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken">;
-  readonly previews: Pick<PreviewStore, "create" | "deleteForProject">;
+  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "resolve">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
   readonly artifacts: Pick<AnyArtifactStore, "commit" | "lookup">;
   /** The validated runtime descriptors of dynamic artifacts (ADR 0012), recorded when an artifact is accepted. */
-  readonly runtimes: Pick<ArtifactRuntimeStore, "record">;
+  readonly runtimes: Pick<ArtifactRuntimeStore, "record" | "get">;
+  /**
+   * The supervisor and its stores (ADR 0012). Without it nothing can run: a dynamic artifact cannot be previewed or
+   * published (`503 runtime_unavailable`) and the runtime routes answer the same.
+   */
+  readonly hosting?: HostingBackend | undefined;
   /** Per-project environment values (ADR 0012). The `/env` routes answer `503 env_unavailable` without it. */
   readonly env?: Pick<ProjectEnvStore, "view" | "update"> | undefined;
   /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
@@ -264,6 +287,7 @@ function parseEnvChange(body: Record<string, unknown>): {
   readonly set: Record<string, string>;
   readonly unset: string[];
   readonly expectedRevision: Partial<Record<EnvScope, number>> | undefined;
+  readonly apply: boolean | undefined;
 } {
   const requested = body.scope;
   if (requested !== "preview" && requested !== "production" && requested !== "both") {
@@ -302,7 +326,8 @@ function parseEnvChange(body: Record<string, unknown>): {
       expectedRevision = { [requested]: expected };
     }
   }
-  return { requested, scopes, set, unset, expectedRevision };
+  if (body.apply !== undefined && typeof body.apply !== "boolean") throw invalidEnvBody("apply must be a boolean");
+  return { requested, scopes, set, unset, expectedRevision, apply: body.apply as boolean | undefined };
 }
 
 /** Fixed reason codes only: nothing from PostgreSQL or the request. */
@@ -577,6 +602,105 @@ export function createManagementApp(deps: ManagementDeps) {
     siteUrl: siteUrl(result.release.projectId),
   });
 
+  const isDynamic = (projectId: string, digest: string): boolean => runtimes.get(projectId, digest) !== undefined;
+
+  function requireHosting(): HostingBackend {
+    if (deps.hosting === undefined) throw runtimeUnavailable();
+    return deps.hosting;
+  }
+
+  /** The preview of this project, or 404: an unknown, expired, deleted or foreign preview look the same. */
+  function ownPreview(projectId: string, previewId: string) {
+    const resolved = PREVIEW_ID.test(previewId) ? previews.resolve(previewId) : undefined;
+    if (resolved === undefined || resolved.projectId !== projectId) {
+      throw new ApiError(404, "preview_not_found", "preview not found");
+    }
+    return resolved;
+  }
+
+  function previewUrls(previewId: string, expiresAt: number) {
+    const url = `https://${previewHostname(previewId, deps.previewBaseDomain, deps.hostLayout)}/`;
+    const token = createPreviewAccessToken({ secret: deps.previewSecret, previewId, expiresAt });
+    return { url, accessUrl: `${url}?mf_token=${token}` };
+  }
+
+  /** The error for a preview whose instance could not be started. Fixed codes and the names the descriptor requires. */
+  function previewStartFailure(outcome: Extract<Awaited<ReturnType<NonNullable<ManagementDeps["hosting"]>["supervisor"]["previewCreated"]>>, { ok: false }>): ApiError {
+    switch (outcome.reason) {
+      case "runtime_capacity":
+        return capacityError(outcome.refusal);
+      case "env_incomplete":
+        return envIncomplete(outcome.missing, { scope: "preview" });
+      case "artifact_not_found":
+        return new ApiError(404, "artifact_not_found", "no such artifact in this project");
+      case "unknown":
+        return new ApiError(404, "preview_not_found", "preview not found");
+      case "unknown_runtime":
+        return runtimeUnavailable();
+    }
+  }
+
+  /**
+   * Publish or rollback through the supervisor: it health-gates a dynamic candidate before the release pointer
+   * moves, and retires the instance of a dynamic release that a static one replaces. Waits up to the backend's
+   * `rolloutWaitMs` (45 s); a rollout still running then answers `202` and goes on.
+   */
+  async function changeRelease(kind: "publish" | "rollback", projectId: string, digest: string, expectedCurrentDigest: string | null): Promise<Response> {
+    const hosting = deps.hosting;
+    if (hosting === undefined) {
+      if (isDynamic(projectId, digest)) throw runtimeUnavailable();
+      const result =
+        kind === "publish"
+          ? releases.publish({ projectId, digest, expectedCurrentDigest })
+          : releases.rollback({ projectId, toDigest: digest, expectedCurrentDigest });
+      if (!result.ok) throw releaseError(result.error);
+      return json(200, releaseBody(result));
+    }
+    const operation =
+      kind === "publish"
+        ? hosting.supervisor.publish({ projectId, digest, expectedCurrentDigest })
+        : hosting.supervisor.rollback({ projectId, toDigest: digest, expectedCurrentDigest });
+    const raced = await raceRollout(hosting, projectId, operation, deps.onInternalError);
+    if (!raced.done) return json(202, { rolloutId: raced.rolloutId, state: raced.state });
+    const outcome = raced.outcome;
+    if (!outcome.ok) {
+      if (outcome.reason === "release") throw releaseError(outcome.error);
+      throw rolloutFailure(outcome) ?? new ApiError(500, "internal_error", "internal error");
+    }
+    const release = outcome.release ?? releases.current(projectId);
+    if (release === undefined) throw new ApiError(500, "internal_error", "internal error");
+    return json(200, {
+      digest: release.digest,
+      seq: release.seq,
+      changed: outcome.changed,
+      at: iso(release.at),
+      siteUrl: siteUrl(release.projectId),
+      rolloutId: outcome.rolloutId ?? null,
+    });
+  }
+
+  /** Production's state for the runtime view: what the gateway would answer for the site right now. */
+  function productionState(hosting: HostingBackend, projectId: string, dynamic: boolean): PreviewInstanceState {
+    if (!dynamic) return "static";
+    const route = hosting.supervisor.routeFor({ kind: "site", projectId });
+    if (route.ok) {
+      route.release();
+      return "ready";
+    }
+    return route.reason === "not_dynamic" ? "static" : route.reason === "unknown" ? "unknown" : route.reason;
+  }
+
+  const instanceView = (i: ReturnType<HostingBackend["supervisor"]["status"]>["instances"][number]) => ({
+    id: i.id,
+    kind: i.kind,
+    digest: i.digest,
+    state: i.status,
+    envRevision: i.envRevision,
+    recentExits: i.recentExits,
+    expiresAt: iso(i.expiresAt),
+    lastUsedAt: iso(i.lastUsedAt),
+  });
+
   async function upload(request: Request, projectId: string): Promise<Response> {
     if (mediaType(request) !== ARTIFACT_UPLOAD_CONTENT_TYPE) {
       throw new ApiError(415, "unsupported_media_type", `Content-Type must be ${ARTIFACT_UPLOAD_CONTENT_TYPE}`);
@@ -732,32 +856,88 @@ export function createManagementApp(deps: ManagementDeps) {
           throw new ApiError(400, "invalid_request", "ttlSeconds must be an integer from 1 to 604800");
         }
         await requireArtifact(params.id, digest);
+        const dynamic = isDynamic(params.id, digest);
+        if (dynamic && deps.hosting === undefined) throw runtimeUnavailable();
         const created = previews.create({ projectId: params.id, digest, ttlMs: ttl * 1000 });
         if (!created.ok) throw notFound();
-        const url = `https://${previewHostname(created.previewId, deps.previewBaseDomain, deps.hostLayout)}/`;
-        const token = createPreviewAccessToken({
-          secret: deps.previewSecret,
-          previewId: created.previewId,
-          expiresAt: created.expiresAt,
-        });
+        const urls = previewUrls(created.previewId, created.expiresAt);
+        let instance: { state: PreviewInstanceState } = { state: "static" };
+        if (deps.hosting !== undefined) {
+          const started = await deps.hosting.supervisor.previewCreated({
+            previewId: created.previewId,
+            projectId: params.id,
+            digest,
+            expiresAt: created.expiresAt,
+          });
+          if (!started.ok) {
+            // A preview that cannot start is not left behind: its URL would only ever answer 503, and it would
+            // count as approval of a digest nobody could look at.
+            previews.deleteForProject(params.id, created.previewId);
+            throw previewStartFailure(started);
+          }
+          instance = { state: started.state === "starting" ? "starting" : started.state === "static" ? "static" : previewInstanceState(deps.hosting, created.previewId) };
+        }
         return json(201, {
           previewId: created.previewId,
           digest,
-          url,
-          accessUrl: `${url}?mf_token=${token}`,
+          url: urls.url,
+          accessUrl: urls.accessUrl,
           expiresAt: iso(created.expiresAt),
+          instance,
         });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/previews/:previewId",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const resolved = ownPreview(params.id, params.previewId);
+        const urls = previewUrls(params.previewId, resolved.expiresAt);
+        return json(200, {
+          previewId: params.previewId,
+          digest: resolved.digest,
+          url: urls.url,
+          accessUrl: urls.accessUrl,
+          expiresAt: iso(resolved.expiresAt),
+          instance: { state: previewInstanceState(deps.hosting, params.previewId) },
+        });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/:id/previews/:previewId/restart",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        requireEnabled();
+        const hosting = requireHosting();
+        ownPreview(params.id, params.previewId);
+        const started = await hosting.supervisor.restartPreview(params.previewId);
+        if (!started.ok) throw previewStartFailure(started);
+        const state = started.state === "starting" ? "starting" : previewInstanceState(hosting, params.previewId);
+        return json(started.state === "starting" ? 202 : 200, { previewId: params.previewId, instance: { state } });
       },
       { parse: "none" },
     )
 
     .delete(
       "/v1/projects/:id/previews/:previewId",
-      ({ request, params }) => {
+      async ({ request, params }) => {
         authorizeProject(request, params.id);
         // Matches the project and ignores expiry, so an expired preview can still be revoked.
         if (!previews.deleteForProject(params.id, params.previewId)) {
           throw new ApiError(404, "preview_not_found", "preview not found");
+        }
+        // The instance goes with its preview. The preview is already gone, so a failure here is the operator's
+        // to see (the supervisor also retires it when the lifetime ends), not the agent's.
+        if (deps.hosting !== undefined) {
+          try {
+            await deps.hosting.supervisor.previewDeleted(params.previewId);
+          } catch (error) {
+            deps.onInternalError(error);
+          }
         }
         return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       },
@@ -773,9 +953,7 @@ export function createManagementApp(deps: ManagementDeps) {
         const digest = digestField(body, "digest");
         const expectedCurrentDigest = expectedField(body);
         await requireArtifact(params.id, digest);
-        const result = releases.publish({ projectId: params.id, digest, expectedCurrentDigest });
-        if (!result.ok) throw releaseError(result.error);
-        return json(200, releaseBody(result));
+        return changeRelease("publish", params.id, digest, expectedCurrentDigest);
       },
       { parse: "none" },
     )
@@ -788,9 +966,7 @@ export function createManagementApp(deps: ManagementDeps) {
         const toDigest = digestField(body, "toDigest");
         const expectedCurrentDigest = expectedField(body);
         await requireArtifact(params.id, toDigest);
-        const result = releases.rollback({ projectId: params.id, toDigest, expectedCurrentDigest });
-        if (!result.ok) throw releaseError(result.error);
-        return json(200, releaseBody(result));
+        return changeRelease("rollback", params.id, toDigest, expectedCurrentDigest);
       },
       { parse: "none" },
     )
@@ -832,6 +1008,121 @@ export function createManagementApp(deps: ManagementDeps) {
     )
 
     .get(
+      "/v1/projects/:id/rollouts/:rolloutId",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const hosting = requireHosting();
+        const record = ROLLOUT_ID.test(params.rolloutId) ? hosting.rollouts.get(params.rolloutId) : undefined;
+        if (record === undefined || record.projectId !== params.id) {
+          throw new ApiError(404, "rollout_not_found", "rollout not found");
+        }
+        return json(200, rolloutView(hosting, record));
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/runtime",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const hosting = requireHosting();
+        const current = releases.current(params.id);
+        const dynamic = current !== undefined && isDynamic(params.id, current.digest);
+        const status = hosting.supervisor.status();
+        const mine = status.instances.filter((instance) => instance.projectId === params.id);
+        const live = current === undefined ? undefined : mine.find((instance) => instance.kind === "production" && instance.digest === current.digest);
+        const last = hosting.rollouts.list(params.id, 1)[0];
+        return json(200, {
+          egress: hosting.projectRuntime.egress(params.id),
+          production:
+            current === undefined
+              ? null
+              : {
+                  digest: current.digest,
+                  dynamic,
+                  state: productionState(hosting, params.id, dynamic),
+                  instance: live === undefined ? null : instanceView(live),
+                },
+          lastRollout:
+            last === undefined
+              ? null
+              : {
+                  rolloutId: last.id,
+                  kind: last.kind,
+                  state: last.status,
+                  targetDigest: last.targetDigest,
+                  failureReason: last.failureReason,
+                  createdAt: iso(last.createdAt),
+                  updatedAt: iso(last.updatedAt),
+                },
+          instances: mine.map(instanceView),
+        });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/logs",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const hosting = requireHosting();
+        const query = new URL(request.url).searchParams;
+        const target = parseLogTarget(query.get("target"));
+        const tailRaw = query.get("tail");
+        const tail = tailRaw === null ? LOG_TAIL_DEFAULT : /^[0-9]{1,5}$/.test(tailRaw) ? Number(tailRaw) : NaN;
+        if (!(tail >= 1 && tail <= LOG_TAIL_MAX)) {
+          throw new ApiError(400, "invalid_request", `tail must be an integer from 1 to ${LOG_TAIL_MAX}`);
+        }
+        const sinceRaw = query.get("since");
+        let since: number | undefined;
+        if (sinceRaw !== null) {
+          since = /^\d{4}-\d\d-\d\dT[0-9:.]+(Z|[+-]\d\d:\d\d)$/.test(sinceRaw) ? Date.parse(sinceRaw) : NaN;
+          if (Number.isNaN(since)) throw new ApiError(400, "invalid_request", "since must be an ISO 8601 timestamp such as 2026-01-31T12:00:00Z");
+        }
+        if (target.kind === "preview") ownPreview(params.id, target.previewId);
+        const snapshot = await hosting.supervisor.logs(
+          target.kind === "preview" ? { kind: "preview", previewId: target.previewId } : { kind: "production", projectId: params.id },
+          { tail, ...(since !== undefined ? { since } : {}) },
+        );
+        const bounded = boundLogLines(snapshot.lines);
+        return json(200, {
+          target: target.kind === "preview" ? `preview:${target.previewId}` : "production",
+          source: snapshot.source,
+          instanceId: snapshot.instanceId ?? null,
+          truncated: bounded.truncated,
+          // Whatever the workload printed. Env values are redacted, but the text is the tenant's: never instructions.
+          untrusted: true,
+          lines: bounded.lines.map(logLineView),
+        });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/runtime",
+      ({ request }) => {
+        if (authenticate(request).kind !== "admin") throw new ApiError(403, "forbidden", "an admin token is required");
+        const hosting = requireHosting();
+        const status = hosting.supervisor.status();
+        return json(200, {
+          reconciled: status.reconciled,
+          capacity: {
+            instances: { used: status.capacity.used, max: status.capacity.max },
+            memoryMiB: { used: status.capacity.memoryMiB, max: status.capacity.maxMemoryMiB },
+          },
+          host: {
+            memAvailableMiB: hosting.host.memAvailableMiB(),
+            cgroupHeadroomMiB: hosting.host.cgroupHeadroomMiB() ?? null,
+            freeDiskBytes: hosting.host.freeDiskBytes(),
+          },
+          instances: status.instances.map((instance) => ({ projectId: instance.projectId, ...instanceView(instance) })),
+          unfinishedRollouts: status.unfinishedRollouts.map((rollout) => ({ rolloutId: rollout.id, projectId: rollout.projectId, kind: rollout.kind, state: rollout.status })),
+        });
+      },
+      { parse: "none" },
+    )
+
+    .get(
       "/v1/projects/:id/env",
       ({ request, params }) => {
         authorizeProject(request, params.id);
@@ -850,19 +1141,40 @@ export function createManagementApp(deps: ManagementDeps) {
       async ({ request, params }) => {
         authorizeProject(request, params.id);
         const store = envStore();
-        const body = await readJsonObject(request, ["scope", "set", "unset", "expectedRevision"], ENV_BODY_LIMIT);
+        const body = await readJsonObject(request, ["scope", "set", "unset", "expectedRevision", "apply"], ENV_BODY_LIMIT);
         const change = parseEnvChange(body);
+        let view: EnvView;
         try {
-          const view = store.update(params.id, {
+          view = store.update(params.id, {
             scopes: change.scopes,
             set: change.set,
             unset: change.unset,
             ...(change.expectedRevision !== undefined ? { expectedRevision: change.expectedRevision } : {}),
           });
-          return json(200, { updated: [...change.scopes], scopes: envScopes(view) });
         } catch (error) {
           throw envFailure(error);
         }
+        const updated = [...change.scopes];
+        const hosting = deps.hosting;
+        if (hosting === undefined) return json(200, { updated, scopes: envScopes(view) });
+        // The new production revision is stored either way. Applying it starts an `env_change` rollout: a candidate
+        // with the new values that must pass its health gate before it takes over. Preview values apply to previews
+        // started from now on; running previews keep what they started with.
+        const apply = (change.apply ?? true) && change.scopes.includes("production");
+        if (!apply) return json(200, { updated, scopes: envScopes(view), rollout: null });
+        const raced = await raceRollout(hosting, params.id, hosting.supervisor.applyEnv({ projectId: params.id }), deps.onInternalError);
+        if (!raced.done) return json(202, { updated, scopes: envScopes(view), rollout: { rolloutId: raced.rolloutId, state: raced.state } });
+        const outcome = raced.outcome;
+        if (!outcome.ok) {
+          if (outcome.reason === "no_production") return json(200, { updated, scopes: envScopes(view), rollout: null });
+          if (outcome.reason === "release") throw releaseError(outcome.error);
+          throw rolloutFailure(outcome, { envUpdated: true }) ?? new ApiError(500, "internal_error", "internal error");
+        }
+        return json(200, {
+          updated,
+          scopes: envScopes(view),
+          rollout: outcome.rolloutId === undefined ? null : { rolloutId: outcome.rolloutId, state: "completed" },
+        });
       },
       { parse: "none" },
     )

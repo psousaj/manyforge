@@ -2,7 +2,7 @@
 
 The supervisor ([ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md), issue #14 block 4) runs dynamic artifacts in BoxLite microVMs, gates them on HTTP health, restarts them, rolls production forward without moving the release pointer until a candidate is healthy, and rebuilds everything from SQLite after a controller restart. It is the package `packages/hosting` (`@manyforge/hosting`) over the sandbox adapter (`packages/boxlite-runtime`, [runtime interface](runtime-interface.md)), the artifact store, and three SQLite stores in `packages/storage` (migrations 0012 to 0014, which must live in the storage package's single ordered migration list).
 
-**Status.** Implemented and tested with a fake runtime and a fake clock (unit tests, a property test of the rollout invariants) and on real KVM on the OVH validation host ([evidence](validation/hosting-ovh-kvm.md)). **Not wired into the server:** `MANYFORGE_MODE=artifact-hosting` still refuses to start (block 7), there is no REST or MCP surface for it (block 6). Customer exposure remains unapproved ([ADR 0007](adr/0007-static-artifact-only-mode.md)).
+**Status.** Implemented and tested with a fake runtime and a fake clock (unit tests, a property test of the rollout invariants) and on real KVM on the OVH validation host ([evidence](validation/hosting-ovh-kvm.md)). **Not wired into the server:** `MANYFORGE_MODE=artifact-hosting` still refuses to start (block 7), the REST, SDK and MCP surface exists ([REST](api.md#dynamic-hosting-rest), block 6) but is reachable only through `createServer`'s `hosting` option, which tests use; `startServer` builds none. Customer exposure remains unapproved ([ADR 0007](adr/0007-static-artifact-only-mode.md)).
 
 ## The typed API
 

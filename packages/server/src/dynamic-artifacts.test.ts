@@ -267,21 +267,18 @@ describe("/.manyforge/* is never served", () => {
     "/.manyforge/other.txt",
   ];
 
-  test("a dynamic artifact: the descriptor is 404 on the preview host and on the site host", async () => {
+  test("a dynamic artifact is never served as files: without a hosting backend it can be neither previewed nor published", async () => {
     env = await setup({ mode: "artifact-hosting" });
     const { id, token } = await createProject(env);
-    const files = dynamicSite(DESCRIPTOR, { ".manyforge/other.txt": "platform data" });
-    const { digest } = await upload(env, id, token, files);
-    const { previewHost, cookie } = await publishAndPreview(env, id, token, digest);
-    // the ordinary files are served, so the 404s below are about the path, not the host
-    expect((await call(env.server, previewHost, "/client/index.html", { headers: { cookie } })).status).toBe(200);
-    expect((await call(env.server, siteHost(id), "/client/index.html")).status).toBe(200);
-    for (const path of PROBES) {
-      const onPreview = await call(env.server, previewHost, path, { headers: { cookie } });
+    const { digest } = await upload(env, id, token, dynamicSite(DESCRIPTOR, { ".manyforge/other.txt": "platform data" }));
+    const preview = await api(env.server, `/v1/projects/${id}/previews`, token, "POST", { digest, ttlSeconds: 3600 });
+    expect([preview.status, preview.json.error.code]).toEqual([503, "runtime_unavailable"]);
+    const publish = await api(env.server, `/v1/projects/${id}/publish`, token, "POST", { digest, expectedCurrentDigest: null });
+    expect([publish.status, publish.json.error.code]).toEqual([503, "runtime_unavailable"]);
+    // nothing was approved or published, so the host serves nothing at all
+    for (const path of ["/", "/client/index.html", ...PROBES]) {
       const onSite = await call(env.server, siteHost(id), path);
-      expect([path, onPreview.status, onPreview.text]).toEqual([path, 404, ""]);
       expect([path, onSite.status, onSite.text]).toEqual([path, 404, ""]);
-      expect(onSite.text).not.toContain("runtime");
     }
   });
 

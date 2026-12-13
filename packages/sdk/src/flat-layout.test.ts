@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { call, FLAT_BASE, FLAT_MGMT, setup, type Env } from "@manyforge/server/test-support";
-import { createClient } from "./index";
+import { createClient, type ReleaseChange } from "./index";
 import { inProcessFetch, makeTree, type TempTree } from "./test-support";
 
 // The SDK builds no URLs of its own: `siteUrl` and the preview `url`/`accessUrl` are whatever the
@@ -36,7 +36,7 @@ describe("SDK against a flat-layout server", () => {
     const cookie = (exchange.headers.get("set-cookie") as string).split(";")[0] as string;
     expect((await call(env.server, access.host, "/", { headers: { cookie } })).text).toBe("<h1>sdk flat</h1>");
 
-    const published = await agent.publish(created.id, uploaded.digest, null);
+    const published = (await agent.publish(created.id, uploaded.digest, null)) as ReleaseChange; // a static project never answers 202
     expect(published.siteUrl).toBe(created.siteUrl as string);
     expect((await call(env.server, new URL(published.siteUrl as string).host, "/")).text).toBe("<h1>sdk flat</h1>");
   });

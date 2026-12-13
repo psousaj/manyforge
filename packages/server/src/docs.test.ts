@@ -255,7 +255,7 @@ describe("one source of truth for the agent guide", () => {
     for (const code of [
       "unauthorized", "forbidden", "project_not_found", "artifact_not_found", "preview_not_found", "stale_current", "digest_not_publishable",
       "digest_not_published", "digest_not_retained", "artifact_too_large", "invalid_manifest", "artifact_invalid", "too_many_uploads",
-      "static_mode_disabled", "runtime_descriptor_invalid", "dynamic_hosting_disabled", "env_revision_conflict", "invalid_env", "env_limit_exceeded", "env_unavailable", "auth_not_enabled", "auth_provisioning_timeout", "auth_provisioning_failed", "invalid_path", "invalid_base64",
+      "static_mode_disabled", "runtime_descriptor_invalid", "dynamic_hosting_disabled", "env_revision_conflict", "invalid_env", "env_limit_exceeded", "env_unavailable", "auth_not_enabled", "auth_provisioning_timeout", "auth_provisioning_failed", "health_check_failed", "env_incomplete", "rollout_in_progress", "runtime_capacity", "runtime_unavailable", "rollout_not_found", "invalid_path", "invalid_base64",
       "offset_mismatch", "file_complete", "size_exceeded", "size_mismatch", "size_changed", "digest_mismatch", "digest_changed", "invalid_size",
       "invalid_digest", "file_too_large", "upload_too_large", "too_many_files", "call_too_large", "path_conflict", "server_busy", "empty_upload",
       "incomplete_files", "upload_busy", "upload_finished", "upload_not_found",
@@ -271,7 +271,7 @@ describe("one source of truth for the agent guide", () => {
     const mcpPage = (await get("/docs/mcp")).text.replaceAll("<code>", "`").replaceAll("</code>", "`");
     for (const text of [AGENT_GUIDE, mcpPage]) {
       for (const [, name] of text.matchAll(/`((?:create|begin|put|finish|abort|get|set|remove|list|revoke|delete|publish|rollback)_?[a-z_]*)`/g)) {
-        if (/^(?:create_project|begin_upload|put_files|finish_upload|abort_upload|create_preview|get_releases|get_guide|get_auth_config|set_auth_enabled|set_auth_provider|remove_auth_provider|list_oauth_clients|revoke_oauth_client|delete_preview|publish|rollback)$/.test(name as string)) {
+        if (/^(?:create_project|begin_upload|put_files|finish_upload|abort_upload|create_preview|get_releases|get_runtime_status|get_rollout|get_logs|restart_preview|get_guide|get_auth_config|set_auth_enabled|set_auth_provider|remove_auth_provider|list_oauth_clients|revoke_oauth_client|delete_preview|publish|rollback)$/.test(name as string)) {
           expect([name, names.has(name as string)]).toEqual([name, true]);
         }
       }

@@ -32,6 +32,7 @@ import {
 } from "@manyforge/data-service";
 import {
   canonicalIp,
+  createDynamicHosting,
   createPreviewGateway,
   createProductionGateway,
   parsePreviewHost,
@@ -56,6 +57,7 @@ import {
   type Storage,
 } from "@manyforge/storage";
 import { createManagementApp, maxUploadBodyBytes, type AuthAdmin } from "./app";
+import type { HostingBackend } from "./hosting-api";
 import {
   ASK_LISTEN_ADDRESS,
   createAskHandler,
@@ -103,6 +105,13 @@ export type CreateServerOptions = TuningOptions & {
   readonly envBox?: SecretBox;
   /** IP literals of reverse proxies whose `X-Forwarded-For` may be believed (see docs/auth.md). */
   readonly trustedProxies?: readonly string[];
+  /**
+   * The hosting supervisor and its stores (ADR 0012). With it the gateways proxy dynamic artifacts to their
+   * instances and the management API previews, publishes and reports on them. Without it every artifact is served
+   * as static files and the runtime routes answer `503 runtime_unavailable`. `startServer` does not build one yet
+   * (`artifact-hosting` mode still refuses to start): it is injected here by tests.
+   */
+  readonly hosting?: HostingBackend;
   /**
    * The remote MCP authorization server. Without it every OAuth and well-known path answers 404, like
    * any unknown path on the management host.
@@ -169,6 +178,14 @@ export function createServer(options: CreateServerOptions): Server {
     ...(options.auth !== undefined ? { auth: options.auth } : {}),
     trustedProxies,
   };
+  const dynamic =
+    options.hosting === undefined
+      ? undefined
+      : createDynamicHosting({
+          router: options.hosting.supervisor,
+          runtimes,
+          ...(options.hosting.maxRequestBytes !== undefined ? { maxRequestBytes: options.hosting.maxRequestBytes } : {}),
+        });
 
   // Constructing the gateways applies the domain-separation guards (throws on any overlap).
   const layout: HostLayout = config.hostLayout ?? "nested";
@@ -180,6 +197,7 @@ export function createServer(options: CreateServerOptions): Server {
     artifacts,
     managementHost: config.managementHost,
     now: clock,
+    ...(dynamic !== undefined ? { dynamic } : {}),
     ...authOptions,
   });
   const productionGateway = createProductionGateway({
@@ -189,6 +207,7 @@ export function createServer(options: CreateServerOptions): Server {
     artifacts,
     managementHost: config.managementHost,
     previewBaseDomain: config.previewBaseDomain,
+    ...(dynamic !== undefined ? { dynamic } : {}),
     ...authOptions,
   });
   // The in-process REST client of `/mcp` presents short-lived `mfi_` credentials; they resolve before
@@ -212,6 +231,7 @@ export function createServer(options: CreateServerOptions): Server {
     releases,
     artifacts,
     runtimes,
+    ...(options.hosting !== undefined ? { hosting: options.hosting } : {}),
     ...(env !== undefined ? { env } : {}),
     oauth,
     unlockLogin: () => (oauthServer === undefined ? oauth.audit({ event: "unlock" }) : oauthServer.unlock()),

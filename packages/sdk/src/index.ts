@@ -1,6 +1,7 @@
 export {
   createClient,
   DEFAULT_AUTH_ENABLE_TIMEOUT_MS,
+  DEFAULT_ROLLOUT_TIMEOUT_MS,
   type ArtifactFiles,
   type ArtifactManifestInput,
   type AuthConfig,
@@ -25,6 +26,16 @@ export {
   type EnvScopeName,
   type EnvUpdate,
   type EnvUpdated,
+  type LogsRequest,
+  type PendingRollout,
+  type PreviewInstanceState,
+  type PreviewRestart,
+  type ProjectRuntime,
+  type RolloutInfo,
+  type RolloutState,
+  type RuntimeInstanceInfo,
+  type RuntimeLogs,
+  type ServerRuntime,
   type UploadedArtifact,
 } from "./client";
 export { ManyForgeApiError, ManyForgeClientError, ManyForgeError, type ClientErrorCode } from "./errors";

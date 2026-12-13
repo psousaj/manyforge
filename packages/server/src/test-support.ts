@@ -14,8 +14,23 @@ import {
 import { startFakeS3, type FakeS3 } from "@manyforge/artifacts/test-support";
 import { projectSiteLabel, type HostLayout } from "@manyforge/gateway";
 import { createAuthCrypto, type ProvisionError, type ProvisionResult } from "@manyforge/auth-service";
+import { createSupervisor, hostingConfig, type HostingConfig, type Supervisor } from "@manyforge/hosting";
+import { FakeClock, FakeWorld } from "@manyforge/hosting/test-support";
 import { createSecretBox, type SecretBox } from "@manyforge/secrets";
-import { ENV_HKDF_INFO, ProjectAuthStore, openStorage, type Storage } from "@manyforge/storage";
+import {
+  ArtifactRuntimeStore,
+  ENV_HKDF_INFO,
+  PreviewStore,
+  ProjectAuthStore,
+  ProjectEnvStore,
+  ProjectRuntimeStore,
+  ReleaseStore,
+  RolloutStore,
+  RuntimeInstanceStore,
+  openStorage,
+  type Storage,
+} from "@manyforge/storage";
+import type { HostingBackend } from "./hosting-api";
 import type { AuthAdmin } from "./app";
 import type { McpConfig, ServerMode } from "./config";
 import { prepareStagingRoot } from "./mcp-uploads";
@@ -178,7 +193,66 @@ export function fakeAuthAdmin(storage: Storage, options: { provisionTimeoutMs?: 
   return fake;
 }
 
+/**
+ * The hosting supervisor over a fake sandbox runtime and a manual clock (tests only): the real supervisor, stores and
+ * gateway proxy, but no microVM. Drive it with `settle(promise)`, which advances the fake clock until the promise ends.
+ */
+export type FakeHosting = {
+  readonly backend: HostingBackend;
+  readonly supervisor: Supervisor;
+  readonly world: FakeWorld;
+  readonly clock: FakeClock;
+  settle<T>(promise: Promise<T>): Promise<T>;
+};
+export type FakeHostingOptions = {
+  readonly config?: Partial<HostingConfig>;
+  /** How long publish, rollback and env apply wait before answering 202 (real milliseconds). Default 5000. */
+  readonly rolloutWaitMs?: number;
+};
+
+export function fakeHosting(parts: {
+  readonly storage: Storage;
+  readonly artifacts: AnyArtifactStore;
+  readonly envBox: SecretBox;
+  readonly workDir: string;
+  readonly clock: () => number;
+  readonly options?: FakeHostingOptions;
+}): FakeHosting {
+  const { storage, workDir } = parts;
+  const fake = new FakeClock();
+  const world = new FakeWorld();
+  world.now = () => fake.now();
+  const rollouts = new RolloutStore(storage.db, { clock: () => fake.now() });
+  const projectRuntime = new ProjectRuntimeStore(storage.db, { clock: () => fake.now() });
+  const supervisor = createSupervisor({
+    runtime: world.runtime,
+    hooks: world.hooks,
+    artifacts: parts.artifacts,
+    runtimes: new ArtifactRuntimeStore(storage.db, { clock: parts.clock }),
+    instances: new RuntimeInstanceStore(storage.db, { clock: () => fake.now() }),
+    rollouts,
+    releases: new ReleaseStore(storage.db, { clock: parts.clock }),
+    previews: new PreviewStore(storage.db, { clock: parts.clock }),
+    env: new ProjectEnvStore(storage.db, parts.envBox, { clock: parts.clock }),
+    projectRuntime,
+    config: hostingConfig({ logDir: join(workDir, "runtime", "logs"), ...parts.options?.config }),
+    clock: fake,
+    probe: world.probe,
+    host: world.host,
+    hosts: { site: (id: string) => `${id}.sites.test`, preview: (id: string) => `${id}.previews.test` },
+  });
+  return {
+    supervisor,
+    world,
+    clock: fake,
+    settle: (promise) => fake.until(promise, { maxMs: 10 * 60 * 1000 }),
+    backend: { supervisor, rollouts, projectRuntime, host: world.host, rolloutWaitMs: parts.options?.rolloutWaitMs ?? 5_000 },
+  };
+}
+
 export type EnvOf<A extends AnyArtifactStore> = {
+  /** Present when `setup` was given `hosting`. */
+  readonly hosting?: FakeHosting;
   readonly server: Server;
   /** Present when `setup` was given `authAdmin`. */
   readonly auth?: FakeAuth;
@@ -208,6 +282,8 @@ type SetupTuning = TuningOptions & {
     readonly trustedProxies?: readonly string[];
     readonly observePeer?: (address: string) => void;
     readonly uploadTuning?: NonNullable<CreateServerOptions["uploadTuning"]>;
+    /** Runs dynamic artifacts on the real supervisor over a fake sandbox runtime (turns `envBox` on too). */
+    readonly hosting?: FakeHostingOptions;
 };
 
 export const setup = (tuning: SetupTuning = {}): Promise<Env> =>
@@ -256,7 +332,7 @@ async function buildEnv<A extends AnyArtifactStore>(
   tuning: SetupTuning,
   makeStore: (storeRoot: string, limits: ArtifactLimits) => Promise<A>,
 ): Promise<EnvOf<A>> {
-  const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", ...serverTuning } = tuning;
+  const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, ...serverTuning } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
   const storeRoot = join(workDir, "store");
@@ -272,6 +348,11 @@ async function buildEnv<A extends AnyArtifactStore>(
   const clock = { now: NOW };
   const internalErrors: unknown[] = [];
   const auth = makeAuth?.(storage);
+  const envBox = serverTuning.envBox ?? (hostingOptions !== undefined ? testEnvBox() : undefined);
+  const hosting =
+    hostingOptions === undefined || envBox === undefined
+      ? undefined
+      : fakeHosting({ storage, artifacts, envBox, workDir, clock: () => clock.now, options: hostingOptions });
   const stagingRoot = join(workDir, "mcp-staging");
   if (serverTuning.mcp !== undefined) await prepareStagingRoot(stagingRoot);
   const server = createServer({
@@ -294,11 +375,14 @@ async function buildEnv<A extends AnyArtifactStore>(
     ...(serverTuning.mcp !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     ...(auth !== undefined ? { authAdmin: auth } : {}),
     ...serverTuning,
+    ...(envBox !== undefined ? { envBox } : {}),
+    ...(hosting !== undefined ? { hosting: hosting.backend } : {}),
     limits,
   });
   const adminToken = server.tokens.createAdminTokenIfNone() as string;
   return {
     server,
+    ...(hosting !== undefined ? { hosting } : {}),
     ...(auth !== undefined ? { auth } : {}),
     storage,
     artifacts,
@@ -309,6 +393,7 @@ async function buildEnv<A extends AnyArtifactStore>(
     clock,
     adminToken,
     cleanup: async () => {
+      if (hosting !== undefined) await hosting.settle(hosting.supervisor.close());
       storage.close();
       await rm(workDir, { recursive: true, force: true });
     },
