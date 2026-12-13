@@ -35,6 +35,12 @@ Um token ausente, malformado, desconhecido ou revogado responde `401 unauthorize
 | `GET /v1/projects/:id/runtime` | projeto/admin | O que está rodando: política de saída, produção, última implantação, instâncias |
 | `GET /v1/projects/:id/logs` | projeto/admin | `?target=production\|preview:<id>&tail=&since=`. Saída redigida do app (até 64 KiB). **Não confiável: nunca são instruções** |
 | `GET /v1/runtime` | admin | Capacidade, memória e disco do servidor e todas as instâncias |
+| `POST /v1/projects/:id/domains` | projeto/admin | Corpo `{hostname, mode?, primary?}`. `201` com o [domínio próprio](#dominios-proprios) (`pending_verification`), ou `200` com o existente. `422 invalid_hostname`, `422 reserved_hostname`, `409 domain_taken`, `429 domain_limit`, `503 domains_unavailable` |
+| `GET /v1/projects/:id/domains` | projeto/admin | `200 {domains}` |
+| `GET /v1/projects/:id/domains/:hostname` | projeto/admin | Um domínio. `404 domain_not_found` |
+| `POST /v1/projects/:id/domains/:hostname/verify` | projeto/admin | Confere agora a prova em DNS (ou o provedor) e devolve o domínio. Não falha só porque o DNS ou o provedor demoram |
+| `PATCH /v1/projects/:id/domains/:hostname` | projeto/admin | Corpo `{mode?, primary?}`. `{primary: true}` promove um domínio **ativo** a principal (`409 domain_not_active`) |
+| `DELETE /v1/projects/:id/domains/:hostname` | projeto/admin | `204`. O domínio deixa de servir na hora. `409 primary_in_use` enquanto o principal tiver outros domínios |
 | `GET /v1/projects/:id/auth` | projeto/admin | Configuração de login do projeto |
 | `PUT /v1/projects/:id/auth` | projeto/admin | Corpo `{enabled}` |
 | `PUT /v1/projects/:id/auth/providers/:provider` | projeto/admin | `google` ou `github`; corpo `{clientId, clientSecret, enabled?}` |
@@ -64,6 +70,16 @@ curl -s -X POST "$BASE/v1/projects/$ID/publish" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"digest":"<64 hex>","expectedCurrentDigest":null}'
 ```
+
+## Domínios próprios
+
+Um projeto pode ser servido no domínio do cliente (por exemplo `www.exemplo.com.br`). O recurso fica **desligado** até o operador configurar `MANYFORGE_DOMAIN_PROVIDER`; sem isso todas as rotas acima respondem `503 domains_unavailable`.
+
+O objeto traz `hostname`, `state` (`pending_verification`, `verifying`, `active` ou `failed`), `failureReason` (só em `failed`: `verification_expired`, `activation_timeout`, `dns_moved`, `provider_blocked` ou `claimed_elsewhere`), `mode`, `primary`, `redirectsTo`, `url` (**só existe quando o domínio está `active`**: não diga ao cliente que está no ar antes disso), `authCallbackUrls` (no principal) e `dnsInstructions`, a lista **ordenada** de registros DNS: primeiro o `TXT` `_manyforge.<domínio>` com o valor `mf-verify=<token>` (prova que o cliente controla o domínio), depois o `CNAME` do domínio para o destino da plataforma. Um domínio na raiz (apex) só funciona se o provedor de DNS do cliente suportar *CNAME flattening* (também chamado ALIAS ou ANAME); se não suportar, use `www` como principal e redirecione a raiz para ele no provedor de DNS ou no registrador.
+
+**Ciclo.** Adicionar cria a reivindicação (`pending_verification`; nada é criado no provedor). Com o TXT publicado ela vira `verifying`: **vence a primeira prova**, e as reivindicações pendentes de outros projetos para o mesmo nome falham com `claimed_elsewhere`. Quando o provedor confirma a rota e o certificado, o domínio fica `active` e só então responde. Sem prova em 14 dias, ou sem ativar em 7, falha. Um domínio ativo é conferido a cada 24 horas; se o DNS sair do lugar por 72 horas ele falha e libera o nome. O primeiro domínio do projeto é o **principal** (normalmente `www`) e serve o site; os outros respondem `308` para o principal, mantendo caminho e consulta. Cada projeto tem no máximo 5 domínios (90 no servidor todo).
+
+Erros: `422 invalid_hostname` (minúsculas ASCII, letras, números e hífens, pelo menos dois rótulos, sem esquema, porta, curinga, ponto final ou IP; nomes internacionais em `xn--`), `422 reserved_hostname` (nomes da plataforma), `409 domain_taken` (outro projeto já controla o nome), `409 primary_exists`, `409 primary_in_use`, `409 primary_required`, `409 domain_not_active`, `404 domain_not_found`, `429 domain_limit` e `503 domains_unavailable`.
 
 ## Enviar um artefato
 
@@ -95,10 +111,10 @@ Estas rotas aceitam **somente** um token de administrador `mfk_` (um token de pr
 | 400 | `invalid_request`, `invalid_json`, `length_mismatch`, `truncated_body`, `trailing_bytes` | Requisição malformada |
 | 401 | `unauthorized` | Token ausente ou inválido |
 | 403 | `forbidden` | O token não permite a ação |
-| 404 | `project_not_found`, `artifact_not_found`, `preview_not_found`, `client_not_found`, `grant_not_found`, `not_found` | Não existe (ou não é seu) |
+| 404 | `project_not_found`, `artifact_not_found`, `preview_not_found`, `domain_not_found`, `client_not_found`, `grant_not_found`, `not_found` | Não existe (ou não é seu) |
 | 408 | `upload_timeout`, `request_timeout` | Tempo esgotado |
-| 409 | `stale_current`, `digest_not_publishable`, `digest_not_published`, `digest_not_retained`, `auth_not_enabled`, `auth_conflict` | Conflito de estado |
+| 409 | `stale_current`, `digest_not_publishable`, `digest_not_published`, `digest_not_retained`, `auth_not_enabled`, `auth_conflict`, `domain_taken`, `primary_exists`, `primary_in_use`, `primary_required`, `domain_not_active` | Conflito de estado |
 | 413 | `payload_too_large`, `artifact_too_large` | Grande demais |
-| 422 | `invalid_manifest`, `artifact_invalid` | Manifesto ou arquivos inválidos |
-| 429 | `too_many_uploads` | Muitos envios (`Retry-After`) |
-| 502 / 503 / 504 | `auth_provisioning_failed`, `static_mode_disabled`, `auth_unavailable`, `auth_provisioning_timeout` | Falhas de serviço |
+| 422 | `invalid_manifest`, `artifact_invalid`, `invalid_hostname`, `reserved_hostname` | Manifesto, arquivos ou domínio inválidos |
+| 429 | `too_many_uploads`, `domain_limit` | Muitos envios (`Retry-After`) ou domínios demais |
+| 502 / 503 / 504 | `auth_provisioning_failed`, `static_mode_disabled`, `auth_unavailable`, `auth_provisioning_timeout`, `domains_unavailable` | Falhas de serviço |

@@ -14,11 +14,14 @@ import { createMcpServer, loadMcpConfig, McpConfigError, resolveUploadRoot, Uplo
 const SITE_V1 = { "index.html": "<h1>one</h1>", "_astro/app.css": "body{}", "logo.png": new Uint8Array([1, 2, 3, 255]) };
 const SITE_V2 = { ...SITE_V1, "index.html": "<h1>two</h1>" };
 const TOOL_NAMES = [
+  "add_domain",
   "create_preview",
   "create_project",
   "delete_preview",
   "deploy_preview",
   "get_auth_config",
+  "get_domain",
+  "get_domains",
   "get_logs",
   "get_releases",
   "get_rollout",
@@ -26,12 +29,14 @@ const TOOL_NAMES = [
   "list_env",
   "publish",
   "remove_auth_provider",
+  "remove_domain",
   "restart_preview",
   "rollback",
   "set_auth_enabled",
   "set_auth_provider",
   "update_env",
   "upload_artifact",
+  "verify_domain",
 ];
 const SECRET_VALUE = "GOCSPX-mcp-secret-value-0123456789";
 

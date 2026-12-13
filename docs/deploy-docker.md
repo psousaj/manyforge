@@ -48,6 +48,11 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_S3_REGION` | no | no (`auto`) | `auto` for R2. |
 | `MANYFORGE_S3_ACCESS_KEY_ID`, `MANYFORGE_S3_SECRET_ACCESS_KEY` | **you set** with `s3` | no | The R2 API token's key pair. **Mark both "Literal" in Coolify.** |
 | `MANYFORGE_BLOB_CACHE_BYTES` | no | no (1 GiB) | Upper bound of the local verified blob cache, in bytes; at least 67108864 (64 MiB). |
+| `MANYFORGE_DOMAIN_PROVIDER` | no | no (off) | `cloudflare` turns on customer-owned domains through Cloudflare for SaaS ([setup](#custom-domains-cloudflare-for-saas)). Unset: the domain routes answer `503 domains_unavailable`. (`caddy` is for the built-in Caddy setup and needs `MANYFORGE_TLS_*`, which this deployment does not use.) |
+| `MANYFORGE_DOMAIN_CNAME_TARGET` | **you set** with a provider | no | What customers' CNAME points to, under the site base domain, e.g. `sites.pinheirodev.com.br`. |
+| `MANYFORGE_CF_ZONE_ID` | **you set** with `cloudflare` | no | 32 lowercase hex characters, from the zone's Overview page. |
+| `MANYFORGE_CF_API_TOKEN` | **you set** with `cloudflare` | no | The API token of the setup below. **Mark it "Literal" in Coolify.** |
+| `MANYFORGE_CF_ZONE_NAME` | no | no | The zone's name (e.g. `pinheirodev.com.br`): refused as a customer domain. Recommended. |
 
 Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment. The remote MCP variables are described in [MCP](mcp.md#remote-mcp-the-authorization-server) and [below](#remote-mcp-and-the-online-docs).
 
@@ -175,6 +180,40 @@ Dynamic mode adds secrets to the list; losing one of them is not recoverable:
 - **Host:** the watchdog's lowest `MemAvailable` was 1,820 MiB (floor 600) and its lowest free disk 4.81 GB (floor 3). Afterwards the containers, network, volume and images of the test are gone; the before and after snapshots differ only in memory, swap and home size.
 
 Not covered: the Compose file itself (the flags were passed to `docker run`), Coolify, two instances at once under the container's `mem_limit`, a multi-day run, and a rolling update by an actual platform.
+
+## Custom domains (Cloudflare for SaaS)
+
+Lets a customer serve a project on their own domain ([ADR 0013](adr/0013-custom-domains.md), [REST API](api.md#custom-domains)). ManyForge proves the customer controls the domain with a TXT record, then asks Cloudflare for SaaS to create a **custom hostname** on your zone; Cloudflare validates the customer's CNAME, issues the certificate at its edge and forwards the traffic to your **fallback origin**, which reaches ManyForge exactly like your own sites (through the Tunnel or the proxy, `Host` header unchanged: the customer's host name). Domains are `serve` (the primary, normally `www`) or `redirect` (`308` to the primary). Limits: 5 domains per project, 90 in total, which stays inside Cloudflare's 100 included custom hostnames (verify the current plan terms before relying on that number).
+
+**What you do once, in the Cloudflare dashboard** (the examples use the zone `pinheirodev.com.br`; ManyForge itself never changes DNS or zone settings, it only manages custom hostnames):
+
+1. **Turn on Cloudflare for SaaS** for the zone (SSL/TLS → Custom Hostnames). It may ask for a payment method even though the first 100 hostnames are included.
+2. **Fallback origin.** Create a proxied DNS record `origin.pinheirodev.com.br` that reaches ManyForge the same way your other hostnames do (for a Tunnel: a CNAME to `<tunnel id>.cfargotunnel.com`), then set it under Custom Hostnames → Fallback Origin and wait for **Active**. Whatever sits behind it (Tunnel ingress rule, Nginx Proxy Manager) must accept **any** `Host` (a catch-all rule, not only your own host names), forward to ManyForge's port and keep the `Host` header. Without that, requests for customer hosts never reach ManyForge.
+3. **The CNAME target.** Create a proxied record `sites.pinheirodev.com.br` CNAME → `origin.pinheirodev.com.br`. This is `MANYFORGE_DOMAIN_CNAME_TARGET`: the name customers point their `www` record at.
+4. **An API token for ManyForge:** My Profile → API Tokens → Create Custom Token, permission **Zone → SSL and Certificates → Edit**, resources **Include → Specific zone → `pinheirodev.com.br`**, nothing else. Copy the token once. The zone id is on the zone's Overview page (right column).
+5. **Set the variables in Coolify** (runtime, not build-time; **Literal** on the token) and redeploy:
+
+```sh
+MANYFORGE_DOMAIN_PROVIDER=cloudflare
+MANYFORGE_DOMAIN_CNAME_TARGET=sites.pinheirodev.com.br
+MANYFORGE_CF_ZONE_ID=<32 hex characters>
+MANYFORGE_CF_API_TOKEN=<the token>
+MANYFORGE_CF_ZONE_NAME=pinheirodev.com.br
+```
+
+`docker-compose.coolify.yml` passes them through (empty = off). The server refuses to start with a missing or malformed one and names the variable, never the value. At startup it lists the zone's custom hostnames once and logs any that no domain accounts for (it never deletes them).
+
+**What a customer does** (the API returns exactly this as `dnsInstructions`): create the TXT record `_manyforge.<their host>` = `mf-verify=<token>` and the CNAME `<their host>` → `sites.pinheirodev.com.br`. An apex domain works only if their DNS provider supports CNAME flattening (ALIAS/ANAME); otherwise `www` is the primary and the apex is redirected to it at their registrar. A domain becomes reachable only when its state is `active` (typically minutes after both records exist).
+
+**Operating it.**
+
+- The reconciler checks due domains every 60 seconds (at most about 20 Cloudflare calls per tick, and a `429` pauses it until `Retry-After`) and each active domain once a day. A domain whose CNAME no longer points to Cloudflare for 72 hours is failed and its custom hostname deleted. Deletes are retried until Cloudflare confirms.
+- To see what ManyForge believes, use the API (`GET /v1/projects/:id/domains`) or the `project_domains` table (`state`, `failure_reason`, `cleanup_pending`). Rows are never deleted; removed ones are tombstones.
+- A custom hostname that exists in Cloudflare but in no row is only **reported** at startup (`manyforge-domains: ... not accounted for`). Delete it in the dashboard if it is really an orphan: ManyForge never deletes what it did not record.
+- Rotating the token: create a new one, update `MANYFORGE_CF_API_TOKEN`, redeploy, delete the old token. A revoked token only makes provider calls fail (reported, rescheduled); no state changes by itself.
+- Customer traffic reaches ManyForge through Cloudflare and your proxy like any other, so `MANYFORGE_TRUSTED_PROXIES` and the preview-URL logging advice above apply unchanged.
+
+Not covered by the automated tests: Cloudflare itself (the client is tested against a local fake of its API), real DNS and a real custom hostname end to end. Run one with a domain you own before onboarding a customer.
 
 ## Hostnames and DNS
 

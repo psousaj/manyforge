@@ -75,6 +75,38 @@ const authConfigShape = {
   callbackUrls: z.object({ google: z.string(), github: z.string() }).describe("Redirect URI to register with each provider"),
 };
 
+const DOMAIN_HOSTNAME = z
+  .string()
+  .regex(/^[A-Za-z0-9.-]{4,253}$/, "malformed host name")
+  .describe("The customer's host name, for example www.example.com.br (letters, digits, dots and hyphens)");
+const DNS_INSTRUCTION = z.object({
+  type: z.enum(["TXT", "CNAME"]),
+  name: z.string().describe("Fully qualified record name"),
+  value: z.string(),
+  purpose: z.enum(["verification", "routing"]),
+  required: z.boolean(),
+  note: z.string(),
+});
+/** What the domain tools return for one domain. Never a credential; the TXT value is public by design. */
+const DOMAIN_VIEW = z.object({
+  hostname: z.string(),
+  state: z.enum(["pending_verification", "verifying", "active", "failed", "removed"]).describe("Only active serves traffic"),
+  failureReason: z.enum(["verification_expired", "activation_timeout", "dns_moved", "provider_blocked", "claimed_elsewhere"]).optional().describe("Present only when state is failed"),
+  mode: z.enum(["serve", "redirect"]),
+  primary: z.boolean(),
+  redirectsTo: z.string().optional().describe("Where a redirect domain sends visitors"),
+  providerStatus: z.string().nullable(),
+  sslStatus: z.string().nullable(),
+  url: z.string().optional().describe("Present only once the domain is active"),
+  authCallbackUrls: z.record(z.string(), z.string()).optional().describe("Primary domain: the redirect URIs to register with each OAuth provider"),
+  dnsInstructions: z.array(DNS_INSTRUCTION).describe("The DNS records the customer must create, in order"),
+  createdAt: z.string(),
+  verifiedAt: z.string().nullable(),
+  activatedAt: z.string().nullable(),
+  lastCheckedAt: z.string().nullable(),
+});
+const domainShape = { projectId: z.string(), ...DOMAIN_VIEW.shape };
+
 const ENV_NAME = z
   .string()
   .regex(/^[A-Z_][A-Z0-9_]{0,127}$/, "malformed variable name")
@@ -623,6 +655,65 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       run: async ({ project_id, provider }) => {
         await client.removeAuthProvider(project_id, provider);
         return { projectId: project_id, provider, removed: true };
+      },
+    }),
+    defineTool({
+      name: "add_domain",
+      title: "Add custom domain",
+      description:
+        "Claims a customer-owned host name for the project and returns the DNS records the customer must create (dnsInstructions, in order: first the TXT proof, then the CNAME). The domain starts as pending_verification and serves nothing; nothing is created at the CDN yet. The first domain of a project becomes its primary (normally use www.<domain>); every other domain redirects (308) to the primary. An apex (bare) domain works only if the customer's DNS supports CNAME flattening; otherwise add www as the primary and redirect the apex at their registrar. Repeating the call for a name the project already has returns it unchanged. Give the customer the records, then call verify_domain until the state is active. Errors: invalid_hostname, reserved_hostname (422), domain_taken (409), domain_limit (429: at most 5 per project), primary_exists (409), domains_unavailable (503).",
+      inputSchema: z.strictObject({
+        project_id: PROJECT_ID,
+        hostname: z.string().min(1).max(253).describe("The customer's host name, for example www.example.com.br: lowercase ASCII, at least two labels, no scheme, port, wildcard or trailing dot; international names in their xn-- form"),
+        primary: z.boolean().optional().describe("Leave out normally: the first domain is the primary and later ones redirect to it. true asks for the primary (409 primary_exists if there is one), false adds a redirect"),
+        mode: z.enum(["serve", "redirect"]).optional().describe("Same intent as primary: serve is the primary, redirect a secondary. Leave out normally"),
+      }),
+      outputSchema: domainShape,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, hostname, primary, mode }) => ({
+        projectId: project_id,
+        ...(await client.addDomain(project_id, { hostname, ...(primary !== undefined ? { primary } : {}), ...(mode !== undefined ? { mode } : {}) })),
+      }),
+    }),
+    defineTool({
+      name: "verify_domain",
+      title: "Verify custom domain",
+      description:
+        "Checks a domain now: the TXT proof while it is pending_verification, then the CDN's validation and certificate while it is verifying. Call it again after the customer says the DNS records are in place, and keep calling (every 30 to 60 seconds) until the state is active; it never fails because DNS or the CDN is slow, the state simply does not move. Do not tell the customer the domain is live, and do not publish for it, until the state is active and url is present. failed means it will not progress (failureReason says why): remove_domain and add it again after fixing the cause. Calls within a few seconds of each other are answered from the stored state.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, hostname: DOMAIN_HOSTNAME }),
+      outputSchema: domainShape,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, hostname }) => ({ projectId: project_id, ...(await client.verifyDomain(project_id, hostname)) }),
+    }),
+    defineTool({
+      name: "get_domains",
+      title: "List custom domains",
+      description: "Read-only. Every domain of the project (not removed) with its state, mode, primary flag and the DNS records still to create.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID }),
+      outputSchema: { projectId: z.string(), domains: z.array(DOMAIN_VIEW) },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id }) => ({ projectId: project_id, domains: await client.listDomains(project_id) }),
+    }),
+    defineTool({
+      name: "get_domain",
+      title: "Get custom domain",
+      description: "Read-only. One domain of the project: its state, failure reason, mode, primary flag, url (once active), the OAuth callback URLs (primary only) and the DNS records still to create. 404 domain_not_found for an unknown name.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, hostname: DOMAIN_HOSTNAME }),
+      outputSchema: domainShape,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, hostname }) => ({ projectId: project_id, ...(await client.getDomain(project_id, hostname)) }),
+    }),
+    defineTool({
+      name: "remove_domain",
+      title: "Remove custom domain",
+      description:
+        "DESTRUCTIVE: the domain stops serving at once (visitors on that host get an error) and its certificate is released; the project's own site address keeps working. The primary domain cannot be removed while the project has other domains (409 primary_in_use): remove the others first. Call it only when the user asked for it.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, hostname: DOMAIN_HOSTNAME }),
+      outputSchema: { projectId: z.string(), hostname: z.string(), removed: z.literal(true).describe("The domain is no longer configured") },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      run: async ({ project_id, hostname }) => {
+        await client.removeDomain(project_id, hostname);
+        return { projectId: project_id, hostname: hostname.toLowerCase(), removed: true };
       },
     }),
     ...(options.surface === "remote"

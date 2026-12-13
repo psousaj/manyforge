@@ -46,7 +46,7 @@ GitHub `blocked_by` links add no constraints to this map; the issue bodies are t
 | #12 | M3 | #11 | MCP tools and TypeScript SDK on the #11 API and shared services |
 | #13 | M3 | #11 | Optional dashboard consuming the #11 API; it does not require #12 |
 | #14 | M4 | #7, #8–#11 | Dynamic hosting on the typed runtime adapter and the deployment lifecycle |
-| #15 | M5 | #9, #10; #14 for dynamic upstreams | Domain ownership and TLS on the gateway lifecycle; dynamic sites also need #14 |
+| #15 | M5 | #9, #10; #14 for dynamic upstreams | Domain ownership and TLS on the gateway lifecycle; dynamic sites also need #14. Code, API, MCP and docs landed ([ADR 0013](docs/adr/0013-custom-domains.md)); **open**: the real Cloudflare for SaaS setup and an end-to-end run with a real domain |
 | #16 | M6 | M0 findings; #14 | Native Linux and OCI distribution of the validated runtime |
 | #17 | M6 | #6, #10, #16 | Backup/restore and migration over durable state and both distribution modes |
 | #18 | M7 | M0 #3 baselines; #10 retention | Advanced quotas and garbage collection extending baseline limits; runtime quota work follows #14 |

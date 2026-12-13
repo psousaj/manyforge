@@ -270,8 +270,8 @@ describe("one source of truth for the agent guide", () => {
     const names = new Set((await client.listTools()).tools.map((tool) => tool.name));
     const mcpPage = (await get("/docs/mcp")).text.replaceAll("<code>", "`").replaceAll("</code>", "`");
     for (const text of [AGENT_GUIDE, mcpPage]) {
-      for (const [, name] of text.matchAll(/`((?:create|begin|put|finish|abort|get|set|remove|list|revoke|delete|publish|rollback)_?[a-z_]*)`/g)) {
-        if (/^(?:create_project|begin_upload|put_files|finish_upload|abort_upload|create_preview|get_releases|get_runtime_status|get_rollout|get_logs|restart_preview|get_guide|get_auth_config|set_auth_enabled|set_auth_provider|remove_auth_provider|list_oauth_clients|revoke_oauth_client|delete_preview|publish|rollback)$/.test(name as string)) {
+      for (const [, name] of text.matchAll(/`((?:create|begin|put|finish|abort|get|set|remove|list|revoke|delete|publish|rollback|add|verify)_?[a-z_]*)`/g)) {
+        if (/^(?:create_project|begin_upload|put_files|finish_upload|abort_upload|create_preview|get_releases|get_runtime_status|get_rollout|get_logs|restart_preview|get_guide|get_auth_config|set_auth_enabled|set_auth_provider|remove_auth_provider|add_domain|verify_domain|get_domains|get_domain|remove_domain|list_oauth_clients|revoke_oauth_client|delete_preview|publish|rollback)$/.test(name as string)) {
           expect([name, names.has(name as string)]).toEqual([name, true]);
         }
       }

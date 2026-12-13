@@ -225,6 +225,48 @@ export type AuthProviderCredentials = {
   /** Default true. */
   readonly enabled?: boolean;
 };
+/** A custom domain's lifecycle state. Only `active` serves traffic. */
+export type DomainState = "pending_verification" | "verifying" | "active" | "failed" | "removed";
+export type DomainFailureReason = "verification_expired" | "activation_timeout" | "dns_moved" | "provider_blocked" | "claimed_elsewhere";
+/** One DNS record the customer must create, in the order to create them. */
+export type DnsInstruction = {
+  type: "TXT" | "CNAME";
+  /** Fully qualified record name. */
+  name: string;
+  value: string;
+  purpose: "verification" | "routing";
+  required: boolean;
+  note: string;
+};
+/** A customer-owned domain of a project. Never contains a credential; the TXT value is public by design. */
+export type DomainInfo = {
+  hostname: string;
+  state: DomainState;
+  /** Fixed reason code; present only when `state` is `failed`. */
+  failureReason?: DomainFailureReason;
+  mode: "serve" | "redirect";
+  primary: boolean;
+  /** Where a redirect domain sends visitors (the project's active primary), when there is one. */
+  redirectsTo?: string;
+  providerStatus: string | null;
+  sslStatus: string | null;
+  /** Present once the domain is active: tell the customer the domain is live only when this exists. */
+  url?: string;
+  /** Present on the primary domain: the redirect URIs to register with each OAuth provider. */
+  authCallbackUrls?: Record<string, string>;
+  dnsInstructions: DnsInstruction[];
+  createdAt: string;
+  verifiedAt: string | null;
+  activatedAt: string | null;
+  lastCheckedAt: string | null;
+};
+export type AddDomain = {
+  /** Lowercase ASCII host name of at least two labels (international names in their `xn--` form). */
+  hostname: string;
+  /** `redirect` adds a secondary domain; `serve` asks for the primary. Normally leave both out: the first domain is the primary. */
+  mode?: "serve" | "redirect";
+  primary?: boolean;
+};
 export type ArtifactManifestInput = { readonly version: 1; readonly entries: readonly ArtifactEntry[] };
 /** In-memory files by path, or a function streaming the bytes of one manifest entry. */
 export type ArtifactFiles = Readonly<Record<string, string | Uint8Array>> | ArtifactFileSource;
@@ -253,6 +295,12 @@ function projectSegment(projectId: string): string {
 function authProviderArg(value: unknown): AuthProviderId {
   if (value !== "google" && value !== "github") invalidArgument("provider must be google or github");
   return value as AuthProviderId;
+}
+function hostnameSegment(value: unknown): string {
+  if (typeof value !== "string" || value.length < 4 || value.length > 253 || !/^[A-Za-z0-9.-]+$/.test(value)) {
+    invalidArgument("hostname must be a host name of letters, digits, dots and hyphens");
+  }
+  return encodeURIComponent(value as string);
 }
 function digestArg(value: unknown, name: string): string {
   if (typeof value !== "string" || !SHA256_HEX.test(value)) invalidArgument(`${name} must be 64 lowercase hex characters`);
@@ -941,6 +989,59 @@ export function createClient(options: ClientOptions) {
       await json("DELETE", `/v1/projects/${segment}/auth/providers/${provider}`, undefined, opts);
     },
 
+    /**
+     * Claims a host name for the project (`pending_verification`; nothing is created anywhere yet). The result lists the DNS
+     * records the customer must create, in order. Repeating the call for a name the project already has returns it (not an
+     * error). Errors: `invalid_hostname`, `reserved_hostname` (422), `domain_taken` (409), `domain_limit` (429),
+     * `primary_exists` (409), `domains_unavailable` (503).
+     */
+    async addDomain(projectId: string, domain: AddDomain, opts?: RequestOptions): Promise<DomainInfo> {
+      const segment = projectSegment(projectId);
+      if (typeof domain?.hostname !== "string") invalidArgument("hostname must be a string");
+      if (domain.mode !== undefined && domain.mode !== "serve" && domain.mode !== "redirect") invalidArgument('mode must be "serve" or "redirect"');
+      if (domain.primary !== undefined && typeof domain.primary !== "boolean") invalidArgument("primary must be a boolean");
+      const body = { hostname: domain.hostname, ...(domain.mode !== undefined ? { mode: domain.mode } : {}), ...(domain.primary !== undefined ? { primary: domain.primary } : {}) };
+      return domainInfo((await json("POST", `/v1/projects/${segment}/domains`, body, opts)).json);
+    },
+
+    /** Checks the DNS proof (or the provider) now. It never fails because DNS or the provider is down: the state just does not move. Repeat until `state` is `active`. */
+    async verifyDomain(projectId: string, hostname: string, opts?: RequestOptions): Promise<DomainInfo> {
+      const segment = projectSegment(projectId);
+      const host = hostnameSegment(hostname);
+      return domainInfo((await json("POST", `/v1/projects/${segment}/domains/${host}/verify`, undefined, opts)).json);
+    },
+
+    async listDomains(projectId: string, opts?: RequestOptions): Promise<DomainInfo[]> {
+      const segment = projectSegment(projectId);
+      const o = rec((await json("GET", `/v1/projects/${segment}/domains`, undefined, opts)).json, "domains");
+      if (!Array.isArray(o.domains)) return invalidResponse("domains");
+      return (o.domains as unknown[]).map(domainInfo);
+    },
+
+    async getDomain(projectId: string, hostname: string, opts?: RequestOptions): Promise<DomainInfo> {
+      const segment = projectSegment(projectId);
+      const host = hostnameSegment(hostname);
+      return domainInfo((await json("GET", `/v1/projects/${segment}/domains/${host}`, undefined, opts)).json);
+    },
+
+    /** Promotes an active domain to primary (`primary: true`; the old primary becomes a redirect). Only `active` domains can be promoted (`domain_not_active`). */
+    async updateDomain(projectId: string, hostname: string, update: { mode?: "serve" | "redirect"; primary?: boolean }, opts?: RequestOptions): Promise<DomainInfo> {
+      const segment = projectSegment(projectId);
+      const host = hostnameSegment(hostname);
+      if (update?.mode === undefined && update?.primary === undefined) invalidArgument("mode or primary is required");
+      if (update.mode !== undefined && update.mode !== "serve" && update.mode !== "redirect") invalidArgument('mode must be "serve" or "redirect"');
+      if (update.primary !== undefined && typeof update.primary !== "boolean") invalidArgument("primary must be a boolean");
+      const body = { ...(update.mode !== undefined ? { mode: update.mode } : {}), ...(update.primary !== undefined ? { primary: update.primary } : {}) };
+      return domainInfo((await json("PATCH", `/v1/projects/${segment}/domains/${host}`, body, opts)).json);
+    },
+
+    /** Destructive: the domain stops serving at once and its certificate is released. The primary cannot be removed while the project has other domains (`primary_in_use`). */
+    async removeDomain(projectId: string, hostname: string, opts?: RequestOptions): Promise<void> {
+      const segment = projectSegment(projectId);
+      const host = hostnameSegment(hostname);
+      await json("DELETE", `/v1/projects/${segment}/domains/${host}`, undefined, opts);
+    },
+
     async listReleases(
       projectId: string,
       query: { readonly limit?: number; readonly beforeSeq?: number } = {},
@@ -1001,6 +1102,49 @@ function authConfig(value: unknown): AuthConfig {
     authUrl: str(o, "authUrl"),
     callbackUrls: { google: str(callbacks, "google"), github: str(callbacks, "github") },
   };
+}
+
+const DOMAIN_STATES: readonly string[] = ["pending_verification", "verifying", "active", "failed", "removed"];
+const DOMAIN_FAILURES: readonly string[] = ["verification_expired", "activation_timeout", "dns_moved", "provider_blocked", "claimed_elsewhere"];
+
+function domainInfo(value: unknown): DomainInfo {
+  const o = rec(value, "domain");
+  const state = str(o, "state");
+  if (!DOMAIN_STATES.includes(state)) invalidResponse("state");
+  const mode = str(o, "mode");
+  if (mode !== "serve" && mode !== "redirect") invalidResponse("mode");
+  if (!Array.isArray(o.dnsInstructions)) invalidResponse("dnsInstructions");
+  const info: DomainInfo = {
+    hostname: str(o, "hostname"),
+    state: state as DomainState,
+    mode: mode as "serve" | "redirect",
+    primary: bool(o, "primary"),
+    providerStatus: nullableStr(o, "providerStatus"),
+    sslStatus: nullableStr(o, "sslStatus"),
+    dnsInstructions: (o.dnsInstructions as unknown[]).map((raw) => {
+      const r = rec(raw, "dns instruction");
+      const type = str(r, "type");
+      const purpose = str(r, "purpose");
+      if ((type !== "TXT" && type !== "CNAME") || (purpose !== "verification" && purpose !== "routing")) invalidResponse("dns instruction");
+      return { type: type as "TXT" | "CNAME", name: str(r, "name"), value: str(r, "value"), purpose: purpose as "verification" | "routing", required: bool(r, "required"), note: str(r, "note") };
+    }),
+    createdAt: str(o, "createdAt"),
+    verifiedAt: nullableStr(o, "verifiedAt"),
+    activatedAt: nullableStr(o, "activatedAt"),
+    lastCheckedAt: nullableStr(o, "lastCheckedAt"),
+  };
+  if (o.failureReason !== undefined) {
+    const reason = str(o, "failureReason");
+    if (!DOMAIN_FAILURES.includes(reason)) invalidResponse("failureReason");
+    info.failureReason = reason as DomainFailureReason;
+  }
+  if (o.redirectsTo !== undefined) info.redirectsTo = str(o, "redirectsTo");
+  if (o.url !== undefined) info.url = str(o, "url");
+  if (o.authCallbackUrls !== undefined) {
+    const callbacks = rec(o.authCallbackUrls, "authCallbackUrls");
+    info.authCallbackUrls = Object.fromEntries(Object.keys(callbacks).map((key) => [key, str(callbacks, key)]));
+  }
+  return info;
 }
 
 function releaseChange(value: unknown): ReleaseChange {
