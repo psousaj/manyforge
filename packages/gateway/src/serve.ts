@@ -3,7 +3,7 @@
  * per-file integrity checks and the bounded descriptor cache. Each gateway supplies only its own
  * host parsing, access control and `ServePolicy` (cache and robots headers).
  */
-import { ArtifactStoreError, RUNTIME_DIRECTORY, type AnyArtifactStore, type ArtifactDescriptor, type ArtifactEntry, type ArtifactFile } from "@manyforge/artifacts";
+import { ArtifactStoreError, hasRuntimeDescriptor, RUNTIME_DIRECTORY, type AnyArtifactStore, type ArtifactDescriptor, type ArtifactEntry, type ArtifactFile } from "@manyforge/artifacts";
 import { resolveEntry, type ServePath } from "./path";
 
 /** The descriptor cache holds at most this many artifacts and this many manifest entries in total. */
@@ -161,7 +161,12 @@ export async function loadOr503(
   digest: string,
 ): Promise<LoadedArtifact | undefined | Response> {
   try {
-    return await load(projectId, digest);
+    const loaded = await load(projectId, digest);
+    // Fail closed on the manifest (the truth about what the artifact is): a dynamic artifact that reaches the static
+    // path (hosting not wired, or a restored database that lost the artifact_runtimes row) must never have its server
+    // code and files served as a static site. It will not recover by itself, so there is no Retry-After.
+    if (loaded !== undefined && hasRuntimeDescriptor(loaded.descriptor.manifest)) return bare(503);
+    return loaded;
   } catch (error) {
     const response = storageFailureResponse(error);
     if (response !== undefined) return response;

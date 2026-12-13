@@ -602,7 +602,15 @@ export function createManagementApp(deps: ManagementDeps) {
     siteUrl: siteUrl(result.release.projectId),
   });
 
-  const isDynamic = (projectId: string, digest: string): boolean => runtimes.get(projectId, digest) !== undefined;
+  /**
+   * Whether an artifact is dynamic. The manifest is the truth (a restored database may have lost the derived
+   * `artifact_runtimes` row); the row is also honoured. Either one makes it dynamic.
+   */
+  async function isDynamic(projectId: string, digest: string): Promise<boolean> {
+    if (runtimes.get(projectId, digest) !== undefined) return true;
+    const descriptor = await artifacts.lookup(projectId, digest);
+    return descriptor !== undefined && hasRuntimeDescriptor(descriptor.manifest);
+  }
 
   function requireHosting(): HostingBackend {
     if (deps.hosting === undefined) throw runtimeUnavailable();
@@ -648,7 +656,7 @@ export function createManagementApp(deps: ManagementDeps) {
   async function changeRelease(kind: "publish" | "rollback", projectId: string, digest: string, expectedCurrentDigest: string | null): Promise<Response> {
     const hosting = deps.hosting;
     if (hosting === undefined) {
-      if (isDynamic(projectId, digest)) throw runtimeUnavailable();
+      if (await isDynamic(projectId, digest)) throw runtimeUnavailable();
       const result =
         kind === "publish"
           ? releases.publish({ projectId, digest, expectedCurrentDigest })
@@ -856,7 +864,7 @@ export function createManagementApp(deps: ManagementDeps) {
           throw new ApiError(400, "invalid_request", "ttlSeconds must be an integer from 1 to 604800");
         }
         await requireArtifact(params.id, digest);
-        const dynamic = isDynamic(params.id, digest);
+        const dynamic = await isDynamic(params.id, digest);
         if (dynamic && deps.hosting === undefined) throw runtimeUnavailable();
         const created = previews.create({ projectId: params.id, digest, ttlMs: ttl * 1000 });
         if (!created.ok) throw notFound();
@@ -1023,11 +1031,11 @@ export function createManagementApp(deps: ManagementDeps) {
 
     .get(
       "/v1/projects/:id/runtime",
-      ({ request, params }) => {
+      async ({ request, params }) => {
         authorizeProject(request, params.id);
         const hosting = requireHosting();
         const current = releases.current(params.id);
-        const dynamic = current !== undefined && isDynamic(params.id, current.digest);
+        const dynamic = current !== undefined && (await isDynamic(params.id, current.digest));
         const status = hosting.supervisor.status();
         const mine = status.instances.filter((instance) => instance.projectId === params.id);
         const live = current === undefined ? undefined : mine.find((instance) => instance.kind === "production" && instance.digest === current.digest);

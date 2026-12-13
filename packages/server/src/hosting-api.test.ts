@@ -5,7 +5,9 @@
  * as the only way a release moves, per-project authorization, redaction and bounds.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { PreviewStore } from "@manyforge/storage";
+import { PreviewStore, ReleaseStore } from "@manyforge/storage";
+import { createServer } from "./server";
+import { projectSiteLabel } from "@manyforge/gateway";
 import { api, call, createProject, MGMT, setup, uploadInit, type Env } from "./test-support";
 import { encodeArtifactUpload } from "./upload-format";
 
@@ -409,5 +411,52 @@ describe("runtime, logs and rollouts", () => {
     const restart = await api(env.server, `/v1/projects/${id}/previews/${"a".repeat(32)}/restart`, token, "POST");
     expect(restart.json.error.code).toBe("runtime_unavailable");
     env = undefined as never;
+  });
+});
+
+describe("a dynamic artifact is never served as files (audit M1)", () => {
+  async function dynamicStraightIntoTheStore(e: Env, projectId: string) {
+    const files = site("v1");
+    const entries = Object.entries(files)
+      .map(([path, text]) => ({ path, size: Buffer.byteLength(text), sha256: new Bun.CryptoHasher("sha256").update(text).digest("hex") }))
+      .sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+    const { artifact } = await e.artifacts.commit({ projectId, manifest: { version: 1, entries }, files: entries.map((x) => ({ path: x.path, chunks: [new TextEncoder().encode(files[x.path] as string)] })) });
+    return artifact.digest; // committed without the derived artifact_runtimes row, like a database restored without it
+  }
+
+  test("static mode with a live dynamic digest serves nothing, and a row-less dynamic artifact cannot be previewed or published", async () => {
+    const e = (await setup({ mode: "static-artifact-only" })) as Fixture;
+    env = e;
+    const { id, token } = await createProject(e);
+    const digest = await dynamicStraightIntoTheStore(e, id);
+    expect(e.storage.sqlite.query("SELECT count(*) AS n FROM artifact_runtimes").get()).toEqual({ n: 0 });
+    // the REST surface refuses it by its manifest, not by the missing row
+    for (const [path, body] of [[`/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 }], [`/v1/projects/${id}/publish`, { digest, expectedCurrentDigest: null }]] as const) {
+      const reply = await api(e.server, path, token, "POST", body);
+      expect([path, reply.status, reply.json.error.code]).toEqual([path, 503, "runtime_unavailable"]);
+    }
+    // even when the pointer got there some other way, the gateways answer 503 with no content
+    const preview = new PreviewStore(e.storage.db).create({ projectId: id, digest, ttlMs: 600_000 });
+    expect(preview.ok).toBe(true);
+    expect(new ReleaseStore(e.storage.db).publish({ projectId: id, digest, expectedCurrentDigest: null }).ok).toBe(true);
+    const host = `${projectSiteLabel(id)}.forge-sites.example`;
+    for (const path of ["/", "/client/index.html", "/server/entry.mjs"]) {
+      const reply = await call(e.server, host, path);
+      expect([path, reply.status, reply.text]).toEqual([path, 503, ""]);
+    }
+  });
+
+  test("a live dynamic release whose server is restarted in static mode keeps serving nothing", async () => {
+    const e = await start();
+    const { id } = await liveRelease(e);
+    const stat = createServer({
+      config: { mode: "static-artifact-only", managementHost: MGMT, previewBaseDomain: "forge-previews.example", siteBaseDomain: "forge-sites.example", previewSecret: new Uint8Array(32).fill(9) },
+      storage: e.storage,
+      artifacts: e.artifacts,
+      clock: () => e.clock.now,
+      observePeer: () => undefined,
+    });
+    const reply = await call(stat, `${projectSiteLabel(id)}.forge-sites.example`, "/client/index.html");
+    expect([reply.status, reply.text]).toEqual([503, ""]);
   });
 });
