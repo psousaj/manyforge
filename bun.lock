@@ -37,6 +37,13 @@
         "@types/pg": "8.23.1",
       },
     },
+    "packages/boxlite-runtime": {
+      "name": "@manyforge/boxlite-runtime",
+      "dependencies": {
+        "@boxlite-ai/boxlite": "0.16.4",
+        "@manyforge/sandbox": "workspace:*",
+      },
+    },
     "packages/data-service": {
       "name": "@manyforge/data-service",
       "dependencies": {
@@ -143,6 +150,14 @@
 
     "@borewit/text-codec": ["@borewit/text-codec@0.2.3", "", {}, "sha512-49CycTz1aAZmvFcwkeFyhud1HUmRIB5Tabf7ALV+VA4Iu85MTfz2cUwzPagMFAdVBvrWdkCxG67I30tUwwpKsw=="],
 
+    "@boxlite-ai/boxlite": ["@boxlite-ai/boxlite@0.16.4", "", { "optionalDependencies": { "@boxlite-ai/boxlite-darwin-arm64": "0.16.4", "@boxlite-ai/boxlite-linux-arm64-gnu": "0.16.4", "@boxlite-ai/boxlite-linux-x64-gnu": "0.16.4" }, "peerDependencies": { "playwright-core": ">=1.58.0" }, "optionalPeers": ["playwright-core"] }, "sha512-fWx0p8jNLYrEuXmbiQapT4riuGY9PxvL2+fKvDyEuznPZE2uU7bKQ6LDncSdrZ48pJEnFHTDPZODqsv1fhV9gg=="],
+
+    "@boxlite-ai/boxlite-darwin-arm64": ["@boxlite-ai/boxlite-darwin-arm64@0.16.4", "", { "os": "darwin", "cpu": "arm64" }, "sha512-TQwwnoMWWgzIMaj9OvxmrYy9+3rc5iylylW0vIaF00BE45asu12989BngEWVe8pPmyq/KBi4zrYVnCsu+qgw5A=="],
+
+    "@boxlite-ai/boxlite-linux-arm64-gnu": ["@boxlite-ai/boxlite-linux-arm64-gnu@0.16.4", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-shRimbEIw55HIvbhEX8/gfbhmG7fD6ltVx8VDuwOOovgw/QpG9y9qGPoE7ogjyAPBpqTGLRa7sHxSMBb6WOMdg=="],
+
+    "@boxlite-ai/boxlite-linux-x64-gnu": ["@boxlite-ai/boxlite-linux-x64-gnu@0.16.4", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-CtZ3MD6nxLjTkF1O9P5olQrFcB69BDKMYZwj5/eZmh+uGS+eaN7+GqJyxxISYFB9LHaauGslCI/xprI0KmjCUA=="],
+
     "@hono/node-server": ["@hono/node-server@2.1.11", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog=="],
 
     "@manyforge/artifacts": ["@manyforge/artifacts@workspace:packages/artifacts"],
@@ -150,6 +165,8 @@
     "@manyforge/auth": ["@manyforge/auth@workspace:packages/auth-client"],
 
     "@manyforge/auth-service": ["@manyforge/auth-service@workspace:packages/auth-service"],
+
+    "@manyforge/boxlite-runtime": ["@manyforge/boxlite-runtime@workspace:packages/boxlite-runtime"],
 
     "@manyforge/data-service": ["@manyforge/data-service@workspace:packages/data-service"],
 

@@ -88,6 +88,23 @@ describe("validateSandboxSpec", () => {
     ]);
   });
 
+  test("accepts public internet egress and validates declared ports", () => {
+    expect(validateSandboxSpec(validSpec({ network: { mode: "public_internet" } }))).toEqual([]);
+    expect(validateSandboxSpec(validSpec({ ports: [80, 8080] }))).toEqual([]);
+    expect(fields(validSpec({ ports: [0, 70000, 80, 80, 1.5] }))).toEqual([
+      "ports[0]:invalid_network",
+      "ports[1]:invalid_network",
+      "ports[3]:invalid_network",
+      "ports[4]:invalid_network",
+    ]);
+    expect(fields(validSpec({ ports: Array.from({ length: 17 }, (_, i) => i + 1) }))).toEqual([
+      "ports:invalid_network",
+    ]);
+    expect(fields(validSpec({ network: { mode: "anything" } as never }))).toEqual([
+      "network:invalid_network",
+    ]);
+  });
+
   test("scopes volumes to the owning project with safe, unique mount paths", () => {
     const mount = { projectId: "proj_1", volumeId: "vol_1", readOnly: false };
     expect(
@@ -151,6 +168,13 @@ describe("capabilities", () => {
     ).toEqual(["network_allowlist", "volumes"]);
   });
 
+  test("derives capabilities for public internet egress and declared ports", () => {
+    expect(
+      requiredCapabilities(validSpec({ network: { mode: "public_internet" }, ports: [8080] })),
+    ).toEqual(["network_public_internet", "expose_port"]);
+    expect(requiredCapabilities(validSpec({ ports: [] }))).toEqual(["network_none"]);
+  });
+
   test("fails explicitly instead of silently ignoring an unsupported capability", () => {
     try {
       assertSupportedSpec(validSpec(), none);
@@ -170,15 +194,18 @@ describe("SandboxError", () => {
   const details: readonly SandboxErrorDetail[] = [
     { code: "unsupported_capability", capability: "exec" },
     { code: "invalid_spec", issues: [{ field: "network", reason: "invalid_network" }] },
+    { code: "invalid_request", field: "sandboxPath", reason: "invalid_path" },
     { code: "capacity_exhausted" },
     { code: "timeout" },
+    { code: "cancelled" },
+    { code: "workload_exited", exitCode: 3 },
     { code: "unavailable_runtime" },
     { code: "conflict" },
     { code: "not_found" },
   ];
 
   test("formats every documented code and exposes it", () => {
-    expect(new Set(details.map((detail) => detail.code)).size).toBe(7);
+    expect(new Set(details.map((detail) => detail.code)).size).toBe(10);
     for (const detail of details) {
       const error = new SandboxError(detail);
       expect(error.code).toBe(detail.code);

@@ -11,6 +11,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const IMAGE_REFERENCE = /^[a-z0-9][a-z0-9._:/-]{0,254}@sha256:([0-9a-f]{64})$/;
 const RESOURCE_FIELDS = ["cpuCount", "memoryMiB", "diskMiB", "maxLifetimeSeconds"] as const;
 const MAX_MOUNT_PATH = 4096;
+export const MAX_EXPOSED_PORTS = 16;
 
 function isPositiveInteger(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -83,8 +84,23 @@ export function validateSandboxSpec(spec: SandboxCreateSpec): readonly SpecIssue
         }
       });
     }
-  } else if (network?.mode !== "none") {
+  } else if (network?.mode !== "none" && network?.mode !== "public_internet") {
     add("network", "invalid_network");
+  }
+
+  if (spec.ports !== undefined) {
+    const ports: unknown = spec.ports;
+    if (!Array.isArray(ports) || ports.length > MAX_EXPOSED_PORTS) {
+      add("ports", "invalid_network");
+    } else {
+      const seen = new Set<unknown>();
+      ports.forEach((port, index) => {
+        if (!isPositiveInteger(port) || (port as number) > 65535 || seen.has(port)) {
+          add(`ports[${index}]`, "invalid_network");
+        }
+        seen.add(port);
+      });
+    }
   }
 
   const seenPaths = new Set<string>();
@@ -120,9 +136,14 @@ export function assertValidSandboxSpec(spec: SandboxCreateSpec): void {
 /** Capabilities an adapter must provide to honour this spec as declared. */
 export function requiredCapabilities(spec: SandboxCreateSpec): readonly SandboxCapability[] {
   const required: SandboxCapability[] = [
-    spec.network.mode === "none" ? "network_none" : "network_allowlist",
+    spec.network.mode === "none"
+      ? "network_none"
+      : spec.network.mode === "public_internet"
+        ? "network_public_internet"
+        : "network_allowlist",
   ];
   if (spec.volumes.length > 0) required.push("volumes");
+  if ((spec.ports ?? []).length > 0) required.push("expose_port");
   return required;
 }
 

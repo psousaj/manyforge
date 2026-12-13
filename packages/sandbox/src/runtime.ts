@@ -4,7 +4,8 @@
  * This is a contract only. Declaring a field here does not enforce it: each
  * adapter must enforce (or reject via `unsupported_capability`) every bound,
  * network intent and volume scope, and must never fall back to host execution.
- * Stop and destroy are idempotent. Untrusted values are passed as structured
+ * Start, stop and destroy are idempotent, and creating a sandbox for an owner and purpose that already has an
+ * identical live sandbox returns that sandbox (a different spec for it fails with `conflict`). Untrusted values are passed as structured
  * data (argv arrays), never interpolated into a shell string.
  */
 
@@ -34,10 +35,17 @@ export type NetworkDestination = {
   readonly port: number;
 };
 
-/** Intent only; the adapter decides how (and whether) to enforce it. */
+/**
+ * Intent only; the adapter decides how (and whether) to enforce it.
+ * - `none`: no egress.
+ * - `allowlist`: only the listed host:port destinations. Needs per-destination and per-port enforcement.
+ * - `public_internet`: egress to public internet addresses only; never private, loopback, link-local,
+ *   shared (CGNAT), metadata, multicast or host addresses. No port or hostname granularity.
+ */
 export type NetworkIntent =
   | { readonly mode: "none" }
-  | { readonly mode: "allowlist"; readonly destinations: readonly NetworkDestination[] };
+  | { readonly mode: "allowlist"; readonly destinations: readonly NetworkDestination[] }
+  | { readonly mode: "public_internet" };
 
 export type SandboxVolumeMount = {
   readonly projectId: string;
@@ -59,6 +67,11 @@ export type SandboxCreateSpec = {
   readonly resources: SandboxResources;
   readonly network: NetworkIntent;
   readonly volumes: readonly SandboxVolumeMount[];
+  /**
+   * Guest TCP ports the management side may reach through `exposePort`/`serve`. They are fixed at
+   * creation because the runtime publishes them when the instance is created. Omitted means none.
+   */
+  readonly ports?: readonly number[];
 };
 
 export type SandboxCapabilities = Readonly<Record<SandboxCapability, boolean>>;
@@ -103,6 +116,8 @@ export type CopyInRequest = {
   readonly hostPath: string;
   readonly sandboxPath: string;
   readonly maxBytes: number;
+  /** When set, the adapter refuses the copy unless the bytes it stages hash to this lowercase sha256 hex. */
+  readonly expectedSha256?: string;
 };
 
 export type CopyOutRequest = {
@@ -113,6 +128,18 @@ export type CopyOutRequest = {
 
 export type ExposePortRequest = {
   readonly port: number;
+};
+
+/**
+ * Start a long-lived process listening on a declared guest port and return its private endpoint once it
+ * accepts connections. `readyTimeoutMs` is mandatory; the process lives until the sandbox stops.
+ */
+export type ServeRequest = {
+  readonly argv: readonly [string, ...string[]];
+  readonly port: number;
+  readonly readyTimeoutMs: number;
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
 };
 
 export type SandboxStats = {
@@ -133,6 +160,7 @@ export interface SandboxRuntime {
   copyIn(id: SandboxId, request: CopyInRequest): Promise<void>;
   copyOut(id: SandboxId, request: CopyOutRequest): Promise<void>;
   exposePort(id: SandboxId, request: ExposePortRequest): Promise<PrivateEndpoint>;
+  serve(id: SandboxId, request: ServeRequest): Promise<PrivateEndpoint>;
   inspect(id: SandboxId): Promise<SandboxInfo>;
   list(filter?: SandboxListFilter): Promise<readonly SandboxInfo[]>;
   stats(id: SandboxId): Promise<SandboxStats>;

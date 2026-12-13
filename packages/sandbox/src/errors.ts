@@ -13,6 +13,8 @@ export const SANDBOX_CAPABILITIES = [
   "volumes",
   "network_none",
   "network_allowlist",
+  "network_public_internet",
+  "serve",
 ] as const;
 
 export type SandboxCapability = (typeof SANDBOX_CAPABILITIES)[number];
@@ -29,6 +31,16 @@ export type SpecIssueReason =
   | "duplicate_mount_path"
   | "invalid_volume";
 
+/** Why a request on an existing sandbox was refused. Never carries the offending value. */
+export type RequestIssueReason =
+  | "invalid_path"
+  | "not_regular_file"
+  | "digest_mismatch"
+  | "size_limit"
+  | "not_declared"
+  | "already_exists"
+  | "invalid_argument";
+
 export type SpecIssue = {
   readonly field: string;
   readonly reason: SpecIssueReason;
@@ -37,8 +49,11 @@ export type SpecIssue = {
 export type SandboxErrorDetail =
   | { readonly code: "unsupported_capability"; readonly capability: SandboxCapability }
   | { readonly code: "invalid_spec"; readonly issues: readonly SpecIssue[] }
+  | { readonly code: "invalid_request"; readonly field: string; readonly reason: RequestIssueReason }
   | { readonly code: "capacity_exhausted" }
   | { readonly code: "timeout" }
+  | { readonly code: "cancelled" }
+  | { readonly code: "workload_exited"; readonly exitCode: number }
   | { readonly code: "unavailable_runtime" }
   | { readonly code: "conflict" }
   | { readonly code: "not_found" };
@@ -57,10 +72,16 @@ export function formatSandboxError(detail: SandboxErrorDetail): string {
       return `invalid sandbox spec: ${detail.issues
         .map((issue) => `${issue.field} (${issue.reason})`)
         .join(", ")}`;
+    case "invalid_request":
+      return `invalid sandbox request: ${detail.field} (${detail.reason})`;
     case "capacity_exhausted":
       return "sandbox capacity exhausted";
     case "timeout":
       return "sandbox operation timed out";
+    case "cancelled":
+      return "sandbox operation cancelled";
+    case "workload_exited":
+      return `sandbox workload exited with code ${detail.exitCode}`;
     case "unavailable_runtime":
       return "sandbox runtime unavailable";
     case "conflict":

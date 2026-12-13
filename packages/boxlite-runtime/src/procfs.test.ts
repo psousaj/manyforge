@@ -1,0 +1,83 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { findBoxProcesses, isAlive, parseStat, processTree, readSnapshot, terminateProcesses, treeUsage, waitForExit } from "./procfs";
+import { reapOrphanProcesses } from "./reconcile";
+
+const dirs: string[] = [];
+const children: Array<{ kill(): void }> = [];
+afterEach(() => {
+  for (const child of children.splice(0)) child.kill();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+const linux = process.platform === "linux" ? test : test.skip;
+
+/** A stand-in "boxlite-shim": a runtime launched with that argv[0], holding a file open under `<home>/boxes/`. */
+function spawnFakeShim(home: string): { pid: number; kill(): void } {
+  mkdirSync(join(home, "boxes", "AbCdEfGh1234"), { recursive: true });
+  const held = join(home, "boxes", "AbCdEfGh1234", "disk.qcow2");
+  writeFileSync(held, "x");
+  const fd = openSync(held, "r");
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 300000)"], {
+    argv0: join(home, "..", "boxlite-shim"),
+    stdio: ["ignore", "ignore", "ignore", fd],
+  });
+  closeSync(fd);
+  children.push(child);
+  return { pid: child.pid as number, kill: () => child.kill("SIGKILL") };
+}
+
+describe("parseStat", () => {
+  test("handles a command name containing spaces and parentheses", () => {
+    const stat = "42 (libkrun VM (x) y) S 7 42 42 0 -1 4194304 1 0 0 0 11 22 0 0 20 0 3 0 999 100 5 1 2 3";
+    expect(parseStat(42, stat)).toEqual({ pid: 42, ppid: 7, state: "S", startTicks: 999, cpuTicks: 33 });
+    expect(parseStat(1, "garbage")).toBeUndefined();
+  });
+});
+
+describe("process discovery and reaping", () => {
+  linux("finds the shim of one home only, and treeUsage reads real /proc data", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mf-proc-"));
+    dirs.push(root);
+    const homeA = join(root, "homeA");
+    const homeB = join(root, "homeB");
+    mkdirSync(homeA);
+    mkdirSync(homeB);
+    const shim = spawnFakeShim(homeA);
+    await Bun.sleep(400);
+    const found = findBoxProcesses(homeA);
+    expect(found.map((process) => process.pid)).toEqual([shim.pid]);
+    expect(found[0]?.kind).toBe("shim");
+    expect(findBoxProcesses(homeB)).toEqual([]);
+    const usage = treeUsage(shim.pid);
+    expect(usage?.memoryBytes).toBeGreaterThan(0);
+    expect(treeUsage(2 ** 22 + 1)).toBeUndefined();
+    expect(processTree(shim.pid).map((snapshot) => snapshot.pid)).toContain(shim.pid);
+  });
+
+  linux("reapOrphanProcesses terminates the orphan and verifies it is gone", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mf-proc-"));
+    dirs.push(root);
+    const home = join(root, "home");
+    mkdirSync(home);
+    const shim = spawnFakeShim(home);
+    await Bun.sleep(400);
+    const identity = { pid: shim.pid, startTicks: (readSnapshot(shim.pid) as { startTicks: number }).startTicks };
+    expect(isAlive(identity)).toBe(true);
+    const audit: string[] = [];
+    const result = await reapOrphanProcesses({ homeDir: home, audit: (event) => audit.push(`${event.action}:${event.subject}`) });
+    expect(result.reaped).toEqual([shim.pid]);
+    expect(result.survivors).toEqual([]);
+    expect(audit).toEqual([`reap_process:${shim.pid}`]);
+    expect(await waitForExit([identity], 1000)).toEqual([]);
+    expect(findBoxProcesses(home)).toEqual([]);
+  });
+
+  linux("never signals a pid that was recycled", async () => {
+    const identity = { pid: process.pid, startTicks: 1 };
+    expect(isAlive(identity)).toBe(false);
+    expect(await terminateProcesses([identity], { graceMs: 10 })).toEqual([]);
+  });
+});
