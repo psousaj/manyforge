@@ -1271,6 +1271,90 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0015_project_domains",
+    // Appended. Customer-owned host names for a project's production site (issue #15, ADR 0013). A row is a claim on a
+    // host name and moves forward only: pending_verification -> verifying -> active, any of them -> failed -> removed.
+    // Rows are never deleted: 'removed' is a tombstone, and provider cleanup of a failed or removed row is tracked by
+    // cleanup_pending until the provider confirms. The three partial unique indexes carry the invariants that matter
+    // under concurrency: one project holds a host name once, one project has one primary, and a host name belongs to at
+    // most one project once its owner proved control (verifying or active). Any number of projects may still be
+    // pending on the same name; the first proof wins and the others are failed by the store (claimed_elsewhere).
+    sql: `
+CREATE TABLE project_domains (
+  id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 40 AND substr(id, 1, 4) = 'dom_'),
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  hostname TEXT NOT NULL CHECK (length(hostname) BETWEEN 4 AND 253 AND hostname = lower(hostname)),
+  mode TEXT NOT NULL CHECK (mode IN ('serve', 'redirect')),
+  is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+  state TEXT NOT NULL CHECK (state IN ('pending_verification', 'verifying', 'active', 'failed', 'removed')),
+  failure_reason TEXT CHECK (
+    failure_reason IS NULL
+    OR failure_reason IN ('verification_expired', 'activation_timeout', 'dns_moved', 'provider_blocked', 'claimed_elsewhere')
+  ),
+  txt_token TEXT NOT NULL CHECK (length(txt_token) = 32 AND txt_token NOT GLOB '*[^0-9a-f]*'),
+  provider TEXT NOT NULL CHECK (provider IN ('cloudflare', 'caddy')),
+  provider_hostname_id TEXT CHECK (provider_hostname_id IS NULL OR length(provider_hostname_id) BETWEEN 1 AND 128),
+  provider_status TEXT CHECK (provider_status IS NULL OR (length(provider_status) BETWEEN 1 AND 40 AND provider_status NOT GLOB '*[^a-z0-9_]*')),
+  ssl_status TEXT CHECK (ssl_status IS NULL OR (length(ssl_status) BETWEEN 1 AND 40 AND ssl_status NOT GLOB '*[^a-z0-9_]*')),
+  cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_pending IN (0, 1)),
+  unhealthy_since INTEGER CHECK (unhealthy_since IS NULL OR unhealthy_since >= 0),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  verified_at INTEGER CHECK (verified_at IS NULL OR verified_at >= 0),
+  activated_at INTEGER CHECK (activated_at IS NULL OR activated_at >= 0),
+  last_checked_at INTEGER CHECK (last_checked_at IS NULL OR last_checked_at >= 0),
+  next_check_at INTEGER CHECK (next_check_at IS NULL OR next_check_at >= 0),
+  removed_at INTEGER CHECK (removed_at IS NULL OR removed_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+  CHECK ((state = 'failed') = (failure_reason IS NOT NULL)),
+  CHECK ((state = 'removed') = (removed_at IS NOT NULL)),
+  CHECK (state NOT IN ('verifying', 'active') OR verified_at IS NOT NULL),
+  CHECK (state <> 'active' OR activated_at IS NOT NULL),
+  CHECK (is_primary = 0 OR mode = 'serve'),
+  CHECK (is_primary = 0 OR state <> 'removed' AND state <> 'failed')
+) STRICT;
+
+CREATE UNIQUE INDEX project_domains_claim ON project_domains (hostname) WHERE state IN ('verifying', 'active');
+CREATE UNIQUE INDEX project_domains_per_project ON project_domains (project_id, hostname) WHERE state <> 'removed';
+CREATE UNIQUE INDEX project_domains_primary ON project_domains (project_id) WHERE is_primary = 1 AND state <> 'removed';
+CREATE INDEX project_domains_due ON project_domains (next_check_at) WHERE state IN ('pending_verification', 'verifying', 'active') OR cleanup_pending = 1;
+CREATE INDEX project_domains_by_project ON project_domains (project_id, created_at, id);
+
+CREATE TRIGGER project_domains_no_delete
+BEFORE DELETE ON project_domains
+BEGIN
+  SELECT RAISE(ABORT, 'project_domains rows are never deleted; removal is a tombstone');
+END;
+
+CREATE TRIGGER project_domains_guard_update
+BEFORE UPDATE ON project_domains
+WHEN NEW.id <> OLD.id
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.hostname <> OLD.hostname
+  OR NEW.txt_token <> OLD.txt_token
+  OR NEW.provider <> OLD.provider
+  OR NEW.created_at <> OLD.created_at
+  OR (OLD.verified_at IS NOT NULL AND NEW.verified_at IS NOT OLD.verified_at)
+  OR (OLD.removed_at IS NOT NULL AND NEW.removed_at IS NOT OLD.removed_at)
+  OR NEW.updated_at < OLD.updated_at
+BEGIN
+  SELECT RAISE(ABORT, 'project_domains: identity, token, provider, creation and verification times are immutable, and time never goes back');
+END;
+
+CREATE TRIGGER project_domains_guard_state
+BEFORE UPDATE OF state ON project_domains
+WHEN NEW.state <> OLD.state
+  AND NOT (
+    (OLD.state = 'pending_verification' AND NEW.state IN ('verifying', 'failed', 'removed'))
+    OR (OLD.state = 'verifying' AND NEW.state IN ('active', 'failed', 'removed'))
+    OR (OLD.state = 'active' AND NEW.state IN ('failed', 'removed'))
+    OR (OLD.state = 'failed' AND NEW.state = 'removed')
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'project_domains: this state change is not allowed (removed is terminal, states only move forward)');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

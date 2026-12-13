@@ -113,7 +113,8 @@ export function parseSiteHost(authority: string, siteBaseDomain: string): string
   return match ? `prj_${match[1]}` : undefined;
 }
 
-function domainsOverlap(a: string, b: string): boolean {
+/** True when the names are equal or one is a subdomain of the other. Both must be normalized (lowercase, no trailing dot). */
+export function domainsOverlap(a: string, b: string): boolean {
   return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
 }
 

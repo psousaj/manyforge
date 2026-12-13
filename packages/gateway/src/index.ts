@@ -40,3 +40,12 @@ export {
   type ProxyInput,
   type RouteLike,
 } from "./proxy";
+export {
+  isCustomHostname,
+  MAX_HOSTNAME_LENGTH,
+  MIN_HOSTNAME_LENGTH,
+  validateCustomHostname,
+  type HostnameCheck,
+  type HostnameProblem,
+} from "./custom-host";
+export { domainsOverlap } from "./host";
