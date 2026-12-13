@@ -28,8 +28,12 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_SITE_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Published sites are served at `prj-<uuid>.<this>`. Refused when the layout is `flat`. |
 | `MANYFORGE_BASE_DOMAIN` | **you set** (flat) | no | Flat layout only (required there, refused otherwise). The one shared base domain: sites `prj-<uuid>.<this>`, previews `pv-<32 hex>.<this>`. |
 | `MANYFORGE_PREVIEW_SECRET` | **you set** | no | At least 32 bytes as hex. Keep it secret and keep it stable (see below). |
+| `MANYFORGE_TRUSTED_PROXIES` | **you set** (behind a proxy) | no | Comma-separated IP literals of the proxies that connect to the container (the Docker network gateway or the tunnel's address). Without it every OAuth rate limit keys on the proxy. |
+| `MANYFORGE_OPERATOR_PASSWORD_HASH` | optional, **marks remote MCP on** | no | argon2id PHC string of the operator password; see [Remote MCP](#remote-mcp-and-the-online-docs). **Mark it "Literal" in Coolify.** |
+| `MANYFORGE_MCP_ALLOWED_ORIGINS` | no | no | Browser `Origin` values allowed at `/mcp`; leave empty unless a browser-based MCP client needs it. |
+| `MANYFORGE_MCP_ALLOW_STATIC_TOKENS` | no | no | Exactly `1` lets `/mcp` accept the long-lived `mfk_` API tokens. Leave unset. |
 
-Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment. `MANYFORGE_TRUSTED_PROXIES` (the addresses your TLS-terminating proxy connects from) and, to enable the remote MCP authorization server, `MANYFORGE_OPERATOR_PASSWORD_HASH` and `MANYFORGE_MCP_ALLOWED_ORIGINS` are described in [MCP](mcp.md#remote-mcp-the-authorization-server); create the hash with `docker run -it --rm <image> hash-password`.
+Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment. The remote MCP variables are described in [MCP](mcp.md#remote-mcp-the-authorization-server) and [below](#remote-mcp-and-the-online-docs).
 
 ### Generating `MANYFORGE_PREVIEW_SECRET`
 
@@ -107,6 +111,17 @@ Cloudflare's free plan limits a request body to 100 MB; a larger artifact fails 
 ### What the shared base domain costs
 
 All tenants' sites, every preview and the management host now share one registrable domain, so browsers treat them as the same site. See [the threat model](threat-model.md) for the consequences (cookie scope, the preview cookie staying host-only, no isolation between tenants at the `Domain=<base>` cookie level). Do not put anything else with its own cookies or login on `<base>` or on other labels of it.
+
+## Remote MCP and the online docs
+
+Setting `MANYFORGE_OPERATOR_PASSWORD_HASH` turns on the remote MCP endpoint (`https://<management host>/mcp`) and its OAuth authorization server ([ADR 0010](adr/0010-remote-mcp-and-oauth-authorization-server.md)). Without it every `/oauth/*`, `/.well-known/oauth-*` and `/mcp` path is a `404`. The documentation at `https://<management host>/docs` is always served and needs no configuration.
+
+1. **Create the hash** (the password never goes into the environment): `docker run -it --rm <image> hash-password` (or `bun run --cwd packages/server hash-password` in a checkout). It reads the password from the terminal without echo, asks twice, needs at least 12 characters and prints one line such as `$argon2id$v=19$m=65536,t=3,p=1$<salt>$<hash>`. Only `argon2id` with `m ≥ 19456` and `t ≥ 2` is accepted; anything else stops the start with a message naming the variable.
+2. **Coolify: mark `MANYFORGE_OPERATOR_PASSWORD_HASH` as "Literal".** The hash contains `$` characters; without "Literal", Coolify (like Docker Compose) can treat `$argon2id`, `$v`, `$m...` as variable references and store a mangled value, which fails the start-up check. Use single quotes in a shell or an `.env` file too. Do not mark it (or any variable) "available at build time".
+3. **Set `MANYFORGE_TRUSTED_PROXIES`** to the address(es) the proxy or tunnel connects to the container from (the OAuth limits and the lockout audit use the client address that the trusted proxy forwards in `X-Forwarded-For`). The server prints a warning at start when MCP is on and the list is empty.
+4. **Proxy requirements.** `/mcp` and `/oauth/*` are ordinary HTTPS requests on the management host: nothing to enable beyond what `/v1` needs. The consent page sets a `__Host-` cookie (needs HTTPS) and compares `Origin` with `https://<management host>`, so the proxy must not rewrite the `Host` or `Origin` headers. Upload tools send up to about 3 MiB per request (4 MiB limit); proxy body caps must allow it.
+5. **Staging**: remote uploads are staged under `/data/mcp-staging` (created 0700, emptied at start and on stop); the volume needs room for the staged bytes (at most twice the artifact limit, 512 MiB by default).
+6. **Connect an agent** with `https://<management host>/mcp`; see `/docs/mcp` on your own server.
 
 ## Network
 

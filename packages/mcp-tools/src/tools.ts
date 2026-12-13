@@ -180,7 +180,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_project",
       title: "Create project",
       description:
-        "Create a hosting project (requires an admin token). Returns the project id and its production site URL. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project.",
+        "Create a hosting project (requires an admin token; 403 forbidden otherwise). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project. Next: upload the compiled site (which gives an artifact digest), then create_preview.",
       inputSchema: z.strictObject({ include_project_token: z.boolean().optional().describe("Return the one-time project token (a secret). Default false.") }),
       outputSchema: {
         projectId: z.string(),
@@ -203,7 +203,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_project",
       title: "Create project",
       description:
-        "Create a hosting project (requires an admin grant). Returns the project id and its production site URL. Project-scoped tokens are never returned on this surface; the grant already works for the project.",
+        "Create a hosting project (requires a full-access grant; a one-project grant gets 403 forbidden). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. Project-scoped tokens are never returned on this surface; the grant already works for the project. Next: upload the compiled site with begin_upload, put_files and finish_upload (which gives an artifact digest), then create_preview.",
       inputSchema: z.strictObject({}),
       outputSchema: { projectId: z.string(), siteUrl: z.string().nullable(), createdAt: timestamp },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -259,7 +259,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_preview",
       title: "Create preview",
       description:
-        "Create a time-limited preview of an artifact digest that is already uploaded to the project. Returns the preview id, the preview URL and the access URL. The access URL carries a signed token: treat it as a credential until expiresAt and share it only with the customer who should review the site.",
+        "Create a time-limited preview of an artifact digest that is already uploaded to the project (the digest comes from finish_upload or the upload result; an unknown digest fails with 404 artifact_not_found). Returns the preview id, the preview URL and the access URL. The access URL carries a signed token: treat it as a credential until expiresAt and share it only with the customer who should review the site. A preview is what makes a digest publishable: publish only after the customer approved this preview.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         digest: DIGEST.describe("Digest of an artifact already uploaded to this project"),
@@ -282,7 +282,8 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
     defineTool({
       name: "get_releases",
       title: "Get releases",
-      description: "Read-only. Show the currently published release of a project and its release history, newest first.",
+      description:
+        "Read-only. Show the currently published release of a project (current: digest, sequence number and time, or null when nothing is live) and its release history, newest first (publish and rollback entries with their digests). Use current.digest as expected_current_digest for publish and rollback, and pick rollback targets from the history.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         limit: z.number().int().min(1).max(500).optional().describe("History entries to return (default 50)"),
@@ -315,7 +316,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "publish",
       title: "Publish release",
       description:
-        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (null for the first publish); a mismatch fails with stale_current instead of overwriting a newer release.",
+        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (see get_releases; null for the first publish); a mismatch fails with 409 stale_current (details.current is the live digest) instead of overwriting a newer release. A digest with no live preview in this project that was never published fails with 409 digest_not_publishable: create_preview first. Publishing the digest that is already live succeeds with changed: false.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         digest: DIGEST,
@@ -332,7 +333,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "rollback",
       title: "Roll back release",
       description:
-        "DESTRUCTIVE to the live site: immediately repoints production to a previously published digest, replacing what visitors see now. Only digests that were published before and are still retained can be restored. expected_current_digest must be the digest live now; a mismatch fails with stale_current.",
+        "DESTRUCTIVE to the live site: immediately repoints production to a previously published digest, replacing what visitors see now. Only digests that were published before (see history in get_releases) and are still retained can be restored: otherwise 409 digest_not_published or digest_not_retained. expected_current_digest must be the digest live now; a mismatch fails with 409 stale_current.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         to_digest: DIGEST.describe("A previously published digest"),
@@ -349,7 +350,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "delete_preview",
       title: "Delete preview",
       description:
-        "DESTRUCTIVE and irreversible: deletes a preview, so its URL stops working and its approval of that digest is withdrawn (a digest with no remaining preview and no publication can no longer be published). Works on expired previews. Does not touch the live site.",
+        "DESTRUCTIVE and irreversible: deletes a preview (preview_id comes from create_preview and is only returned there), so its URL stops working and its approval of that digest is withdrawn (a digest with no remaining preview and no publication can no longer be published). Works on expired previews. Does not touch the live site. An unknown preview is 404 preview_not_found.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID, preview_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "malformed preview id") }),
       outputSchema: { projectId: z.string(), previewId: z.string(), deleted: z.literal(true) },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },

@@ -1,0 +1,204 @@
+# MCP: conectar e usar
+
+O ManyForge expõe um servidor **MCP remoto** (transporte Streamable HTTP, sem sessão) em:
+
+```text
+{{MCP_URL}}
+```
+
+A autenticação é **OAuth 2.1**: o cliente se registra sozinho (registro dinâmico de cliente), você entra com a senha do operador e escolhe o que o agente pode acessar. Não há token para copiar e colar.
+
+## Adicionar o servidor no seu cliente
+
+### Claude (claude.ai)
+
+1. Abra **Configurações → Conectores** e escolha **Adicionar conector personalizado**.
+2. Informe um nome (por exemplo `ManyForge`) e a URL `{{MCP_URL}}`.
+3. Ao conectar, o Claude abre a página de login do ManyForge: faça o [login e consentimento](#login-e-consentimento) abaixo.
+
+Os nomes exatos dos menus podem mudar conforme o plano e a versão do aplicativo.
+
+### Claude Code
+
+```bash
+claude mcp add --transport http manyforge {{MCP_URL}}
+```
+
+Dentro de uma sessão do Claude Code, rode `/mcp`, selecione `manyforge` e autentique: o navegador abre a página de login do ManyForge. Para remover: `claude mcp remove manyforge`.
+
+### opencode
+
+No `opencode.json` (do projeto ou global):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "manyforge": {
+      "type": "remote",
+      "url": "{{MCP_URL}}",
+      "enabled": true
+    }
+  }
+}
+```
+
+O opencode inicia o login OAuth sozinho na primeira conexão. Se não iniciar, rode `opencode mcp auth manyforge`.
+
+### ChatGPT e outros clientes
+
+- **ChatGPT**: nas configurações de conectores/aplicativos (modo desenvolvedor), crie um conector MCP com a URL `{{MCP_URL}}` e autenticação OAuth.
+- **Qualquer cliente MCP remoto**: informe a URL do servidor e escolha OAuth (ou "detectar automaticamente"). O cliente lê `{{BASE_URL}}/.well-known/oauth-protected-resource/mcp` e `{{BASE_URL}}/.well-known/oauth-authorization-server`, registra-se em `{{BASE_URL}}/oauth/register` e usa PKCE `S256`.
+- **Clientes que só falam stdio**: use uma ponte como `mcp-remote` apontando para a URL acima.
+
+Requisitos do cliente: ele precisa registrar uma URL de retorno `https://...` ou `http://` em loopback (`127.0.0.1`, `[::1]`, `localhost`). Esquemas personalizados (como `meuapp://`) são recusados.
+
+## Login e consentimento
+
+1. O cliente abre `{{BASE_URL}}/oauth/authorize` no seu navegador. A página mostra o **nome do aplicativo**, para onde ele volta e o recurso (`{{MCP_URL}}`).
+2. Escolha o **acesso** (não há valor pré-selecionado): **tudo** (todos os projetos, inclusive criar novos) ou **somente um projeto**.
+3. Digite a **senha do operador** e clique em **Autorizar** (ou em **Negar**).
+4. O navegador volta ao cliente com um código de uso único (`code`) e o emissor (`iss`). O cliente troca o código por tokens.
+
+Segurança do login: no máximo 3 tentativas por tela; 5 senhas erradas em 15 minutos bloqueiam o login por 15 minutos, depois 30, 60... até 24 horas. Um cliente que nunca concluiu o consentimento é apagado após 24 horas.
+
+Validade: o **token de acesso** dura 1 hora; o **token de renovação** dura 30 dias a partir do último uso e é rotacionado a cada renovação; a **autorização** inteira expira em 90 dias. Reutilizar um token de renovação já usado, ou um código já usado, revoga a autorização. Quem tem a senha do operador também pode revogar um cliente a qualquer momento (veja [revogar acesso](#revogar-acesso)).
+
+## Ferramentas
+
+Todas as ferramentas devolvem `structuredContent`. Um erro volta com `isError: true` e um JSON `{"error": {"kind", "code", "message", ...}}` (veja [Erros](#erros)).
+
+| Ferramenta | Entradas | O que faz |
+| --- | --- | --- |
+| `get_guide` | nenhuma | Devolve o [guia do agente]({{DOCS}}/agent-guide) (somente leitura). |
+| `create_project` | nenhuma | Cria um projeto e devolve `projectId` (`prj_...`), `siteUrl` e `createdAt`. Exige acesso total. |
+| `begin_upload` | `project_id` | Abre um envio e devolve `uploadId`, `expiresAt` e `limits`. |
+| `put_files` | `upload_id`, `files` (1 a 50 itens de `{path, offset, data_base64, size?, sha256?, last?}`) | Acrescenta pedaços de arquivos ao envio. |
+| `finish_upload` | `upload_id` | Fecha o envio como um artefato imutável e devolve o `digest`. Espera até 20 s; se ainda estiver gravando, devolve `status: "committing"` e pode ser chamada de novo. |
+| `abort_upload` | `upload_id` | Descarta um envio (apenas os arquivos temporários). |
+| `create_preview` | `project_id`, `digest`, `ttl_seconds?` (1 a 604800, padrão 3600) | Cria a prévia e devolve `previewId`, `url`, `accessUrl` (um link assinado: é uma credencial até `expiresAt`) e `expiresAt`. |
+| `get_releases` | `project_id`, `limit?` (1 a 500, padrão 50), `before_seq?` | Mostra a versão no ar (`current`) e o histórico (somente leitura). |
+| `publish` | `project_id`, `digest`, `expected_current_digest` (um digest ou `null`) | Torna o digest aprovado o site no ar. |
+| `rollback` | `project_id`, `to_digest`, `expected_current_digest` | **Destrutiva para o site no ar**: volta para um digest já publicado antes. |
+| `delete_preview` | `project_id`, `preview_id` | **Destrutiva**: apaga a prévia e retira a aprovação daquele digest. |
+| `get_auth_config` | `project_id` | Lê a configuração de login do projeto (somente leitura; nunca devolve segredos). |
+| `set_auth_enabled` | `project_id`, `enabled` | Liga (ou desliga) o login do site do projeto. Desligar é destrutivo: o login para de funcionar. |
+| `set_auth_provider` | `project_id`, `provider` (`google` ou `github`), `client_id`, `client_secret`, `enabled?` | Configura o login social. Substitui as credenciais anteriores; o segredo passa pelo contexto do agente. |
+| `remove_auth_provider` | `project_id`, `provider` | **Destrutiva**: apaga as credenciais do provedor. |
+| `list_oauth_clients` | nenhuma | Só com acesso total: lista os aplicativos OAuth e suas autorizações vivas (somente leitura). |
+| `revoke_oauth_client` | `client_id` | Só com acesso total, **destrutiva**: revoga o aplicativo e todas as suas autorizações. |
+
+Com acesso a **um único projeto**, qualquer outro projeto responde `404` (igual a um projeto que não existe) e `create_project` responde `403`.
+
+## Enviar um site
+
+Como o agente está remoto, não há um diretório local para apontar. O envio é feito em etapas:
+
+1. `begin_upload` com `project_id` devolve `uploadId` e `limits`.
+2. `put_files` envia os arquivos. Cada item tem:
+   - `path`: caminho relativo à raiz do site, com `/` (por exemplo `_astro/app.css`). Sem `/` inicial, sem `..`, sem segmentos vazios, sem barra invertida, sem `%XX`, sem caracteres de controle, em Unicode NFC.
+   - `offset`: quantos bytes desse arquivo já foram enviados (`0` no primeiro pedaço). Um `offset` errado falha com `offset_mismatch` e informa `received`, para retomar de onde parou.
+   - `data_base64`: os bytes em base64 padrão estrito (alfabeto `A-Za-z0-9+/`, `=` de preenchimento, sem espaços nem quebras de linha).
+   - `size` e `sha256` (opcionais): tamanho total e SHA-256 do arquivo inteiro, verificados quando o arquivo termina. Um arquivo termina ao atingir `size` ou quando o pedaço traz `last: true`.
+3. `finish_upload` produz o `digest`.
+
+Exemplo (chamadas de ferramenta, em JSON):
+
+```json
+{ "name": "begin_upload", "arguments": { "project_id": "prj_0b8c1a52-4d3e-4f6a-9a77-2f1c5e8d9b30" } }
+```
+
+```json
+{
+  "name": "put_files",
+  "arguments": {
+    "upload_id": "mfu_Qm3xYb7KpR2sLd9TnVwEaA",
+    "files": [
+      { "path": "index.html", "offset": 0, "data_base64": "PGgxPk9sw6E8L2gxPg==", "last": true },
+      { "path": "_astro/app.css", "offset": 0, "data_base64": "Ym9keXtjb2xvcjojMTIzfQ==", "size": 16 }
+    ]
+  }
+}
+```
+
+```json
+{ "name": "finish_upload", "arguments": { "upload_id": "mfu_Qm3xYb7KpR2sLd9TnVwEaA" } }
+```
+
+Resposta final:
+
+```json
+{
+  "uploadId": "mfu_Qm3xYb7KpR2sLd9TnVwEaA",
+  "status": "committed",
+  "projectId": "prj_0b8c1a52-4d3e-4f6a-9a77-2f1c5e8d9b30",
+  "digest": "9f2c...64 caracteres hexadecimais...",
+  "created": true,
+  "fileCount": 2,
+  "totalBytes": 32
+}
+```
+
+Enviar arquivos idênticos de novo gera o mesmo `digest` (`created: false`). Um arquivo maior que `maxBytesPerCall` vai em vários `put_files`: o segundo pedaço usa `offset` igual ao total já enviado, e o último leva `last: true`.
+
+## Fluxo completo
+
+1. **Enviar**: `begin_upload` → `put_files` → `finish_upload` (devolve o `digest`).
+2. **Prévia**: `create_preview` com o `digest`. Entregue o `accessUrl` somente a quem deve revisar.
+3. **Aprovação do dono**: espere o dono do site aprovar *aquele* digest. Um novo envio é um novo digest e precisa de nova aprovação.
+4. **Publicar**: `get_releases` para ler o `current`; depois `publish` com o digest aprovado e `expected_current_digest` igual ao `current.digest` (ou `null` na primeira publicação). Se outra pessoa publicou nesse meio-tempo, a chamada falha com `stale_current` em vez de sobrescrever.
+5. **Rollback**: `rollback` com `to_digest` de uma versão já publicada (veja o `history`) e `expected_current_digest` igual ao digest atual.
+
+## Revogar acesso
+
+- Com acesso total, o próprio agente pode usar `list_oauth_clients` e `revoke_oauth_client`.
+- O operador pode revogar com a API REST (`GET /v1/oauth/clients`, `POST /v1/oauth/clients/:id/revoke`, `POST /v1/oauth/grants/:id/revoke`) usando um token de administrador; veja a [API REST]({{DOCS}}/api#oauth-operador).
+
+## Limites
+
+| O quê | Limite |
+| --- | --- |
+| Arquivos por envio | 5.000 |
+| Tamanho de um arquivo | 64 MiB |
+| Tamanho total do artefato | 256 MiB |
+| Tamanho de um caminho | 512 bytes (segmento: 255) |
+| Bytes por chamada de `put_files` | 2 MiB decodificados |
+| Arquivos por chamada de `put_files` | 50 |
+| Corpo de uma requisição MCP | 4 MiB |
+| Envios abertos por autorização / no total | 2 / 8 |
+| Vida de um envio | 1 hora no máximo, 15 minutos sem atividade |
+| Tempo de espera de `finish_upload` | 20 s (depois: `committing`) |
+| Validade de uma prévia | 1 s a 7 dias (padrão 1 hora) |
+| Token de acesso / renovação / autorização | 1 hora / 30 dias / 90 dias |
+| Histórico retornado por `get_releases` | 1 a 500 entradas (padrão 50) |
+
+Os limites exatos de um envio aparecem em `limits`, na resposta de `begin_upload`; eles podem ser configurados pelo operador.
+
+## Erros
+
+Uma ferramenta que falha devolve `isError: true` e:
+
+```json
+{ "error": { "kind": "api", "code": "stale_current", "status": 409, "message": "the live release is not the expected one", "details": { "current": "…" } } }
+```
+
+`kind` é `api` (o servidor recusou, com `status` HTTP), `tool` (as ferramentas de envio recusaram) ou `client` (problema antes de enviar a requisição). As mensagens são fixas e nunca contêm segredos.
+
+| `code` | Situação | O que fazer |
+| --- | --- | --- |
+| `unauthorized` (401) | Credencial inválida, expirada ou revogada | Reconectar o servidor no cliente |
+| `forbidden` (403) | A autorização não permite a ação (por exemplo `create_project` com acesso a um projeto) | Pedir o acesso necessário |
+| `project_not_found` (404) | O projeto não existe ou a autorização não o alcança | Conferir o id |
+| `artifact_not_found` (404) | O digest nunca foi enviado neste projeto | Enviar de novo |
+| `preview_not_found` (404) | Prévia desconhecida ou já apagada | Usar o `previewId` de `create_preview` |
+| `stale_current` (409) | O site no ar mudou desde a leitura | Ler `get_releases` de novo e decidir |
+| `digest_not_publishable` (409) | O digest não tem prévia ativa e nunca foi publicado | `create_preview` antes |
+| `digest_not_published` / `digest_not_retained` (409) | Alvo de rollback inexistente ou fora da retenção | Escolher um digest do `history` |
+| `artifact_too_large` (413) | Algum limite foi excedido (`details.reason`) | Reduzir o site |
+| `invalid_manifest` / `artifact_invalid` (422) | Caminho ou arquivo inválido | Corrigir e reenviar |
+| `too_many_uploads` (429) | Muitos envios em andamento | Esperar e tentar uma vez |
+| `static_mode_disabled` (503) | Publicação pausada pelo operador | Avisar o usuário |
+| `invalid_path`, `invalid_base64`, `offset_mismatch`, `file_complete`, `size_exceeded`, `size_mismatch`, `size_changed`, `digest_mismatch`, `digest_changed`, `invalid_size`, `invalid_digest` | Erros de `put_files` | Veja o [guia do agente]({{DOCS}}/agent-guide) |
+| `file_too_large`, `upload_too_large`, `too_many_files`, `call_too_large`, `path_conflict`, `server_busy`, `empty_upload`, `incomplete_files`, `upload_busy`, `upload_finished`, `upload_not_found` | Limites e estado do envio | Veja o [guia do agente]({{DOCS}}/agent-guide) |
+
+Na resposta de `401` do endpoint, o cabeçalho `WWW-Authenticate` traz `resource_metadata` e `scope="manyforge"`; com `error="invalid_token"` quando um token foi apresentado.

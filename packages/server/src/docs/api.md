@@ -1,0 +1,95 @@
+# API REST
+
+A API REST de gerenciamento fica em `{{BASE_URL}}/v1`. Ela é a mesma que o servidor MCP usa por baixo; use-a para automação por scripts ou para operar o servidor. Para agentes de IA, prefira o [MCP]({{DOCS}}/mcp).
+
+## Convenções
+
+- Autenticação: `Authorization: Bearer <token>`. Respostas levam `Cache-Control: no-store`.
+- Corpos JSON usam `Content-Type: application/json` (até 16 KiB; campos desconhecidos são recusados), exceto o envio de artefatos.
+- Erros: `{"error": {"code", "message", "details"?}}`, com mensagens fixas que nunca repetem dados da requisição. Rotas desconhecidas: `404 not_found`.
+- Datas em ISO-8601; digests são 64 caracteres hexadecimais minúsculos.
+
+## Tokens
+
+Um token de API começa com `mfk_` e é mostrado **uma única vez**, ao ser criado. Há dois tipos:
+
+- **Administrador**: pode criar projetos e agir em qualquer projeto. O primeiro é impresso uma vez na saída do servidor quando ele inicia sem nenhum administrador.
+- **Projeto**: criado junto com o projeto (`POST /v1/projects` o devolve em `token`); age somente nesse projeto.
+
+Um token ausente, malformado, desconhecido ou revogado responde `401 unauthorized`. Um projeto que não existe e um projeto de outro token respondem igualmente `404 project_not_found`. Tokens de acesso OAuth (`mfat_...`) servem apenas para o endpoint MCP, nunca para esta API.
+
+## Rotas
+
+| Rota | Quem | Resultado |
+| --- | --- | --- |
+| `POST /v1/projects` | admin | `201 {id, token, createdAt, siteUrl}` |
+| `POST /v1/projects/:id/artifacts` | projeto/admin | Envio de artefato (abaixo). `201 {digest, created, fileCount, totalBytes}` |
+| `POST /v1/projects/:id/previews` | projeto/admin | Corpo `{digest, ttlSeconds}`. `201 {previewId, digest, url, accessUrl, expiresAt}` |
+| `DELETE /v1/projects/:id/previews/:previewId` | projeto/admin | `204` |
+| `POST /v1/projects/:id/publish` | projeto/admin | Corpo `{digest, expectedCurrentDigest}`. `200 {digest, seq, changed, at, siteUrl}` |
+| `POST /v1/projects/:id/rollback` | projeto/admin | Corpo `{toDigest, expectedCurrentDigest}`. Mesma resposta |
+| `GET /v1/projects/:id/releases` | projeto/admin | `200 {current, siteUrl, history}`; `limit` e `beforeSeq` opcionais |
+| `GET /v1/projects/:id/auth` | projeto/admin | Configuração de login do projeto |
+| `PUT /v1/projects/:id/auth` | projeto/admin | Corpo `{enabled}` |
+| `PUT /v1/projects/:id/auth/providers/:provider` | projeto/admin | `google` ou `github`; corpo `{clientId, clientSecret, enabled?}` |
+| `DELETE /v1/projects/:id/auth/providers/:provider` | projeto/admin | `204` |
+
+`expectedCurrentDigest` é obrigatório: o digest no ar agora, ou `null` na primeira publicação. Se não coincidir, a resposta é `409 stale_current`.
+
+### Exemplo: criar projeto, prévia e publicação
+
+```bash
+BASE={{BASE_URL}}
+TOKEN=mfk_...   # token de administrador
+
+# 1. projeto
+curl -s -X POST "$BASE/v1/projects" -H "Authorization: Bearer $TOKEN"
+# {"id":"prj_...","token":"mfk_...","createdAt":"...","siteUrl":"https://prj-....../"}
+
+# 2. prévia de um digest já enviado
+curl -s -X POST "$BASE/v1/projects/$ID/previews" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"digest":"<64 hex>","ttlSeconds":3600}'
+
+# 3. publicar (depois da aprovação do dono)
+curl -s -X POST "$BASE/v1/projects/$ID/publish" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"digest":"<64 hex>","expectedCurrentDigest":null}'
+```
+
+## Enviar um artefato
+
+`POST /v1/projects/:id/artifacts` é uma única requisição em streaming, sem arquivo compactado:
+
+```text
+Content-Type:   application/vnd.manyforge.artifact.v1
+Content-Length: 4 + N + soma dos tamanhos dos arquivos   (obrigatório)
+Corpo:          u32 big-endian N | N bytes do manifesto JSON | bytes dos arquivos, um após o outro
+```
+
+O manifesto é `{"version": 1, "entries": [{"path", "size", "sha256"}]}`. Os arquivos seguem na ordem das entradas ordenadas pelos bytes UTF-8 de `path`. O servidor confere cada tamanho e SHA-256 enquanto recebe, e o digest devolvido é o do manifesto. Limites: 5.000 arquivos, 256 MiB no total, 64 MiB por arquivo, 512 bytes por caminho; 2 envios simultâneos por projeto. Erros comuns: `411 length_required`, `413 artifact_too_large`, `400 length_mismatch`, `422 invalid_manifest`, `422 artifact_invalid`, `429 too_many_uploads`, `408 upload_timeout`.
+
+## OAuth (operador)
+
+Estas rotas aceitam **somente** um token de administrador `mfk_` (um token de projeto recebe `403`):
+
+| Rota | Resultado |
+| --- | --- |
+| `GET /v1/oauth/clients` | `200 {clients}`: aplicativos OAuth e autorizações vivas, sem segredos |
+| `POST /v1/oauth/clients/:id/revoke` | `200 {clientId, revoked, alreadyRevoked}`; revoga o aplicativo e todas as suas autorizações |
+| `POST /v1/oauth/grants/:id/revoke` | `200 {grantId, revoked, alreadyRevoked}`; revoga uma autorização |
+
+## Códigos de erro
+
+| Status | `code` | Significado |
+| --- | --- | --- |
+| 400 | `invalid_request`, `invalid_json`, `length_mismatch`, `truncated_body`, `trailing_bytes` | Requisição malformada |
+| 401 | `unauthorized` | Token ausente ou inválido |
+| 403 | `forbidden` | O token não permite a ação |
+| 404 | `project_not_found`, `artifact_not_found`, `preview_not_found`, `client_not_found`, `grant_not_found`, `not_found` | Não existe (ou não é seu) |
+| 408 | `upload_timeout`, `request_timeout` | Tempo esgotado |
+| 409 | `stale_current`, `digest_not_publishable`, `digest_not_published`, `digest_not_retained`, `auth_not_enabled`, `auth_conflict` | Conflito de estado |
+| 413 | `payload_too_large`, `artifact_too_large` | Grande demais |
+| 422 | `invalid_manifest`, `artifact_invalid` | Manifesto ou arquivos inválidos |
+| 429 | `too_many_uploads` | Muitos envios (`Retry-After`) |
+| 502 / 503 / 504 | `auth_provisioning_failed`, `static_mode_disabled`, `auth_unavailable`, `auth_provisioning_timeout` | Falhas de serviço |

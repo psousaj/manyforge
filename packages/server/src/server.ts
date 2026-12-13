@@ -60,6 +60,7 @@ import {
 } from "./certificate-ask";
 import type { McpConfig, ServerConfig } from "./config";
 import { createOAuthServer, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
+import { createDocsSite } from "./docs-site";
 import { InternalCredentials } from "./internal-credentials";
 import { createMcpEndpoint, type McpEndpoint } from "./mcp-endpoint";
 import { UploadStaging, prepareStagingRoot, type UploadStagingOptions } from "./mcp-uploads";
@@ -245,10 +246,15 @@ export function createServer(options: CreateServerOptions): Server {
           onInternalError,
         });
 
+  // Public documentation: needs no configuration besides the management host.
+  const docsSite = createDocsSite({ managementHost });
+
   async function route(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const authority = /^https?:\/\/([^/?#]*)/.exec(request.url)?.[1]?.toLowerCase();
     if (authority === undefined) return empty(404);
     if (authority === managementHost || (authority.startsWith(`${managementHost}:`) && /^[0-9]{1,5}$/.test(authority.slice(managementHost.length + 1)))) {
+      const docsResponse = docsSite.handle(request);
+      if (docsResponse !== undefined) return docsResponse;
       const mcpResponse = await mcpEndpoint?.handle(request);
       if (mcpResponse !== undefined) return mcpResponse;
       const oauthResponse = await oauthServer?.handle(request, peer);
