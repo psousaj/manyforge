@@ -78,6 +78,8 @@ export const PREVIEW_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
 export const PRODUCTION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 export const PRODUCTION_RECYCLE_AFTER_MS = PRODUCTION_LIFETIME_MS - 60 * 60 * 1000; // 6 days 23 hours
 export const RECYCLE_RETRY_MS = 15 * 60 * 1000;
+/** A production VM that no rolling recycle could replace is replaced in place this long before the adapter halts it. */
+export const IN_PLACE_RECYCLE_LEAD_MS = 10 * 60 * 1000;
 export const DRAIN_TIMEOUT_MS = 30_000;
 const GUEST_APP_DIR = "/app";
 const PLATFORM_DIRECTORY = ".manyforge/";
@@ -129,8 +131,9 @@ type Live = {
   readonly digest: string;
   readonly envRevision: number;
   readonly desc: ArtifactRuntimeRecord;
-  readonly expiresAt: number;
-  readonly createdAt: number;
+  /** When the adapter halts the VM. A VM created fresh (crash loop, in-place replacement) gets a fresh one. */
+  expiresAt: number;
+  createdAt: number;
   readonly values: Readonly<Record<string, string>>;
   readonly redactors: { readonly stdout: Redactor; readonly stderr: Redactor };
   readonly ring: LogRing;
@@ -206,11 +209,30 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   const memoryInUse = () => lives.size * config.instanceMemoryMiB;
 
-  /** Pure bookkeeping plus the host floors; a refusal is the first thing that does not fit. */
-  function admissionRefusal(): AdmissionRefusal | undefined {
-    if (lives.size >= config.maxInstances) return "instances";
-    if (memoryInUse() + config.instanceMemoryMiB > config.maxMemoryMiB) return "memory";
+  /**
+   * Pure bookkeeping plus the host floors; a refusal is the first thing that does not fit. `replacing` is an instance
+   * whose VM is about to be replaced by another: it does not count against the budget twice.
+   */
+  function admissionRefusal(replacing?: Live): AdmissionRefusal | undefined {
+    const others = lives.size - (replacing !== undefined && lives.has(replacing.id) ? 1 : 0);
+    if (others >= config.maxInstances) return "instances";
+    if (others * config.instanceMemoryMiB + config.instanceMemoryMiB > config.maxMemoryMiB) return "memory";
     return checkFloors(deps.host, config);
+  }
+
+  /**
+   * A VM that is created again for an instance (crash loop, planned in-place replacement) starts a new lifetime: the
+   * adapter's clock restarts with the VM, and the old deadline would give the new one a few seconds. A preview keeps
+   * its own expiry; `false` means that has passed and there is nothing to bring back.
+   */
+  function renewLifetime(live: Live): boolean {
+    const now = clock.now();
+    if (live.kind === "production") {
+      live.expiresAt = now + PRODUCTION_LIFETIME_MS;
+      live.createdAt = now;
+      return true;
+    }
+    return live.expiresAt > now;
   }
 
   /** The preview that was routed to longest ago (any project); a production instance is never a candidate. */
@@ -505,6 +527,17 @@ export function createSupervisor(deps: SupervisorDeps) {
       live.backoffIndex = 0;
       await destroySandbox(live);
       live.stopping = undefined;
+      if (!renewLifetime(live)) {
+        await retire(live, { status: "destroyed", event: "expired", note: "the preview's lifetime ended" });
+        return;
+      }
+      // The fresh VM goes through the same admission as any other: the host floors may have dropped since.
+      const refusal = admissionRefusal(live);
+      if (refusal !== undefined) {
+        system(live, `no room for a fresh VM (${refusal})`);
+        await fail(live, "crashloop");
+        return;
+      }
       const outcome = await provisionLive(live);
       if (outcome !== "ready" && !isClosed(live)) await fail(live, "crashloop");
       return;
@@ -812,10 +845,18 @@ export function createSupervisor(deps: SupervisorDeps) {
       throw error;
     }
     let candidate: Live | undefined;
+    let candidateRecord: InstanceRecord | undefined;
     const abandon = async (reason: "health_gate_failed" | "provision_failed" | "closed"): Promise<RolloutOutcome> => {
       if (candidate !== undefined) {
         await persistLogs(candidate);
         await retire(candidate, { status: "failed", event: "failed", reason });
+      } else if (candidateRecord !== undefined) {
+        // The row exists but no instance was built around it (a throw in between): end it so it holds no pin.
+        try {
+          deps.instances.setStatus(candidateRecord.id, "failed", { reason, event: "failed", detail: reason });
+        } catch {
+          emit({ event: "status_write_failed", instanceId: candidateRecord.id });
+        }
       }
       try {
         deps.rollouts.fail(rolloutId, reason);
@@ -825,36 +866,45 @@ export function createSupervisor(deps: SupervisorDeps) {
       pendingRoutes.delete(projectId);
       return reason === "closed" ? { ok: false, reason: "closed" } : { ok: false, reason, rolloutId };
     };
-    if (desc !== undefined) {
-      const id = newId("rin");
-      const record = deps.instances.create({
-        id,
-        projectId,
-        kind: "production",
-        digest,
-        envRevision,
-        expiresAt: clock.now() + PRODUCTION_LIFETIME_MS,
-      });
-      candidate = newLive({ id, record, previewHash: undefined, previewId: undefined, desc, values: envRevision === 0 ? {} : deps.env.values(projectId, "production", envRevision) });
-      deps.rollouts.attachCandidate(rolloutId, id);
-      system(candidate, `candidate for ${kind}`);
-      const outcome = await provisionLive(candidate);
-      if (closed) return abandon("closed");
-      if (outcome !== "ready") return abandon(outcome);
-    }
+    // Everything from here to the switch can throw (a store, the sealed environment, the adapter): whatever it is, the
+    // rollout ends failed, the candidate is destroyed (its slot and its environment pin are released) and the old
+    // release and its route are untouched. After the switch the pointer has moved and nothing may fail the rollout.
+    let moved: ReturnType<typeof deps.rollouts.switch>;
+    try {
+      if (desc !== undefined) {
+        const id = newId("rin");
+        candidateRecord = deps.instances.create({
+          id,
+          projectId,
+          kind: "production",
+          digest,
+          envRevision,
+          expiresAt: clock.now() + PRODUCTION_LIFETIME_MS,
+        });
+        candidate = newLive({ id, record: candidateRecord, previewHash: undefined, previewId: undefined, desc, values: envRevision === 0 ? {} : deps.env.values(projectId, "production", envRevision) });
+        deps.rollouts.attachCandidate(rolloutId, id);
+        system(candidate, `candidate for ${kind}`);
+        const outcome = await provisionLive(candidate);
+        if (closed) return abandon("closed");
+        if (outcome !== "ready") return abandon(outcome);
+      }
 
-    // 3. Route pending, 4. one transaction moves the pointer, 5. promote synchronously.
-    if (candidate !== undefined) pendingRoutes.set(projectId, candidate.id);
-    deps.rollouts.markCandidateReady(rolloutId);
-    const moved = deps.rollouts.switch(
-      rolloutId,
-      digestChanges
-        ? (tx) =>
-            kind === "rollback"
-              ? deps.releases.rollbackIn(tx, { projectId, toDigest: digest, expectedCurrentDigest: request.expectedCurrentDigest })
-              : deps.releases.publishIn(tx, { projectId, digest, expectedCurrentDigest: request.expectedCurrentDigest })
-        : undefined,
-    );
+      // 3. Route pending, 4. one transaction moves the pointer, 5. promote synchronously.
+      if (candidate !== undefined) pendingRoutes.set(projectId, candidate.id);
+      deps.rollouts.markCandidateReady(rolloutId);
+      moved = deps.rollouts.switch(
+        rolloutId,
+        digestChanges
+          ? (tx) =>
+              kind === "rollback"
+                ? deps.releases.rollbackIn(tx, { projectId, toDigest: digest, expectedCurrentDigest: request.expectedCurrentDigest })
+                : deps.releases.publishIn(tx, { projectId, digest, expectedCurrentDigest: request.expectedCurrentDigest })
+          : undefined,
+      );
+    } catch (error) {
+      emit({ event: "rollout_failed_unexpectedly", projectId, detail: error instanceof Error ? error.name : "error" });
+      return abandon(closed ? "closed" : "provision_failed");
+    }
     if (!moved.switched) {
       pendingRoutes.delete(projectId);
       if (candidate !== undefined) await retire(candidate, { status: "destroyed", event: "destroyed", note: "the release move was refused; the candidate is discarded" });
@@ -899,6 +949,49 @@ export function createSupervisor(deps: SupervisorDeps) {
       );
     };
     setTimer(live, delay, attempt);
+    // The rolling recycle needs a free slot. When none frees up (every slot is a production), the VM is replaced in
+    // place shortly before the adapter would halt it: a short 503 instead of a dead production.
+    setTimer(live, Math.max(0, live.expiresAt - IN_PLACE_RECYCLE_LEAD_MS - clock.now()), () => background(replaceInPlace(live)));
+  }
+
+  /** Drain, destroy and recreate this instance's VM with a fresh lifetime; the route answers 503 `restarting` meanwhile. */
+  async function replaceInPlace(live: Live): Promise<void> {
+    await rolloutExclusive(live.projectId, async () => {
+      if (isClosed(live) || closed || live.state !== "ready" || routes.get(live.projectId)?.instanceId !== live.id) return;
+      // The floors are checked while the old VM still serves: a refusal leaves it running and is tried again soon.
+      const refusal = admissionRefusal(live);
+      if (refusal !== undefined) {
+        system(live, `cannot replace the VM yet (${refusal})`);
+        setTimer(live, 60_000, () => background(replaceInPlace(live)));
+        return;
+      }
+      deps.instances.event(live.id, "fresh_vm", "in_place"); // detail tells it from a crash loop's fresh VM
+      system(live, "the VM's lifetime ends soon and no slot is free for a rolling replacement: replacing it in place (a short 503)");
+      live.state = "restarting";
+      live.phase = "idle";
+      clearTimers(live);
+      if (live.inflight > 0) {
+        await new Promise<void>((resolve) => {
+          const timeout = clock.timer(DRAIN_TIMEOUT_MS, resolve);
+          live.drained = () => {
+            timeout();
+            resolve();
+          };
+        });
+        live.drained = undefined;
+      }
+      if (isClosed(live) || closed) return;
+      live.stopping = "intentional";
+      await destroySandbox(live);
+      live.stopping = undefined;
+      renewLifetime(live);
+      const outcome = await provisionLive(live);
+      if (outcome === "ready") {
+        scheduleRecycle(live);
+        return;
+      }
+      if (!isClosed(live)) await fail(live, "recycle_failed");
+    });
   }
 
   /** One rollout per project at a time (the database also enforces it with a partial unique index). */

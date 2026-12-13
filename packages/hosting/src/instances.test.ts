@@ -169,11 +169,12 @@ describe("the health gate", () => {
 });
 
 describe("restarts", () => {
-  async function previewWithScript(script: string[]) {
+  async function previewWithScript(script: string[], ttlMs = 12 * 60 * 60 * 1000) {
     h = await harness();
     const project = h.project();
     const digest = await h.dynamicArtifact(project, "v1");
-    const { previewId, outcome } = await startPreview(h, project, digest);
+    // a long ttl: the adapter's lifetime stop is modelled, and a preview's VM lives only as long as the preview
+    const { previewId, outcome } = await startPreview(h, project, digest, ttlMs);
     const instanceId = (outcome as { instanceId: string }).instanceId;
     h.world.serveScript = script;
     return { project, previewId, instanceId };

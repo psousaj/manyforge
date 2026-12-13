@@ -25,6 +25,8 @@ type Sandbox = {
   served: { request: ServeRequest; port: number; alive: boolean; endpoint: PrivateEndpoint } | undefined;
   /** What the guest's health endpoint answers (undefined = connection refused). */
   health: number | undefined | "default";
+  /** The adapter's lifetime stop has happened: the VM is halted and `start`/`serve` are refused for good. */
+  expired: boolean;
 };
 
 /**
@@ -49,6 +51,12 @@ export class FakeWorld {
   failDeliver = false;
   /** Called after `serve` succeeded, with the new process (lets a test make it healthy or sick). */
   onServed: ((id: SandboxId) => void) | undefined;
+  /**
+   * Schedules the adapter's lifetime stop (`maxLifetimeSeconds` after `create`) on the test's clock; the harness sets it.
+   * Without it a sandbox lives forever. At the deadline the VM halts (a served process ends with exit code 137) and,
+   * like the real adapter, `start` and `serve` are refused afterwards.
+   */
+  timer: ((ms: number, fn: () => void) => () => void) | undefined;
   hostMemAvailableMiB: number;
   hostFreeDiskBytes: number;
   cgroupHeadroomMiB: number | undefined;
@@ -69,11 +77,19 @@ export class FakeWorld {
       if (this.failCreate !== undefined) throw new SandboxError({ code: this.failCreate });
       const id = `sbx_${this.#nextId++}`;
       this.created.push(spec);
-      this.sandboxes.set(id, { id, spec, state: "created", files: [], served: undefined, health: "default" });
+      const sandbox: Sandbox = { id, spec, state: "created", files: [], served: undefined, health: "default", expired: false };
+      this.sandboxes.set(id, sandbox);
+      this.timer?.(spec.resources.maxLifetimeSeconds * 1000, () => {
+        if (this.sandboxes.get(id) !== sandbox) return;
+        sandbox.expired = true;
+        sandbox.state = "stopped";
+        if (sandbox.served?.alive === true) this.#die(sandbox, 137);
+      });
       return this.#info(id);
     },
     start: async (id) => {
       const sandbox = this.#require(id);
+      if (sandbox.expired) throw new SandboxError({ code: "timeout" });
       sandbox.state = "running";
       return this.#info(id);
     },
@@ -97,6 +113,7 @@ export class FakeWorld {
     },
     serve: async (id, request) => {
       const sandbox = this.#require(id);
+      if (sandbox.expired) throw new SandboxError({ code: "timeout" });
       this.serveCalls.push({ id, request, at: this.now() });
       const step = this.serveScript.shift() ?? "ok";
       if (step === "timeout") throw new SandboxError({ code: "timeout" });

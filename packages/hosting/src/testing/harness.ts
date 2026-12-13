@@ -99,6 +99,7 @@ export async function harness(
   const runtimes = new ArtifactRuntimeStore(storage.db, { clock: clockFn });
   const projectRuntime = new ProjectRuntimeStore(storage.db, { clock: clockFn });
   world.now = clockFn;
+  world.timer = (ms, fn) => clock.timer(ms, fn);
   let config = hostingConfig({ logDir: join(dir, "runtime", "logs"), ...options.config });
   const events: Harness["events"] = [];
   let projectCounter = 0;
