@@ -101,6 +101,8 @@ export type ManagementDeps = {
   readonly previews: Pick<PreviewStore, "create" | "deleteForProject">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
   readonly artifacts: Pick<ArtifactStore, "commit" | "lookup">;
+  /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
+  readonly unlockLogin: () => void;
   /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
   readonly oauth: Pick<OAuthStore, "listClients" | "listActiveGrants" | "getClient" | "getGrant" | "revokeClient" | "revokeGrant">;
   /** Admission limits for uploads; must match what the artifact store was opened with or be stricter. */
@@ -514,10 +516,16 @@ export function createManagementApp(deps: ManagementDeps) {
         if (authenticate(request).kind !== "admin") {
           throw new ApiError(403, "forbidden", "an admin token is required");
         }
+        // The remote MCP endpoint calls this in-process with an `mfi_` credential and never uses the
+        // project token (its grant already works for the project), so it can ask for none. The option
+        // exists only for that internal credential: from anyone else the header is ignored.
+        const secret = parseBearer(request);
+        const withoutToken = secret?.startsWith("mfi_") === true && request.headers.get("x-manyforge-internal") === "no-project-token";
         // Project and token are created together or not at all.
         const created = deps.storage.sqlite
           .transaction(() => {
             const project = projects.createProject({ at: iso(deps.now()) });
+            if (withoutToken) return { id: project.id, createdAt: project.createdAt };
             const issued = tokens.issueProjectToken(project.id);
             if (!issued.ok) throw new Error("project vanished inside its own transaction");
             return { id: project.id, token: issued.secret, createdAt: project.createdAt };
@@ -786,6 +794,16 @@ export function createManagementApp(deps: ManagementDeps) {
       ({ request }) => {
         authenticateOperator(request);
         return json(200, { clients: listClientViews(deps.oauth) });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/oauth/unlock",
+      ({ request }) => {
+        authenticateOperator(request);
+        deps.unlockLogin();
+        return json(200, { unlocked: true });
       },
       { parse: "none" },
     )

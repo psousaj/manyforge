@@ -248,6 +248,7 @@ export const OAUTH_AUDIT_EVENTS = [
   "code_reuse",
   "grant_revoked",
   "client_revoked",
+  "unlock",
 ] as const;
 export type OAuthAuditEvent = (typeof OAUTH_AUDIT_EVENTS)[number];
 
@@ -259,6 +260,8 @@ export const oauthClients = sqliteTable("oauth_clients", {
   clientName: text("client_name").notNull(),
   /** JSON array of 1 to 5 strings. */
   redirectUris: text("redirect_uris").notNull(),
+  /** Migration 0009. JSON array: `authorization_code`, optionally `refresh_token`. Immutable. */
+  grantTypes: text("grant_types").notNull(),
   createdAt: integer("created_at").notNull(),
   approvedAt: integer("approved_at"),
   lastUsedAt: integer("last_used_at"),

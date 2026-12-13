@@ -307,6 +307,27 @@ export function createClient(options: ClientOptions) {
     },
 
     /**
+     * Admin only, for the remote MCP endpoint's in-process client: creates the project without minting a
+     * project token (its credential already works for the project). The server honours this only for its own
+     * internal credentials; from any other caller it behaves exactly like `createProject`, so the result has
+     * no `token` field here either way.
+     */
+    async createProjectWithoutToken(opts?: RequestOptions): Promise<Omit<CreatedProject, "token">> {
+      const o = rec(
+        (await send("POST", "/v1/projects", { headers: { "x-manyforge-internal": "no-project-token" }, timeoutMs: requestTimeoutMs, signal: opts?.signal })).json,
+        "project",
+      );
+      return { id: str(o, "id"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl") };
+    },
+
+    /** Operator only (an admin `mfk_` token). Clears the OAuth login lockout; the unlock is recorded in the audit log. */
+    async unlockOAuthLogin(opts?: RequestOptions): Promise<{ unlocked: true }> {
+      const o = rec((await json("POST", "/v1/oauth/unlock", undefined, opts)).json, "unlock");
+      if (o.unlocked !== true) return invalidResponse("unlocked");
+      return { unlocked: true };
+    },
+
+    /**
      * Walks a compiled static site on this machine (regular files only; symlinks and special files
      * are refused; entry count and sizes are bounded before anything is hashed or sent) and streams
      * it to the server one file at a time.

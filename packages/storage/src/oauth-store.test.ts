@@ -55,12 +55,12 @@ function session(scope: { kind: "admin" } | { kind: "project"; projectId: string
   const c = client();
   const g = grant(c.clientId, scope);
   const pair = store.issuePair(g.grantId);
-  if (!pair.ok) throw new Error("pair failed");
-  return { clientId: c.clientId, grantId: g.grantId, grantExpiresAt: g.expiresAt, ...pair };
+  if (!pair.ok || pair.refreshToken === null || pair.refreshExpiresAt === null) throw new Error("pair failed");
+  return { clientId: c.clientId, grantId: g.grantId, grantExpiresAt: g.expiresAt, ...pair, refreshToken: pair.refreshToken, refreshExpiresAt: pair.refreshExpiresAt };
 }
 
-describe("migration 0008_mcp_oauth", () => {
-  const CHECKSUMS_0000_0007: Record<string, string> = {
+describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
+  const CHECKSUMS_0000_0008: Record<string, string> = {
     "0000_projects_deployments": "a81f71589e4742a6056977980f35b30e8795b403a4793e03e4f65c6b476b1518",
     "0001_preparation_jobs": "6ba0768c3ebce724781688fb75780cb1689dab30f12d9b4c8cd1e58921ab4a24",
     "0002_previews": "f865d1cb48fec97348c5189113868c48ed29e8beed247fcf95395bb22e2dc434",
@@ -69,33 +69,90 @@ describe("migration 0008_mcp_oauth", () => {
     "0005_project_auth": "6974ae17af293ae7079e0101bf8c3c47fd459c415a56a673134440e7da8e84c6",
     "0006_project_data": "bd65b104cdf2a3e614946351afbcc9565ec648673c3ad1607ad090eae6ffd6a3",
     "0007_project_data_hold": "5c59cdbbd5539e6e575a9ba55da8667959f98a7fd489d06f2636d86a0a3c2b15",
+    "0008_mcp_oauth": "a19dbed561fb5c9751b15ee072459d3b894e3663527c7e71727f0b30d4eeebeb",
   };
   const checksum = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
-  test("is appended last and 0000-0007 are byte-for-byte unchanged", () => {
-    expect(MIGRATIONS.map((m) => m.id).slice(7)).toEqual(["0007_project_data_hold", "0008_mcp_oauth"]);
-    expect(MIGRATIONS.length).toBe(9);
-    for (const m of MIGRATIONS.slice(0, 8)) expect(checksum(m.sql)).toBe(CHECKSUMS_0000_0007[m.id] as string);
+  test("0009 is appended last and 0000-0008 are byte-for-byte unchanged", () => {
+    expect(MIGRATIONS.map((m) => m.id).slice(7)).toEqual(["0007_project_data_hold", "0008_mcp_oauth", "0009_oauth_hardening"]);
+    expect(MIGRATIONS.length).toBe(10);
+    for (const m of MIGRATIONS.slice(0, 9)) expect(checksum(m.sql)).toBe(CHECKSUMS_0000_0008[m.id] as string);
   });
 
-  test("records its checksum and rejects an edited 0008", () => {
-    const m = MIGRATIONS[8];
-    if (m === undefined) throw new Error("missing 0008");
-    expect(one<{ checksum: string }>("SELECT checksum FROM schema_migrations WHERE id = '0008_mcp_oauth'")?.checksum).toBe(checksum(m.sql));
-    const edited = MIGRATIONS.map((x) => (x.id === m.id ? { id: x.id, sql: `${x.sql}\n-- edited` } : x));
-    expect(() => migrate(storage.sqlite, edited)).toThrow(MigrationError);
+  test("records its checksum and rejects an edited 0009 (or 0008)", () => {
+    for (const index of [8, 9]) {
+      const m = MIGRATIONS[index];
+      if (m === undefined) throw new Error("missing migration");
+      expect(one<{ checksum: string }>("SELECT checksum FROM schema_migrations WHERE id = ?", m.id)?.checksum).toBe(checksum(m.sql));
+      const edited = MIGRATIONS.map((x) => (x.id === m.id ? { id: x.id, sql: `${x.sql}\n-- edited` } : x));
+      expect(() => migrate(storage.sqlite, edited)).toThrow(MigrationError);
+    }
   });
 
-  test("applied migrations must be a prefix: a build without 0008 refuses a database that has it, and a gap is refused", () => {
+  test("applied migrations must be a prefix: a build without 0009 refuses a database that has it, and a gap is refused", () => {
+    expect(() => migrate(storage.sqlite, MIGRATIONS.slice(0, 9))).toThrow(/unknown migration 0009_oauth_hardening/);
     expect(() => migrate(storage.sqlite, MIGRATIONS.slice(0, 8))).toThrow(/unknown migration 0008_mcp_oauth/);
     const gap = new Database(":memory:", { strict: true });
     gap.exec("CREATE TABLE schema_migrations (id TEXT PRIMARY KEY NOT NULL, checksum TEXT NOT NULL) STRICT");
-    for (const m of MIGRATIONS.slice(0, 7)) gap.query("INSERT INTO schema_migrations VALUES (?, ?)").run(m.id, checksum(m.sql));
-    const last = MIGRATIONS[8];
-    if (last === undefined) throw new Error("missing 0008");
+    for (const m of MIGRATIONS.slice(0, 8)) gap.query("INSERT INTO schema_migrations VALUES (?, ?)").run(m.id, checksum(m.sql));
+    const last = MIGRATIONS[9];
+    if (last === undefined) throw new Error("missing 0009");
     gap.query("INSERT INTO schema_migrations VALUES (?, ?)").run(last.id, checksum(last.sql));
-    expect(() => migrate(gap)).toThrow(/0008_mcp_oauth is applied but earlier migration 0007_project_data_hold is not/);
+    expect(() => migrate(gap)).toThrow(/0009_oauth_hardening is applied but earlier migration 0008_mcp_oauth is not/);
     gap.close();
+  });
+
+  test("upgrades a populated 0008 file: clients, grants, tokens and audit rows survive, ids continue, old clients get the default grant types", () => {
+    const dir = mkdtempSync(join(tmpdir(), "manyforge-oauth-0009-"));
+    dirs.push(dir);
+    const path = join(dir, "control-plane.sqlite");
+    const old = new Database(path, { create: true, strict: true });
+    old.exec("PRAGMA foreign_keys = ON");
+    old.exec("PRAGMA journal_mode = WAL");
+    migrate(old, MIGRATIONS.slice(0, 9));
+    const clientId = "mfc_" + "a".repeat(22);
+    const grantId = "mfg_" + "g".repeat(22);
+    old.query("INSERT INTO oauth_clients (client_id, auth_method, client_name, redirect_uris, created_at) VALUES (?, 'none', 'Old', '[\"http://127.0.0.1:1/cb\"]', 1000)").run(clientId);
+    old.query("UPDATE oauth_clients SET approved_at = 1000 WHERE client_id = ?").run(clientId);
+    old.query("INSERT INTO oauth_grants (id, client_id, scope_kind, resource, created_at, expires_at) VALUES (?, ?, 'admin', 'https://r.example/mcp', 1000, 2000)").run(grantId, clientId);
+    old.query("INSERT INTO oauth_tokens (token_hash, grant_id, kind, created_at, expires_at) VALUES (?, ?, 'access', 1000, 1500)").run("1".repeat(64), grantId);
+    for (const [at, event, ip] of [[1000, "client_registered", null], [1100, "login_failed", "203.0.113.0/24"], [1200, "consent_granted", "203.0.113.0/24"]] as const) {
+      old.query("INSERT INTO oauth_audit (at, event, client_id, ip_bucket) VALUES (?, ?, ?, ?)").run(at, event, clientId, ip);
+    }
+    const before = {
+      clients: old.query("SELECT client_id, auth_method, secret_hash, client_name, redirect_uris, created_at, approved_at, last_used_at, revoked_at FROM oauth_clients").all(),
+      grants: old.query("SELECT * FROM oauth_grants").all(),
+      tokens: old.query("SELECT * FROM oauth_tokens").all(),
+      audit: old.query("SELECT * FROM oauth_audit ORDER BY id").all(),
+      projectsTriggers: old.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name NOT LIKE 'oauth_audit%' ORDER BY name").all(),
+    };
+    old.close();
+
+    const upgraded = openStorage(path);
+    try {
+      const sqlite = upgraded.sqlite;
+      expect(sqlite.query("SELECT client_id, auth_method, secret_hash, client_name, redirect_uris, created_at, approved_at, last_used_at, revoked_at FROM oauth_clients").all()).toEqual(before.clients);
+      expect(sqlite.query("SELECT * FROM oauth_grants").all()).toEqual(before.grants);
+      expect(sqlite.query("SELECT * FROM oauth_tokens").all()).toEqual(before.tokens);
+      expect(sqlite.query("SELECT * FROM oauth_audit ORDER BY id").all()).toEqual(before.audit);
+      expect(sqlite.query("SELECT grant_types FROM oauth_clients").get()).toEqual({ grant_types: '["authorization_code","refresh_token"]' });
+      // the other triggers are exactly as they were
+      for (const trigger of before.projectsTriggers as { name: string; sql: string }[]) {
+        if (trigger.name === "oauth_clients_guard_update") continue;
+        expect(sqlite.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(trigger.name)).toEqual(trigger);
+      }
+      // audit ids continue after the old ones, the new event is accepted, and the log is still append-only
+      sqlite.query("INSERT INTO oauth_audit (at, event) VALUES (?, 'unlock')").run(5000);
+      expect((sqlite.query("SELECT max(id) AS id FROM oauth_audit").get() as { id: number }).id).toBe(4);
+      expect(() => sqlite.exec("UPDATE oauth_audit SET event = 'lockout'")).toThrow(/append-only/);
+      expect(() => sqlite.exec("DELETE FROM oauth_audit")).toThrow(/append-only/);
+      expect(() => sqlite.exec("INSERT OR REPLACE INTO oauth_audit (id, at, event) VALUES (1, 1, 'lockout')")).toThrow(/append-only/);
+      expect(() => sqlite.exec("INSERT INTO oauth_audit (at, event) VALUES (1, 'nonsense')")).toThrow();
+      expect(sqlite.query("SELECT sql FROM sqlite_master WHERE name = 'oauth_audit'").get()).toEqual({ sql: expect.stringMatching(/STRICT$/) });
+      expect(sqlite.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'oauth_audit_at'").all()).toHaveLength(1);
+    } finally {
+      upgraded.close();
+    }
   });
 
   test("upgrades a populated 0007 file, keeping every existing row and trigger", () => {
@@ -126,7 +183,7 @@ describe("migration 0008_mcp_oauth", () => {
       expect(sqlite.query("SELECT rowid AS rid, * FROM api_tokens").all()).toEqual(before.tokens);
       const migrations = sqlite.query("SELECT id, checksum FROM schema_migrations ORDER BY id").all();
       expect(migrations.slice(0, 8)).toEqual(before.migrations);
-      expect(migrations.length).toBe(9);
+      expect(migrations.length).toBe(10);
       const triggers = sqlite.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as { name: string; sql: string }[];
       for (const t of before.triggers as { name: string; sql: string }[]) expect(triggers).toContainEqual(t);
       expect(triggers.filter((t) => t.name.startsWith("oauth_")).length).toBeGreaterThanOrEqual(15);
@@ -461,6 +518,7 @@ describe("OAuthStore clients", () => {
       secretHash: null,
       clientName: "Claude",
       redirectUris: ["http://127.0.0.1:8123/cb"],
+      grantTypes: ["authorization_code", "refresh_token"],
       createdAt: T0,
       approvedAt: null,
       lastUsedAt: null,
@@ -809,7 +867,7 @@ describe("OAuthStore.rotateRefresh", () => {
       const g = a.createGrant({ clientId: c.clientId, scope: { kind: "admin" }, resource: RESOURCE });
       if (!g.ok) throw new Error("grant");
       const pair = a.issuePair(g.grantId);
-      if (!pair.ok) throw new Error("pair");
+      if (!pair.ok || pair.refreshToken === null) throw new Error("pair");
       const results = [a.rotateRefresh(pair.refreshToken, c.clientId, RESOURCE), b.rotateRefresh(pair.refreshToken, c.clientId, RESOURCE)];
       expect(results.filter((r) => r.ok)).toHaveLength(1);
       expect(results.filter((r) => !r.ok && r.error === "reuse")).toHaveLength(1);
@@ -848,7 +906,7 @@ describe("OAuthStore revocation", () => {
     const live2 = grant(c.clientId);
     const earlier = grant(c.clientId);
     const pair = store.issuePair(live1.grantId);
-    if (!pair.ok) throw new Error("pair");
+    if (!pair.ok || pair.refreshToken === null) throw new Error("pair");
     store.revokeGrant(earlier.grantId, "operator");
     const bystander = session();
     now += 5;
@@ -951,8 +1009,8 @@ describe("OAuthStore.revokeByToken and recentAudit", () => {
     now += 1000;
     store.audit({ event: "login_failed" });
     expect(store.recentAudit(T0 + 1000, ["login_failed", "consent_granted"])).toEqual([
-      { at: T0 + 1000, event: "consent_granted" },
-      { at: T0 + 2000, event: "login_failed" },
+      { at: T0 + 1000, event: "consent_granted", ipBucket: null },
+      { at: T0 + 2000, event: "login_failed", ipBucket: null },
     ]);
     expect(store.recentAudit(T0, [])).toEqual([]);
   });
@@ -986,5 +1044,80 @@ describe("OAuthStore.listActiveGrants", () => {
     expect(listed.map((g) => g.id)).toEqual([second.grantId, first.grantId]);
     expect(listed[0]).toEqual({ id: second.grantId, clientId: c.clientId, scope: { kind: "project", projectId: p }, resource: RESOURCE, createdAt: T0 + 10, expiresAt: second.expiresAt });
     expect(JSON.stringify(listed)).not.toMatch(/mfat_|mfrt_|[0-9a-f]{64}/);
+  });
+});
+
+describe("grant types (migration 0009)", () => {
+  const input = { authMethod: "none" as const, clientName: "G", redirectUris: ["http://127.0.0.1:1/cb"] };
+
+  test("the default is authorization_code plus refresh_token, and the registered set is stored and readable", () => {
+    const a = store.registerClient(input);
+    expect(store.getClient(a.clientId)?.grantTypes).toEqual(["authorization_code", "refresh_token"]);
+    const b = store.registerClient({ ...input, grantTypes: ["authorization_code"] });
+    expect(store.getClient(b.clientId)?.grantTypes).toEqual(["authorization_code"]);
+    expect(store.listClients().find((c) => c.clientId === b.clientId)?.grantTypes).toEqual(["authorization_code"]);
+    expect(one("SELECT grant_types FROM oauth_clients WHERE client_id = ?", b.clientId)).toEqual({ grant_types: '["authorization_code"]' });
+  });
+
+  test("a client without refresh_token gets an access token only, and cannot refresh", () => {
+    const c = store.registerClient({ ...input, grantTypes: ["authorization_code"] });
+    store.approveClient(c.clientId);
+    const g = grant(c.clientId);
+    const pair = store.issuePair(g.grantId);
+    if (!pair.ok) throw new Error("pair");
+    expect(pair.refreshToken).toBeNull();
+    expect(pair.refreshExpiresAt).toBeNull();
+    expect(store.authenticateAccess(pair.accessToken, RESOURCE)).toBeDefined();
+    expect(all("SELECT kind FROM oauth_tokens")).toEqual([{ kind: "access" }]);
+  });
+
+  test("rotateRefresh refuses a client that never registered refresh_token, even if a refresh token row existed", () => {
+    const c = store.registerClient(input);
+    store.approveClient(c.clientId);
+    const g = grant(c.clientId);
+    const pair = store.issuePair(g.grantId);
+    if (!pair.ok || pair.refreshToken === null) throw new Error("pair");
+    // a database edited behind the store's back: the registered set is the authority, and it is immutable
+    expect(() => sql("UPDATE oauth_clients SET grant_types = '[\"authorization_code\"]' WHERE client_id = ?", c.clientId)).toThrow(/immutable/);
+    const noRefresh = store.registerClient({ ...input, grantTypes: ["authorization_code"] });
+    store.approveClient(noRefresh.clientId);
+    const g2 = grant(noRefresh.clientId);
+    const p2 = store.issuePair(g2.grantId);
+    if (!p2.ok) throw new Error("pair");
+    // forge a refresh row for it and present it
+    const forged = "mfrt_" + "Q".repeat(43);
+    sql("INSERT INTO oauth_tokens (token_hash, grant_id, kind, created_at, expires_at) VALUES (?, ?, 'refresh', ?, ?)", hashToken(forged), g2.grantId, T0, T0 + 1000);
+    expect(store.rotateRefresh(forged, noRefresh.clientId, RESOURCE)).toEqual({ ok: false, error: "refresh_not_allowed" });
+  });
+
+  test("rejects malformed grant types in the store and in SQL", () => {
+    for (const bad of [[], ["refresh_token"], ["implicit"], ["authorization_code", "password"], ["authorization_code", "authorization_code", "refresh_token"]]) {
+      expect(() => store.registerClient({ ...input, grantTypes: bad as never })).toThrow(RangeError);
+    }
+    const id = "mfc_" + "z".repeat(22);
+    const insert = (value: string) => sql("INSERT INTO oauth_clients (client_id, auth_method, client_name, redirect_uris, created_at, grant_types) VALUES (?, 'none', 'x', '[\"a\"]', 1, ?)", id, value);
+    for (const bad of ["not json", "{}", "[]", '["refresh_token"]', '["implicit"]', "[1]", '["authorization_code","refresh_token","x"]']) expect(() => insert(bad)).toThrow();
+    insert('["authorization_code"]');
+  });
+});
+
+describe("unlock events and audit replay (migration 0009)", () => {
+  test("latestUnlockId follows unlock rows; recentAudit returns the ip bucket and the unlock event", () => {
+    expect(store.latestUnlockId()).toBe(0);
+    store.audit({ event: "login_failed", ipBucket: "203.0.113.0/24" });
+    store.audit({ event: "login_failed" });
+    store.audit({ event: "unlock" });
+    const id = store.latestUnlockId();
+    expect(id).toBeGreaterThan(0);
+    store.audit({ event: "login_failed", ipBucket: "198.51.100.0/24" });
+    store.audit({ event: "unlock" });
+    expect(store.latestUnlockId()).toBeGreaterThan(id);
+    expect(store.recentAudit(T0, ["login_failed", "unlock", "consent_granted"])).toEqual([
+      { at: T0, event: "login_failed", ipBucket: "203.0.113.0/24" },
+      { at: T0, event: "login_failed", ipBucket: null },
+      { at: T0, event: "unlock", ipBucket: null },
+      { at: T0, event: "login_failed", ipBucket: "198.51.100.0/24" },
+      { at: T0, event: "unlock", ipBucket: null },
+    ]);
   });
 });

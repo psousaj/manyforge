@@ -33,6 +33,7 @@ afterEach(async () => {
   await env.cleanup();
 });
 
+const noProjects = { projectExists: () => false };
 const peer = (address: string): PeerInfo => ({ requestIP: () => ({ address }) });
 
 type Init = RequestInit & { ip?: string };
@@ -94,11 +95,17 @@ async function begin(client: Registered, over: Record<string, string> = {}, ip?:
 }
 
 const SAME_ORIGIN = { origin: ISSUER, "sec-fetch-site": "same-origin" };
+/** `scope: "project:<id>"` stands for the two form fields the page really has: `scope=project` and `project_id`. */
+function scopeFields(fields: Record<string, string>): Record<string, string> {
+  const scope = fields.scope;
+  if (scope === undefined || !scope.startsWith("project:")) return fields;
+  return { ...fields, scope: "project", project_id: scope.slice("project:".length) };
+}
 async function submit(page: Begun, fields: Record<string, string> = {}, headers: Record<string, string> = {}, ip?: string): Promise<Reply> {
   return send("/oauth/authorize", {
     method: "POST",
     headers: { ...FORM, ...SAME_ORIGIN, ...(page.cookie !== "" ? { cookie: page.cookie } : {}), ...headers },
-    body: form({ rid: page.rid, csrf: page.csrf, scope: "admin", password: OPERATOR_PASSWORD, decision: "allow", ...fields }),
+    body: form({ rid: page.rid, csrf: page.csrf, scope: "admin", password: OPERATOR_PASSWORD, decision: "allow", ...scopeFields(fields) }),
     ...(ip !== undefined ? { ip } : {}),
   });
 }
@@ -141,6 +148,13 @@ async function codeGrant(client: Registered, flow: { code: string; verifier: str
     resource: RESOURCE,
     ...over,
   });
+}
+
+/** A client that already went through consent once, so errors may be sent to its redirect URI. */
+async function approvedClient(over: Record<string, unknown> = {}): Promise<Registered> {
+  const client = await newClient(over);
+  await consent(client);
+  return client;
 }
 
 async function session(over: Record<string, unknown> = {}, scope = "admin") {
@@ -430,7 +444,7 @@ describe("authorization endpoint: errors that must never redirect", () => {
   });
 });
 
-describe("authorization endpoint: errors for a verified client redirect with state and iss", () => {
+describe("authorization endpoint: errors for an approved client redirect with state and iss", () => {
   async function failure(client: Registered, over: Record<string, string>) {
     const params = new URLSearchParams({
       response_type: "code",
@@ -452,21 +466,21 @@ describe("authorization endpoint: errors for a verified client redirect with sta
   }
 
   test("the plain PKCE method is refused", async () => {
-    const client = await newClient();
+    const client = await approvedClient();
     const result = await failure(client, { code_challenge_method: "plain" });
     expect(result.get("error")).toBe("invalid_request");
     expect(result.get("state")).toBe("xyz");
   });
 
   test("a missing method (which would default to plain) and a missing or malformed challenge are refused", async () => {
-    const client = await newClient();
+    const client = await approvedClient();
     expect((await failure(client, { code_challenge_method: "" })).get("error")).toBe("invalid_request");
     expect((await failure(client, { code_challenge: "" })).get("error")).toBe("invalid_request");
     expect((await failure(client, { code_challenge: "short" })).get("error")).toBe("invalid_request");
   });
 
   test("response_type other than code, and a wrong or repeated resource", async () => {
-    const client = await newClient();
+    const client = await approvedClient();
     expect((await failure(client, { response_type: "token" })).get("error")).toBe("unsupported_response_type");
     expect((await failure(client, { resource: "https://other.example/mcp" })).get("error")).toBe("invalid_target");
     expect((await failure(client, { resource: `${RESOURCE}/` })).get("error")).toBe("invalid_target");
@@ -486,7 +500,7 @@ describe("authorization endpoint: errors for a verified client redirect with sta
   });
 
   test("an oversized state is refused without echoing it", async () => {
-    const client = await newClient();
+    const client = await approvedClient();
     const res = await send(
       `/oauth/authorize?${new URLSearchParams({
         response_type: "code",
@@ -532,7 +546,7 @@ describe("authorize: the resource parameter is optional", () => {
   });
 
   test("present and exact: still accepted; present and different, or repeated: invalid_target", async () => {
-    const client = await newClient();
+    const client = await approvedClient();
     expect((await begin(client)).status).toBe(200);
     const other = await begin(client, { resource: "https://other.example/mcp" });
     expect(other.status).toBe(303);
@@ -576,14 +590,17 @@ describe("consent page", () => {
     expect(cookie).toContain(`${page.rid}.${page.csrf}`);
   });
 
-  test("escapes the client name and lists projects as narrowed choices", async () => {
+  test("escapes the client name; the access choice is a picker plus a project id field, never a list of projects", async () => {
     const client = await newClient({ client_name: `<img src=x onerror=alert(1)> & "co"` });
     const created = await createProject(env);
     const page = await begin(client);
     expect(page.text).toContain("&lt;img src=x onerror=alert(1)&gt; &amp; &quot;co&quot;");
     expect(page.text).not.toContain("<img src=x");
-    expect(page.text).toContain(`value="project:${created.id}"`);
+    expect(page.text).not.toContain(created.id); // nothing about projects is shown before the password
+    expect(page.text).not.toContain("value=\"project:");
     expect(page.text).toContain('value="admin"');
+    expect(page.text).toContain('<option value="project">');
+    expect(page.text).toMatch(/<input id="project_id" name="project_id" type="text"[^>]*maxlength="64"/);
     expect(page.text).toContain("never been approved"); // first approval warning
     expect(page.text).toContain("127.0.0.1:8123");
   });
@@ -629,7 +646,7 @@ describe("consent submission", () => {
     expect(again.headers.get("location")).toBeNull();
   });
 
-  test("a project-narrowed grant is created for the chosen project; a vanished project is refused", async () => {
+  test("a project-narrowed grant is created for the chosen project; an unknown project is refused only after the password", async () => {
     const client = await newClient();
     const created = await createProject(env);
     const flow = await consent(client, `project:${created.id}`);
@@ -640,18 +657,20 @@ describe("consent submission", () => {
     const page = await begin(client);
     const missing = await submit(page, { scope: "project:prj_does-not-exist" });
     expect(missing.status).toBe(400);
-    expect(missing.text).toContain("Choose how much access");
+    expect(missing.text).toContain("No project has that id");
+    // a malformed id, or no choice at all, is refused before the password is looked at
     for (const bad of ["", "root", "project:", "project:../x", "admin "]) {
       const refused = await submit(page, { scope: bad });
       expect(refused.status).toBe(400);
       expect(refused.headers.get("location")).toBeNull();
     }
-    // none of that burned a password attempt
+    // a correct password with an unknown project is not a failed login, and burned no attempt
+    expect(env.storage.sqlite.query("SELECT count(*) AS n FROM oauth_audit WHERE event = 'login_failed'").get()).toEqual({ n: 0 });
     expect((await submit(page)).status).toBe(303);
   });
 
-  test("deny redirects with access_denied, state and iss, and audits it", async () => {
-    const client = await newClient();
+  test("deny: an approved client gets access_denied with state and iss (audited)", async () => {
+    const client = await approvedClient();
     const page = await begin(client);
     const res = await submit(page, { decision: "deny", password: "" });
     expect(res.status).toBe(303);
@@ -660,7 +679,6 @@ describe("consent submission", () => {
     expect(location.searchParams.get("state")).toBe(page.state);
     expect(location.searchParams.get("iss")).toBe(ISSUER);
     expect(location.searchParams.has("code")).toBe(false);
-    expect(env.server.oauth.getClient(client.clientId)?.approvedAt).toBeNull();
     const events = env.storage.sqlite.query("SELECT event FROM oauth_audit ORDER BY id").all() as { event: string }[];
     expect(events.at(-1)?.event).toBe("consent_denied");
   });
@@ -875,7 +893,7 @@ describe("lockout", () => {
       issuer: ISSUER,
       resource: RESOURCE,
       store: new OAuthStore(env.storage.db, { clock: () => env.clock.now }),
-      projects: { listProjects: () => [], projectExists: () => false },
+      projects: noProjects,
       operatorPasswordHash: "unused",
       trustedProxies: new Set(),
       now: () => env.clock.now,
@@ -1275,5 +1293,424 @@ describe("OAuth tokens are not API tokens", () => {
       expect([path, res.status]).toEqual([path, 401]);
     }
     expect((await api(env.server, `/v1/projects/${created.id}/releases`, env.adminToken)).status).toBe(200);
+  });
+});
+
+// ---- audit findings (M1-M3, L3-L5) ---------------------------------------------------------------
+
+/** `times` wrong passwords from one address (3 per pending request, so a new page when needed). */
+async function failFrom(client: Registered, times: number, ip: string, headersFor: (i: number) => Record<string, string> = () => ({})): Promise<Reply> {
+  let last: Reply | undefined;
+  let page = await begin(client, {}, ip);
+  let attempts = 0;
+  for (let i = 0; i < times; i++) {
+    if (attempts === 3) {
+      page = await begin(client, {}, ip);
+      attempts = 0;
+    }
+    last = await submit(page, { password: "wrong" }, headersFor(i), ip);
+    attempts += 1;
+  }
+  return last as Reply;
+}
+
+describe("M1: the login lockout is per address bucket, with a global ceiling", () => {
+  test("an attacker's bucket is locked, a whole /24 shares it, and the operator's own address still signs in", async () => {
+    const client = await approvedClient();
+    const locked = await failFrom(client, 5, "203.0.113.9");
+    expect(locked.status).toBe(429);
+    expect(locked.headers.get("retry-after")).toBe("900");
+    // the same /24 is the same bucket, for new requests and for the right password
+    const sameBucket = await begin(client, {}, "203.0.113.200");
+    expect(sameBucket.status).toBe(429);
+    expect(sameBucket.headers.get("retry-after")).toBe("900");
+    // another address is untouched and can sign in at once
+    const mine = await begin(client, {}, "198.51.100.7");
+    expect(mine.status).toBe(200);
+    expect((await submit(mine, {}, {}, "198.51.100.7")).status).toBe(303);
+    // the attacker's bucket stays locked
+    expect((await begin(client, {}, "203.0.113.1")).status).toBe(429);
+  });
+
+  test("IPv6 addresses are bucketed by /48", async () => {
+    const client = await approvedClient();
+    expect((await failFrom(client, 5, "2001:db8:1:1::5")).status).toBe(429);
+    expect((await begin(client, {}, "2001:db8:1:ffff::9")).status).toBe(429);
+    expect((await begin(client, {}, "2001:db8:2::9")).status).toBe(200);
+  });
+
+  test("each bucket doubles on its own, and a success elsewhere resets nothing of another bucket's failures", async () => {
+    const client = await approvedClient();
+    expect((await failFrom(client, 5, "203.0.113.9")).headers.get("retry-after")).toBe("900");
+    env.clock.now += 901_000;
+    expect((await failFrom(client, 5, "203.0.113.9")).headers.get("retry-after")).toBe("1800");
+    // another bucket starts at 15 minutes
+    expect((await failFrom(client, 5, "198.51.100.9")).headers.get("retry-after")).toBe("900");
+
+    // four failures in bucket C, a success in bucket D, one more failure in C: C is locked
+    await failFrom(client, 4, "192.0.2.9");
+    const d = await begin(client, {}, "100.64.0.9");
+    expect((await submit(d, {}, {}, "100.64.0.9")).status).toBe(303);
+    expect((await failFrom(client, 1, "192.0.2.9")).status).toBe(429);
+  });
+
+  test("addresses behind an untrusted peer cannot choose their bucket with X-Forwarded-For", async () => {
+    const client = await approvedClient();
+    const locked = await failFrom(client, 5, "203.0.113.9", (i) => ({ "x-forwarded-for": `198.51.100.${i}` }));
+    expect(locked.status).toBe(429);
+    expect((await begin(client, {}, "203.0.113.9")).status).toBe(429);
+  });
+
+  test("the global ceiling refuses every bucket once too many failures arrived within an hour, then eases", async () => {
+    await env.cleanup();
+    await boot({ oauthTuning: { limits: { globalFailuresPerHour: 6 } } });
+    const client = await approvedClient();
+    for (let i = 0; i < 6; i++) expect((await failFrom(client, 1, `203.0.${i}.9`)).status).toBe(403); // one failure each: no bucket is locked
+    const refused = await begin(client, {}, "198.51.100.77");
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(Number(refused.headers.get("retry-after"))).toBeLessThanOrEqual(3600);
+    env.clock.now += 3601_000;
+    const later = await begin(client, {}, "198.51.100.77");
+    expect(later.status).toBe(200);
+    expect((await submit(later, {}, {}, "198.51.100.77")).status).toBe(303);
+  });
+
+  test("the default ceiling is 50 failures an hour", async () => {
+    const client = await approvedClient();
+    for (let i = 0; i < 49; i++) await failFrom(client, 1, `10.${i}.0.9`);
+    expect((await begin(client, {}, "198.51.100.77")).status).toBe(200);
+    await failFrom(client, 1, "10.200.0.9");
+    expect((await begin(client, {}, "198.51.100.77")).status).toBe(429);
+  });
+
+  test("a restart rebuilds each bucket from the audit log, not one global lock", async () => {
+    const client = await approvedClient();
+    await failFrom(client, 5, "203.0.113.9");
+    const restarted = createOAuthServer({
+      issuer: ISSUER,
+      resource: RESOURCE,
+      store: new OAuthStore(env.storage.db, { clock: () => env.clock.now }),
+      projects: noProjects,
+      operatorPasswordHash: "unused",
+      trustedProxies: new Set(),
+      now: () => env.clock.now,
+      onInternalError: () => undefined,
+    });
+    const params = new URLSearchParams({ response_type: "code", client_id: client.clientId, redirect_uri: REDIRECT, code_challenge: challengeOf("v".repeat(43)), code_challenge_method: "S256" });
+    const at = (ip: string) => restarted.handle(new Request(`http://${MGMT}/oauth/authorize?${params}`), peer(ip));
+    expect((await at("203.0.113.50"))?.status).toBe(429);
+    expect((await at("198.51.100.50"))?.status).toBe(200);
+  });
+});
+
+describe("M1: operator unlock", () => {
+  async function lockedBucket() {
+    const client = await approvedClient();
+    expect((await failFrom(client, 5, "203.0.113.9")).status).toBe(429);
+    expect((await begin(client, {}, "203.0.113.9")).status).toBe(429);
+    return client;
+  }
+
+  test("POST /v1/oauth/unlock with an admin mfk_ token clears every lock and is audited", async () => {
+    const client = await lockedBucket();
+    const res = await api(env.server, "/v1/oauth/unlock", env.adminToken, "POST");
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({ unlocked: true });
+    const page = await begin(client, {}, "203.0.113.9");
+    expect(page.status).toBe(200);
+    expect((await submit(page, {}, {}, "203.0.113.9")).status).toBe(303);
+    expect(env.server.oauth.latestUnlockId()).toBeGreaterThan(0);
+    expect(env.storage.sqlite.query("SELECT event FROM oauth_audit WHERE event = 'unlock'").all()).toHaveLength(1);
+  });
+
+  test("the failure counts restart from zero after an unlock", async () => {
+    const client = await approvedClient();
+    await failFrom(client, 4, "203.0.113.9");
+    await api(env.server, "/v1/oauth/unlock", env.adminToken, "POST");
+    expect((await failFrom(client, 1, "203.0.113.9")).status).toBe(403); // the fifth overall, the first since the unlock
+    expect((await begin(client, {}, "203.0.113.9")).status).toBe(200);
+  });
+
+  test("only an admin mfk_ token may unlock: a project token, an OAuth token, no token and a stray mfi_ are refused", async () => {
+    await lockedBucket();
+    const project = await createProject(env);
+    expect((await api(env.server, "/v1/oauth/unlock", project.token, "POST")).status).toBe(403);
+    expect((await api(env.server, "/v1/oauth/unlock", undefined, "POST")).status).toBe(401);
+    expect((await api(env.server, "/v1/oauth/unlock", "mfat_" + "A".repeat(43), "POST")).status).toBe(401);
+    expect((await api(env.server, "/v1/oauth/unlock", "mfi_" + "A".repeat(43), "POST")).status).toBe(401);
+    expect(env.storage.sqlite.query("SELECT count(*) AS n FROM oauth_audit WHERE event = 'unlock'").get()).toEqual({ n: 0 });
+    expect((await api(env.server, "/v1/oauth/unlock", env.adminToken, "GET")).status).toBe(404); // POST only
+  });
+
+  test("an unlock written to the audit log by another process (the CLI) takes effect on the running server at once", async () => {
+    const client = await lockedBucket();
+    env.server.oauth.audit({ event: "unlock" }); // what `manyforge unlock` does
+    expect((await begin(client, {}, "203.0.113.9")).status).toBe(200);
+  });
+
+  test("a restart respects an unlock: older failures are forgotten, later ones count", async () => {
+    const client = await approvedClient();
+    const build = () =>
+      createOAuthServer({
+        issuer: ISSUER,
+        resource: RESOURCE,
+        store: new OAuthStore(env.storage.db, { clock: () => env.clock.now }),
+        projects: noProjects,
+        operatorPasswordHash: "unused",
+        trustedProxies: new Set(),
+        now: () => env.clock.now,
+        onInternalError: () => undefined,
+      });
+    const params = new URLSearchParams({ response_type: "code", client_id: client.clientId, redirect_uri: REDIRECT, code_challenge: challengeOf("v".repeat(43)), code_challenge_method: "S256" });
+    const status = async (server: ReturnType<typeof build>) => (await server.handle(new Request(`http://${MGMT}/oauth/authorize?${params}`), peer("203.0.113.9")))?.status;
+    for (let i = 0; i < 5; i++) env.server.oauth.audit({ event: "login_failed", ipBucket: "203.0.113.0/24" });
+    expect(await status(build())).toBe(429); // locked by the failures alone
+    env.server.oauth.audit({ event: "unlock" });
+    expect(await status(build())).toBe(200); // the unlock is in the log: forgotten
+    for (let i = 0; i < 4; i++) env.server.oauth.audit({ event: "login_failed", ipBucket: "203.0.113.0/24" });
+    expect(await status(build())).toBe(200); // four since the unlock: not locked
+    env.server.oauth.audit({ event: "login_failed", ipBucket: "203.0.113.0/24" });
+    expect(await status(build())).toBe(429); // the fifth since the unlock
+  });
+});
+
+describe("M2: an unapproved client never gets a redirect", () => {
+  const base = (client: Registered, over: Record<string, string> = {}) =>
+    new URLSearchParams({
+      response_type: "code",
+      client_id: client.clientId,
+      redirect_uri: REDIRECT,
+      state: "xyz",
+      code_challenge: challengeOf("v".repeat(43)),
+      code_challenge_method: "S256",
+      resource: RESOURCE,
+      ...over,
+    });
+  const without = (params: URLSearchParams, key: string) => {
+    params.delete(key);
+    return params;
+  };
+
+  test.each([
+    ["plain PKCE", (p: URLSearchParams) => (p.set("code_challenge_method", "plain"), p)],
+    ["no PKCE method", (p: URLSearchParams) => without(p, "code_challenge_method")],
+    ["no challenge", (p: URLSearchParams) => without(p, "code_challenge")],
+    ["a malformed challenge", (p: URLSearchParams) => (p.set("code_challenge", "short"), p)],
+    ["response_type token", (p: URLSearchParams) => (p.set("response_type", "token"), p)],
+    ["a wrong resource", (p: URLSearchParams) => (p.set("resource", "https://other.example/mcp"), p)],
+    ["a repeated resource", (p: URLSearchParams) => (p.append("resource", RESOURCE), p.append("resource", RESOURCE), p)],
+    ["an oversized state", (p: URLSearchParams) => (p.set("state", "s".repeat(600)), p)],
+    ["a repeated state", (p: URLSearchParams) => (p.append("state", "again"), p)],
+  ])("%s renders an error page with no Location header", async (_name, tweak) => {
+    const client = await newClient();
+    const res = await send(`/oauth/authorize?${tweak(base(client))}`);
+    expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("content-security-policy")).toContain("form-action 'none'");
+    expect(res.text).not.toContain("<form");
+    expect(res.text).not.toContain("xyz"); // the state is not echoed into the page either
+  });
+
+  test("the same requests redirect once the client has been approved", async () => {
+    const client = await approvedClient();
+    for (const tweak of [(p: URLSearchParams) => (p.set("code_challenge_method", "plain"), p), (p: URLSearchParams) => (p.set("response_type", "token"), p)]) {
+      const res = await send(`/oauth/authorize?${tweak(base(client))}`);
+      expect(res.status).toBe(303);
+      expect(locationOf(res).searchParams.get("iss")).toBe(ISSUER);
+    }
+  });
+
+  test("Deny for an unapproved client is a page, not a redirect, and is not audited", async () => {
+    const client = await newClient();
+    const page = await begin(client);
+    const res = await submit(page, { decision: "deny", password: "" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.text).toContain("You denied");
+    expect(res.headers.get("set-cookie")).toMatch(/__Host-mf_consent=;.*Max-Age=0/);
+    const events = env.storage.sqlite.query("SELECT event FROM oauth_audit").all() as { event: string }[];
+    expect(events.map((e) => e.event)).toEqual(["client_registered"]); // no consent_denied for a client nobody approved
+    expect((await submit(page)).status).toBe(403); // the pending request is gone
+  });
+
+  test("an unapproved client that is approved by a later consent can then be redirected", async () => {
+    const client = await newClient();
+    const first = await begin(client);
+    expect((await submit(first, { decision: "deny", password: "" })).headers.get("location")).toBeNull();
+    await consent(client);
+    const denied = await submit(await begin(client), { decision: "deny", password: "" });
+    expect(locationOf(denied).searchParams.get("error")).toBe("access_denied");
+  });
+});
+
+describe("M3: nothing about projects before the password", () => {
+  test("the page before the password names no project, and a right and a wrong project id look the same until the password is right", async () => {
+    const created = await createProject(env);
+    const client = await newClient();
+    const page = await begin(client);
+    expect(page.text).not.toContain(created.id);
+    const strip = (text: string) => text.replace(/value="[^"]*"/g, 'value=""');
+    const existing = await submit(await begin(client), { password: "wrong", scope: `project:${created.id}` });
+    const missing = await submit(await begin(client), { password: "wrong", scope: "project:prj_00000000-0000-4000-8000-000000000000" });
+    expect(existing.status).toBe(missing.status);
+    expect(strip(existing.text)).toBe(strip(missing.text));
+    expect(existing.text).not.toContain(created.id);
+    // with the right password the choice is honoured; an unknown id is then reported
+    expect((await submit(await begin(client), { scope: `project:${created.id}` })).status).toBe(303);
+    const unknown = await submit(await begin(client), { scope: "project:prj_00000000-0000-4000-8000-000000000000" });
+    expect(unknown.status).toBe(400);
+    expect(unknown.text).toContain("No project has that id");
+  });
+
+  test("all projects is still a choice, and the project id field is required only for a single project", async () => {
+    const client = await newClient();
+    const flow = await consent(client, "admin");
+    const tokens = await codeGrant(client, flow);
+    expect(env.server.oauth.authenticateAccess(tokens.json.access_token, RESOURCE)?.scope).toEqual({ kind: "admin" });
+    const page = await begin(client);
+    const noId = await send("/oauth/authorize", {
+      method: "POST",
+      headers: { ...FORM, ...SAME_ORIGIN, cookie: page.cookie },
+      body: form({ rid: page.rid, csrf: page.csrf, scope: "project", project_id: "", password: OPERATOR_PASSWORD, decision: "allow" }),
+    });
+    expect(noId.status).toBe(400);
+    expect(noId.text).toContain("Enter the id of the project");
+    // an id field sent with scope=admin is ignored
+    const ignored = await send("/oauth/authorize", {
+      method: "POST",
+      headers: { ...FORM, ...SAME_ORIGIN, cookie: page.cookie },
+      body: form({ rid: page.rid, csrf: page.csrf, scope: "admin", project_id: "prj_x", password: OPERATOR_PASSWORD, decision: "allow" }),
+    });
+    expect(ignored.status).toBe(303);
+  });
+
+  test("the project list is never read to build the page (listProjects is not called)", async () => {
+    let listed = 0;
+    const countingProjects = { listProjects: () => (listed += 1, []), projectExists: () => false };
+    const server = createOAuthServer({
+      issuer: ISSUER,
+      resource: RESOURCE,
+      store: new OAuthStore(env.storage.db, { clock: () => env.clock.now }),
+      projects: countingProjects,
+      operatorPasswordHash: "unused",
+      trustedProxies: new Set(),
+      now: () => env.clock.now,
+      onInternalError: () => undefined,
+    });
+    const client = await newClient();
+    const params = new URLSearchParams({ response_type: "code", client_id: client.clientId, redirect_uri: REDIRECT, code_challenge: challengeOf("v".repeat(43)), code_challenge_method: "S256" });
+    expect((await server.handle(new Request(`http://${MGMT}/oauth/authorize?${params}`)))?.status).toBe(200);
+    expect(listed).toBe(0);
+  });
+});
+
+describe("L3: authorize volume", () => {
+  test("a global limit on authorize GETs and POSTs applies across addresses", async () => {
+    await env.cleanup();
+    await boot({ oauthTuning: { limits: { authorizeGetGlobalPer15Min: 4, authorizePostGlobalPer15Min: 3 } } });
+    const client = await approvedClient(); // 1 GET + 1 POST
+    const get = (ip: string) => begin(client, {}, ip);
+    expect((await get("203.0.113.1")).status).toBe(200); // GET 2
+    expect((await get("198.51.100.1")).status).toBe(200); // GET 3
+    expect((await get("192.0.2.1")).status).toBe(200); // GET 4
+    const limited = await get("100.64.0.1"); // another address, same global budget
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    env.clock.now += 15 * 60_000 + 1000;
+    const page = await get("100.64.0.2");
+    expect(page.status).toBe(200);
+    expect((await submit(page, { password: "wrong" }, {}, "203.0.113.1")).status).toBe(403); // POST 1 of the new window
+    expect((await submit(page, { password: "wrong" }, {}, "198.51.100.1")).status).toBe(403); // POST 2
+    expect((await submit(page, { password: "wrong" }, {}, "192.0.2.1")).status).toBe(403); // POST 3
+    expect((await submit(page, { password: "wrong" }, {}, "100.64.0.1")).status).toBe(429); // POST 4: over the global limit
+  });
+
+  test("consent_denied is audited for an approved client only", async () => {
+    const approved = await approvedClient();
+    const stranger = await newClient();
+    await submit(await begin(approved), { decision: "deny", password: "" });
+    await submit(await begin(stranger), { decision: "deny", password: "" });
+    const denied = env.storage.sqlite.query("SELECT client_id FROM oauth_audit WHERE event = 'consent_denied'").all() as { client_id: string }[];
+    expect(denied).toEqual([{ client_id: approved.clientId }]);
+  });
+});
+
+describe("L4: pending requests are capped per client and per address", () => {
+  test("a client over its cap loses its oldest pending request, not other clients'", async () => {
+    await env.cleanup();
+    await boot({ oauthTuning: { limits: { maxPendingPerClient: 3, maxPendingPerIp: 100 } } });
+    const noisy = await newClient();
+    const quiet = await newClient();
+    const bystander = await begin(quiet);
+    const pages: Begun[] = [];
+    for (let i = 0; i < 5; i++) pages.push(await begin(noisy));
+    expect((await submit(pages[0] as Begun)).status).toBe(403); // evicted
+    expect((await submit(pages[1] as Begun)).status).toBe(403); // evicted
+    expect((await submit(pages[4] as Begun)).status).toBe(303); // the newest survive
+    expect((await submit(bystander)).status).toBe(303); // someone else's request was never touched
+  });
+
+  test("an address over its cap loses its own oldest pending requests only", async () => {
+    await env.cleanup();
+    await boot({ oauthTuning: { limits: { maxPendingPerClient: 100, maxPendingPerIp: 2 } } });
+    const a = await newClient();
+    const b = await newClient();
+    const other = await begin(a, {}, "198.51.100.1");
+    const first = await begin(a, {}, "203.0.113.1");
+    await begin(b, {}, "203.0.113.2"); // the same /24 or not, the key is the exact address
+    await begin(b, {}, "203.0.113.1");
+    await begin(b, {}, "203.0.113.1");
+    expect((await submit(first, {}, {}, "203.0.113.1")).status).toBe(403);
+    expect((await submit(other, {}, {}, "198.51.100.1")).status).toBe(303);
+  });
+});
+
+describe("L5: registered grant types", () => {
+  test("omitted grant_types default to authorization_code and refresh_token, and the response says so", async () => {
+    const res = await register({ grant_types: undefined });
+    expect(res.status).toBe(201);
+    expect(res.json.grant_types).toEqual(["authorization_code", "refresh_token"]);
+    expect(env.server.oauth.getClient(res.json.client_id)?.grantTypes).toEqual(["authorization_code", "refresh_token"]);
+  });
+
+  test("a client that registered only authorization_code gets no refresh token and cannot refresh", async () => {
+    const client = await newClient({ grant_types: ["authorization_code"] });
+    expect(env.server.oauth.getClient(client.clientId)?.grantTypes).toEqual(["authorization_code"]);
+    const flow = await consent(client);
+    const tokens = await codeGrant(client, flow);
+    expect(tokens.status).toBe(200);
+    expect(tokens.json.access_token).toMatch(/^mfat_/);
+    expect(tokens.json.refresh_token).toBeUndefined();
+    expect(env.storage.sqlite.query("SELECT kind FROM oauth_tokens").all()).toEqual([{ kind: "access" }]);
+    const refreshed = await tokenRequest(client, { grant_type: "refresh_token", refresh_token: "mfrt_" + "A".repeat(43) });
+    expect(refreshed.status).toBe(400);
+    expect(refreshed.json.error).toBe("unauthorized_client");
+  });
+
+  test("a client that registered both gets and uses a refresh token", async () => {
+    const client = await newClient({ grant_types: ["authorization_code", "refresh_token"] });
+    const tokens = await codeGrant(client, await consent(client));
+    expect(tokens.json.refresh_token).toMatch(/^mfrt_/);
+    expect((await tokenRequest(client, { grant_type: "refresh_token", refresh_token: tokens.json.refresh_token })).status).toBe(200);
+  });
+
+  test("the grant types are immutable after registration", async () => {
+    const client = await newClient({ grant_types: ["authorization_code"] });
+    expect(() => env.storage.sqlite.exec(`UPDATE oauth_clients SET grant_types = '["authorization_code","refresh_token"]' WHERE client_id = '${client.clientId}'`)).toThrow(/immutable/);
+  });
+});
+
+describe("startup diagnostics", () => {
+  test("the first request that carries a peer address logs that address once, and nothing else from the request", async () => {
+    const seen: string[] = [];
+    await env.cleanup();
+    env = await setup({ mcp, observePeer: (address) => seen.push(address) });
+    await send("/.well-known/oauth-authorization-server"); // no peer: nothing to log
+    expect(seen).toEqual([]);
+    await send("/.well-known/oauth-authorization-server", { ip: "172.18.0.5", headers: { "x-forwarded-for": "203.0.113.77", cookie: "secret=1", authorization: "Bearer mfat_x" } });
+    await send("/.well-known/oauth-authorization-server", { ip: "10.9.9.9" });
+    expect(seen).toEqual(["172.18.0.5"]);
   });
 });

@@ -341,21 +341,3 @@ describe("restart", () => {
     ).toMatchObject({ ok: true, stored: { revision: 3, deployment: { status: "building" } } });
   });
 });
-
-describe("DeploymentStore.listProjects", () => {
-  test("lists ids newest first, bounded by limit", () => {
-    const storage = openStorage(":memory:");
-    try {
-      const store = new DeploymentStore(storage.db);
-      const a = store.createProject({ at: "2026-01-01T00:00:00.000Z" }).id;
-      const b = store.createProject({ at: "2026-01-02T00:00:00.000Z" }).id;
-      const c = store.createProject({ at: "2026-01-03T00:00:00.000Z" }).id;
-      expect(store.listProjects()).toEqual([c, b, a]);
-      expect(store.listProjects(2)).toEqual([c, b]);
-      expect(store.listProjects(0)).toEqual([c]); // clamped to at least 1
-      expect(store.listProjects(Number.NaN)).toEqual([c, b, a]);
-    } finally {
-      storage.close();
-    }
-  });
-});

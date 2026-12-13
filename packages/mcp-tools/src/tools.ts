@@ -208,7 +208,8 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       outputSchema: { projectId: z.string(), siteUrl: z.string().nullable(), createdAt: timestamp },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       run: async () => {
-        const project = await client.createProject();
+        // This surface never shows a project token, so none is minted (the grant already works for the project).
+        const project = await client.createProjectWithoutToken();
         return { projectId: project.id, siteUrl: project.siteUrl, createdAt: project.createdAt };
       },
     }),

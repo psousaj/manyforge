@@ -50,6 +50,8 @@ export type OAuthContext = {
   readonly ipBucket?: string;
 };
 
+export type OAuthGrantType = "authorization_code" | "refresh_token";
+
 export type OAuthClient = {
   readonly clientId: string;
   readonly authMethod: OAuthAuthMethod;
@@ -57,6 +59,8 @@ export type OAuthClient = {
   readonly secretHash: string | null;
   readonly clientName: string;
   readonly redirectUris: readonly string[];
+  /** The grant types the client registered; refresh tokens exist only for a client that registered `refresh_token`. */
+  readonly grantTypes: readonly OAuthGrantType[];
   readonly createdAt: number;
   readonly approvedAt: number | null;
   readonly lastUsedAt: number | null;
@@ -100,11 +104,14 @@ export type CreateGrantResult =
 export type TokenPair = {
   /** Plaintext `mfat_` + 43 base64url characters. Returned once; only its SHA-256 is stored. */
   readonly accessToken: string;
-  /** Plaintext `mfrt_` + 43 base64url characters. Returned once; only its SHA-256 is stored. */
-  readonly refreshToken: string;
+  /** Plaintext `mfrt_` + 43 base64url characters, returned once; null for a client that did not register `refresh_token`. */
+  readonly refreshToken: string | null;
   readonly accessExpiresAt: number;
-  readonly refreshExpiresAt: number;
+  readonly refreshExpiresAt: number | null;
 };
+
+/** What a successful refresh returns: a client that can refresh always gets a new refresh token. */
+export type RefreshedPair = TokenPair & { readonly refreshToken: string; readonly refreshExpiresAt: number };
 
 export type IssuePairResult =
   | ({ readonly ok: true } & TokenPair)
@@ -117,10 +124,11 @@ export type RotateRefreshError =
   | "grant_inactive"
   | "client_revoked"
   | "client_mismatch"
-  | "resource_mismatch";
+  | "resource_mismatch"
+  | "refresh_not_allowed";
 
 export type RotateRefreshResult =
-  | ({ readonly ok: true; readonly grantId: string } & TokenPair)
+  | ({ readonly ok: true; readonly grantId: string } & RefreshedPair)
   | { readonly ok: false; readonly error: RotateRefreshError };
 
 export type AuthenticatedAccess = {
@@ -152,6 +160,8 @@ function positiveInteger(value: number, name: string): number {
   return value;
 }
 
+const ALL_GRANT_TYPES: readonly OAuthGrantType[] = ["authorization_code", "refresh_token"];
+
 function toClient(row: typeof oauthClients.$inferSelect): OAuthClient {
   return {
     clientId: row.clientId,
@@ -159,6 +169,7 @@ function toClient(row: typeof oauthClients.$inferSelect): OAuthClient {
     secretHash: row.secretHash,
     clientName: row.clientName,
     redirectUris: JSON.parse(row.redirectUris) as string[],
+    grantTypes: JSON.parse(row.grantTypes) as OAuthGrantType[],
     createdAt: row.createdAt,
     approvedAt: row.approvedAt,
     lastUsedAt: row.lastUsedAt,
@@ -231,10 +242,27 @@ export class OAuthStore {
    * bounds count and size. Throws `RangeError` on a malformed argument.
    */
   registerClient(
-    input: { readonly authMethod: OAuthAuthMethod; readonly clientName: string; readonly redirectUris: readonly string[] },
+    input: {
+      readonly authMethod: OAuthAuthMethod;
+      readonly clientName: string;
+      readonly redirectUris: readonly string[];
+      /** Default: `authorization_code` and `refresh_token`. */
+      readonly grantTypes?: readonly OAuthGrantType[];
+    },
     context: OAuthContext = {},
   ): RegisteredClient {
     const { authMethod, clientName, redirectUris } = input;
+    const grantTypes = input.grantTypes ?? ALL_GRANT_TYPES;
+    if (
+      !Array.isArray(grantTypes) ||
+      grantTypes.length < 1 ||
+      grantTypes.length > 2 ||
+      new Set(grantTypes).size !== grantTypes.length ||
+      !grantTypes.includes("authorization_code") ||
+      !grantTypes.every((type) => type === "authorization_code" || type === "refresh_token")
+    ) {
+      throw new RangeError("grantTypes must be authorization_code, optionally with refresh_token");
+    }
     if (authMethod !== "none" && authMethod !== "client_secret_post" && authMethod !== "client_secret_basic") {
       throw new RangeError("authMethod is not supported");
     }
@@ -264,6 +292,7 @@ export class OAuthStore {
             secretHash: clientSecret === null ? null : hashToken(clientSecret),
             clientName,
             redirectUris: encoded,
+            grantTypes: JSON.stringify(grantTypes),
             createdAt,
           })
           .run();
@@ -437,16 +466,19 @@ export class OAuthStore {
   }
 
   /** Inserts a fresh access/refresh pair for a grant that is known to be usable at `now`. */
-  #insertPair(tx: Writer, grantId: string, grantExpiresAt: number, now: number): TokenPair {
+  #insertPair(tx: Writer, grantId: string, grantExpiresAt: number, now: number, withRefresh: true): RefreshedPair;
+  #insertPair(tx: Writer, grantId: string, grantExpiresAt: number, now: number, withRefresh: boolean): TokenPair;
+  #insertPair(tx: Writer, grantId: string, grantExpiresAt: number, now: number, withRefresh: boolean): TokenPair {
     const accessToken = randomSecret("mfat_");
-    const refreshToken = randomSecret("mfrt_");
     const accessExpiresAt = Math.min(now + this.#accessTtl, grantExpiresAt);
+    tx.insert(oauthTokens)
+      .values({ tokenHash: hashToken(accessToken), grantId, kind: "access", createdAt: now, expiresAt: accessExpiresAt })
+      .run();
+    if (!withRefresh) return { accessToken, refreshToken: null, accessExpiresAt, refreshExpiresAt: null };
+    const refreshToken = randomSecret("mfrt_");
     const refreshExpiresAt = Math.min(now + this.#refreshTtl, grantExpiresAt);
     tx.insert(oauthTokens)
-      .values([
-        { tokenHash: hashToken(accessToken), grantId, kind: "access", createdAt: now, expiresAt: accessExpiresAt },
-        { tokenHash: hashToken(refreshToken), grantId, kind: "refresh", createdAt: now, expiresAt: refreshExpiresAt },
-      ])
+      .values({ tokenHash: hashToken(refreshToken), grantId, kind: "refresh", createdAt: now, expiresAt: refreshExpiresAt })
       .run();
     return { accessToken, refreshToken, accessExpiresAt, refreshExpiresAt };
   }
@@ -470,6 +502,7 @@ export class OAuthStore {
             revokedAt: oauthGrants.revokedAt,
             clientId: oauthGrants.clientId,
             clientRevokedAt: oauthClients.revokedAt,
+            grantTypes: oauthClients.grantTypes,
           })
           .from(oauthGrants)
           .innerJoin(oauthClients, eq(oauthClients.clientId, oauthGrants.clientId))
@@ -479,7 +512,8 @@ export class OAuthStore {
         if (row.revokedAt !== null || row.expiresAt <= now || row.clientRevokedAt !== null) {
           return { ok: false, error: "grant_inactive" };
         }
-        const pair = this.#insertPair(tx, grantId, row.expiresAt, now);
+        const refreshable = (JSON.parse(row.grantTypes) as string[]).includes("refresh_token");
+        const pair = this.#insertPair(tx, grantId, row.expiresAt, now, refreshable);
         this.#touchClient(tx, row.clientId, now);
         this.#audit(tx, now, { event: "token_issued", clientId: row.clientId, grantId, ...context });
         return { ok: true, ...pair };
@@ -533,14 +567,28 @@ export class OAuthStore {
    * Audit rows at or after `since` with one of `events`, oldest first. Lets a caller rebuild
    * in-memory throttle state after a restart.
    */
-  recentAudit(since: number, events: readonly OAuthAuditEvent[]): { readonly at: number; readonly event: OAuthAuditEvent }[] {
+  recentAudit(
+    since: number,
+    events: readonly OAuthAuditEvent[],
+  ): { readonly at: number; readonly event: OAuthAuditEvent; readonly ipBucket: string | null }[] {
     if (!Number.isSafeInteger(since) || events.length === 0) return [];
     return this.#db
-      .select({ at: oauthAudit.at, event: oauthAudit.event })
+      .select({ at: oauthAudit.at, event: oauthAudit.event, ipBucket: oauthAudit.ipBucket })
       .from(oauthAudit)
       .where(and(gte(oauthAudit.at, since), inArray(oauthAudit.event, [...events])))
       .orderBy(asc(oauthAudit.id))
       .all();
+  }
+
+  /** The id of the newest `unlock` audit row, or 0. Cheap enough to check on every login request. */
+  latestUnlockId(): number {
+    return (
+      this.#db
+        .select({ id: sql<number>`max(${oauthAudit.id})` })
+        .from(oauthAudit)
+        .where(eq(oauthAudit.event, "unlock"))
+        .get()?.id ?? 0
+    );
   }
 
   /**
@@ -591,6 +639,7 @@ export class OAuthStore {
             grantExpiresAt: oauthGrants.expiresAt,
             grantRevokedAt: oauthGrants.revokedAt,
             clientRevokedAt: oauthClients.revokedAt,
+            grantTypes: oauthClients.grantTypes,
           })
           .from(oauthTokens)
           .innerJoin(oauthGrants, eq(oauthGrants.id, oauthTokens.grantId))
@@ -607,6 +656,8 @@ export class OAuthStore {
         if (row.grantRevokedAt !== null || row.grantExpiresAt <= now) return { ok: false, error: "grant_inactive" };
         if (row.clientRevokedAt !== null) return { ok: false, error: "client_revoked" };
         if (row.grantClientId !== clientId) return { ok: false, error: "client_mismatch" };
+        // Only a client that registered refresh_token may refresh, whatever rows exist.
+        if (!(JSON.parse(row.grantTypes) as string[]).includes("refresh_token")) return { ok: false, error: "refresh_not_allowed" };
         if (row.grantResource !== resource) return { ok: false, error: "resource_mismatch" };
 
         const marked = tx
@@ -616,7 +667,7 @@ export class OAuthStore {
           .returning({ tokenHash: oauthTokens.tokenHash })
           .all();
         if (marked.length !== 1) return { ok: false, error: "reuse" }; // unreachable inside an immediate transaction
-        const pair = this.#insertPair(tx, row.grantId, row.grantExpiresAt, now);
+        const pair = this.#insertPair(tx, row.grantId, row.grantExpiresAt, now, true);
         this.#touchClient(tx, row.grantClientId, now);
         this.#audit(tx, now, { event: "token_refreshed", clientId: row.grantClientId, grantId: row.grantId, ...context });
         return { ok: true, grantId: row.grantId, ...pair };

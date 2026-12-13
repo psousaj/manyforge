@@ -6,7 +6,8 @@
  *   ever used to build a URL, a redirect or a token audience.
  * - There is one human, the operator, who proves who they are with a password on the consent page.
  *   The password is verified against an argon2id hash, one verification at a time, and failures lock
- *   the login globally (see `LoginThrottle`). Nothing here stores or logs the password.
+ *   the login per address bucket, with a global ceiling and an operator unlock (see `LoginThrottles`).
+ *   Nothing here stores or logs the password.
  * - A pending authorization request lives in server memory behind an unguessable id carried by a
  *   `__Host-` cookie and echoed in the form (double submit), plus an `Origin` / `Sec-Fetch-Site` check.
  *   At most three password attempts are allowed per pending request.
@@ -26,7 +27,7 @@ import { json } from "../errors";
 import { OPERATOR_PASSWORD_MAX_LENGTH } from "../operator-password";
 import { BoundedBodyReader, deadline, UploadTimeoutError } from "../upload";
 import { consentPage, errorPage, pageHeaders, STYLESHEET, STYLESHEET_PATH } from "./html";
-import { LoginThrottle, SingleFlight, WindowLimiter } from "./limits";
+import { LoginThrottles, SingleFlight, WindowLimiter } from "./limits";
 import { checkRedirectUri, withParams } from "./redirect";
 
 const MINUTE_MS = 60_000;
@@ -45,7 +46,6 @@ const MAX_CODES = 1000;
 const UNAPPROVED_MAX_AGE_MS = 24 * HOUR_MS;
 const MAINTENANCE_INTERVAL_MS = MINUTE_MS;
 const MAX_STATE_LENGTH = 512;
-const PROJECT_OPTIONS = 50;
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const CODE_CHALLENGE = /^[A-Za-z0-9_.~-]{43,128}$/;
 const CODE_VERIFIER = /^[A-Za-z0-9_.~-]{43,128}$/;
@@ -63,6 +63,14 @@ export type OAuthLimits = {
   readonly maxApprovedClients: number;
   readonly authorizeGetPerIpPer15Min: number;
   readonly authorizePostPerIpPer15Min: number;
+  /** Authorize GETs and POSTs from everywhere together, per 15 minutes. */
+  readonly authorizeGetGlobalPer15Min: number;
+  readonly authorizePostGlobalPer15Min: number;
+  /** Failed password attempts from all address buckets together that lock every login for a while. */
+  readonly globalFailuresPerHour: number;
+  /** Pending authorization requests kept per client and per client address; the oldest of that group is dropped beyond it. */
+  readonly maxPendingPerClient: number;
+  readonly maxPendingPerIp: number;
   readonly tokenPerIpPerMinute: number;
   readonly revokePerIpPerMinute: number;
 };
@@ -74,6 +82,11 @@ export const DEFAULT_OAUTH_LIMITS: OAuthLimits = {
   maxApprovedClients: 25,
   authorizeGetPerIpPer15Min: 60,
   authorizePostPerIpPer15Min: 20,
+  authorizeGetGlobalPer15Min: 300,
+  authorizePostGlobalPer15Min: 100,
+  globalFailuresPerHour: 50,
+  maxPendingPerClient: 10,
+  maxPendingPerIp: 20,
   tokenPerIpPerMinute: 120,
   revokePerIpPerMinute: 60,
 };
@@ -84,7 +97,8 @@ export type OAuthServerDeps = {
   /** `<issuer>/mcp`; the only audience a grant can be bound to. */
   readonly resource: string;
   readonly store: OAuthStore;
-  readonly projects: Pick<DeploymentStore, "listProjects" | "projectExists">;
+  /** Only consulted after the operator password is verified: the consent page never lists projects. */
+  readonly projects: Pick<DeploymentStore, "projectExists">;
   readonly operatorPasswordHash: string;
   /** Canonical IP literals of trusted reverse proxies. */
   readonly trustedProxies: ReadonlySet<string>;
@@ -98,6 +112,8 @@ export type OAuthServerDeps = {
 
 type Pending = {
   readonly id: string;
+  /** The client address key the request came from, for the per-address cap. */
+  readonly ipKey: string;
   readonly csrf: string;
   readonly clientId: string;
   readonly redirectUri: string;
@@ -230,6 +246,8 @@ function sanitizeError(error: unknown): Error {
 export type OAuthServer = {
   /** `undefined` when the path is not one of this server's (the caller routes it elsewhere). */
   readonly handle: (request: Request, peer?: PeerInfo) => Promise<Response | undefined>;
+  /** Operator unlock: records it in the audit log (so a restart respects it) and clears every lockout now. */
+  readonly unlock: () => void;
 };
 
 export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
@@ -247,17 +265,32 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
   const pendings = new Map<string, Pending>();
   const codes = new Map<string, CodeEntry>();
   const passwordQueue = new SingleFlight(8);
-  const throttle = new LoginThrottle({ now });
-  // A restart must not hand a guesser a fresh budget: replay recent failures from the audit log.
-  for (const row of store.recentAudit(now() - 72 * HOUR_MS, ["login_failed", "consent_granted"])) {
-    if (row.event === "login_failed") throttle.recordFailure(row.at);
-    else throttle.recordSuccess();
+  const throttles = new LoginThrottles({ now, globalCeiling: limits.globalFailuresPerHour });
+  /** The bucket a login attempt counts against: the audit bucket of its address, or `unknown` without one. */
+  const bucketOf = (ip: string | undefined): string => auditBucket(ip) ?? "unknown";
+  // A restart must not hand a guesser a fresh budget: replay recent failures from the audit log, in order.
+  // An `unlock` row forgets everything before it; a consent clears only the bucket it came from.
+  for (const row of store.recentAudit(now() - 72 * HOUR_MS, ["login_failed", "consent_granted", "unlock"])) {
+    if (row.event === "unlock") throttles.reset();
+    else if (row.event === "login_failed") throttles.recordFailure(row.ipBucket ?? "unknown", row.at);
+    else throttles.recordSuccess(row.ipBucket ?? "unknown");
+  }
+  let seenUnlock = store.latestUnlockId();
+  /** An unlock written by another process (`manyforge unlock`) takes effect on the next login request. */
+  function syncUnlock(): void {
+    const latest = store.latestUnlockId();
+    if (latest > seenUnlock) {
+      seenUnlock = latest;
+      throttles.reset();
+    }
   }
 
   const registerPerIp = new WindowLimiter({ limit: limits.registerPerIpPerHour, windowMs: HOUR_MS, now });
   const registerGlobal = new WindowLimiter({ limit: limits.registerGlobalPerHour, windowMs: HOUR_MS, now });
   const authorizeGetLimit = new WindowLimiter({ limit: limits.authorizeGetPerIpPer15Min, windowMs: 15 * MINUTE_MS, now });
   const authorizePostLimit = new WindowLimiter({ limit: limits.authorizePostPerIpPer15Min, windowMs: 15 * MINUTE_MS, now });
+  const authorizeGetGlobal = new WindowLimiter({ limit: limits.authorizeGetGlobalPer15Min, windowMs: 15 * MINUTE_MS, now });
+  const authorizePostGlobal = new WindowLimiter({ limit: limits.authorizePostGlobalPer15Min, windowMs: 15 * MINUTE_MS, now });
   const tokenLimit = new WindowLimiter({ limit: limits.tokenPerIpPerMinute, windowMs: MINUTE_MS, now });
   const revokeLimit = new WindowLimiter({ limit: limits.revokePerIpPerMinute, windowMs: MINUTE_MS, now });
 
@@ -307,7 +340,6 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
       firstApproval: client.approvedAt === null,
       requestId: pending.id,
       csrf: pending.csrf,
-      projects: projects.listProjects(PROJECT_OPTIONS),
       selectedScope: view.selectedScope,
       error: view.error,
     });
@@ -396,9 +428,12 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     if (!(AUTH_METHODS as readonly string[]).includes(method)) {
       return oauthError(400, "invalid_client_metadata", "unsupported token_endpoint_auth_method");
     }
-    const grantTypes = metadata.grant_types ?? ["authorization_code"];
+    // RFC 7591 defaults to authorization_code alone; this server's documented default also includes
+    // refresh_token, which is what MCP clients expect when they leave the field out.
+    const grantTypes = metadata.grant_types ?? ["authorization_code", "refresh_token"];
     if (
       grantTypes.length === 0 ||
+      new Set(grantTypes).size !== grantTypes.length ||
       !grantTypes.every((type) => type === "authorization_code" || type === "refresh_token") ||
       !grantTypes.includes("authorization_code")
     ) {
@@ -418,7 +453,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
       return oauthError(429, "temporarily_unavailable", "too many registered clients; try again later", { "Retry-After": "3600" });
     }
     const registered = store.registerClient(
-      { authMethod: method as AuthMethod, clientName: name, redirectUris },
+      { authMethod: method as AuthMethod, clientName: name, redirectUris, grantTypes: grantTypes as ("authorization_code" | "refresh_token")[] },
       auditContext(ip),
     );
     return jsonOut(201, {
@@ -454,9 +489,20 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     return redirect(withParams(pending.redirectUri, { ...params, state: pending.state, iss: issuer }), extra);
   }
 
+  /** Drops the oldest pending requests matching `match` until fewer than `cap` remain, making room for one more. */
+  function evictPending(match: (pending: Pending) => boolean, cap: number): void {
+    const mine = [...pendings.values()].filter(match); // insertion order: oldest first
+    while (mine.length >= cap) {
+      const oldest = mine.shift();
+      if (oldest !== undefined) pendings.delete(oldest.id);
+    }
+  }
+
   function authorizeGet(request: Request, url: URL, ip: string | undefined): Response {
-    const wait = authorizeGetLimit.hit(limitKey(ip));
+    const key = limitKey(ip);
+    const wait = authorizeGetLimit.hit(key) ?? authorizeGetGlobal.hit("*");
     if (wait !== undefined) return rateLimited(wait, false);
+    syncUnlock();
     maintenance();
     const params = url.searchParams;
 
@@ -474,31 +520,36 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     const check = checkRedirectUri(redirectUri);
     if (!check.ok) return page(400, "Invalid redirect", "The return address does not match the one this application registered.");
 
-    // 2. Now errors can go back to the (verified) client.
+    // 2. Errors in the request. Anybody can register a client and point it at any https address, so a
+    // client the operator has never approved must not become a redirector either: its errors are pages.
+    // Only after the operator approved it once are RFC 6749 error redirects sent.
+    const approved = client.approvedAt !== null;
+    const fail = (state: string | undefined, error: string, description: string, pageMessage: string): Response =>
+      approved
+        ? authorizationRedirect({ redirectUri, state }, { error, error_description: description })
+        : page(400, "Invalid request", pageMessage);
     const stateValue = single(params, "state");
-    const failBase = { redirectUri, state: undefined as string | undefined };
     if (stateValue === null || (typeof stateValue === "string" && stateValue.length > MAX_STATE_LENGTH)) {
-      return authorizationRedirect(failBase, { error: "invalid_request", error_description: "state is invalid" });
+      return fail(undefined, "invalid_request", "state is invalid", "The request carries an invalid state value. Start again from the application.");
     }
-    const failWith = { redirectUri, state: stateValue };
     if (single(params, "response_type") !== "code") {
-      return authorizationRedirect(failWith, { error: "unsupported_response_type", error_description: "response_type must be code" });
+      return fail(stateValue, "unsupported_response_type", "response_type must be code", "The application asked for an unsupported response type.");
     }
     const challenge = single(params, "code_challenge");
     if (typeof challenge !== "string" || !CODE_CHALLENGE.test(challenge)) {
-      return authorizationRedirect(failWith, { error: "invalid_request", error_description: "a valid S256 code_challenge is required" });
+      return fail(stateValue, "invalid_request", "a valid S256 code_challenge is required", "The application did not send a valid PKCE code challenge.");
     }
     if (single(params, "code_challenge_method") !== "S256") {
-      return authorizationRedirect(failWith, { error: "invalid_request", error_description: "code_challenge_method must be S256" });
+      return fail(stateValue, "invalid_request", "code_challenge_method must be S256", "The application must use the S256 PKCE method.");
     }
     // RFC 8707 `resource` is optional here (some MCP clients omit it): absent means this server's one
     // resource, and the grant is bound to it either way. Present, it must match exactly, once.
     const requested = params.getAll("resource");
     if (requested.length > 1 || (requested.length === 1 && requested[0] !== resource)) {
-      return authorizationRedirect(failWith, { error: "invalid_target", error_description: "resource must be the MCP endpoint of this server" });
+      return fail(stateValue, "invalid_target", "resource must be the MCP endpoint of this server", "The application asked for a resource this server does not offer.");
     }
 
-    const locked = throttle.lockedForSeconds();
+    const locked = throttles.lockedForSeconds(bucketOf(ip));
     if (locked > 0) {
       return page(429, "Sign-in locked", "Too many wrong passwords were entered. Try again later.", { "Retry-After": String(locked) });
     }
@@ -512,8 +563,12 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
         pendings.delete(oldest.value);
       }
     }
+    // One client or one address cannot crowd out everybody else's pending requests.
+    evictPending((pending) => pending.clientId === client.clientId, limits.maxPendingPerClient);
+    evictPending((pending) => pending.ipKey === key, limits.maxPendingPerIp);
     const pending: Pending = {
       id: randomToken(24),
+      ipKey: key,
       csrf: randomToken(24),
       clientId: client.clientId,
       redirectUri,
@@ -550,8 +605,9 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
   }
 
   async function authorizePost(request: Request, ip: string | undefined): Promise<Response> {
-    const wait = authorizePostLimit.hit(limitKey(ip));
+    const wait = authorizePostLimit.hit(limitKey(ip)) ?? authorizePostGlobal.hit("*");
     if (wait !== undefined) return rateLimited(wait, false);
+    syncUnlock();
     if (!sameOriginPost(request)) return page(403, "Request refused", "This form can only be submitted from the ManyForge page that showed it.");
     if (mediaType(request) !== "application/x-www-form-urlencoded") return page(415, "Request refused", "Unsupported content type.");
     const body = await readBody(request);
@@ -579,6 +635,11 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     const decision = form.get("decision");
     if (decision === "deny") {
       pendings.delete(rid);
+      // A client nobody approved is never redirected to, and its denial is not worth a log row (anybody
+      // can register clients and start requests, so that would be a way to fill the audit log).
+      if (client.approvedAt === null) {
+        return page(200, "Access denied", "You denied this request. You can close this window.", { "Set-Cookie": clearCookie });
+      }
       store.audit({ event: "consent_denied", clientId: client.clientId, ...auditContext(ip) });
       return authorizationRedirect(
         pending,
@@ -588,18 +649,18 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     }
     if (decision !== "allow") return page(400, "Request refused", "The request could not be read.");
 
-    const locked = throttle.lockedForSeconds();
+    const bucket = bucketOf(ip);
+    const locked = throttles.lockedForSeconds(bucket);
     if (locked > 0) {
       pendings.delete(rid);
       return page(429, "Sign-in locked", "Too many wrong passwords were entered. Try again later.", { "Retry-After": String(locked), "Set-Cookie": clearCookie });
     }
 
     const choice = form.get("scope") ?? "";
-    const scope = parseScope(choice);
+    const parsedScope = parseScope(choice, (form.get("project_id") ?? "").trim());
     const password = form.get("password") ?? "";
-    if (scope === undefined || !scopeExists(scope)) {
-      return consentResponse(400, pending, client, { error: "Choose how much access to give." });
-    }
+    if (!parsedScope.ok) return consentResponse(400, pending, client, { error: parsedScope.message, selectedScope: choice });
+    const scope = parsedScope.scope;
     if (password === "" || password.length > OPERATOR_PASSWORD_MAX_LENGTH) {
       return consentResponse(400, pending, client, { error: "Enter the operator password.", selectedScope: choice });
     }
@@ -626,7 +687,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
 
     if (!valid) {
       store.audit({ event: "login_failed", clientId: client.clientId, ...auditContext(ip) });
-      const lock = throttle.recordFailure();
+      const lock = throttles.recordFailure(bucket);
       if (lock !== undefined) {
         pendings.delete(rid);
         store.audit({ event: "lockout", ...auditContext(ip) });
@@ -645,8 +706,13 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
       });
     }
 
-    // The operator is who they say they are: record the consent.
-    throttle.recordSuccess();
+    // The operator is who they say they are. Only now is a project id looked at: before this point the
+    // form gives no sign of which projects exist.
+    throttles.recordSuccess(bucket);
+    if (scope.kind === "project" && !projects.projectExists(scope.projectId)) {
+      pending.attempts -= 1; // a right password with a mistyped project id is not a spent attempt
+      return consentResponse(400, pending, client, { error: "No project has that id. Check it and enter the password again.", selectedScope: choice });
+    }
     pendings.delete(rid);
     const approved = store.approveClient(client.clientId);
     if (!approved.ok) return page(400, "Unknown application", "This application is no longer registered here.", { "Set-Cookie": clearCookie });
@@ -668,17 +734,18 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     return redirect(withParams(pending.redirectUri, { code, state: pending.state, iss: issuer }), { "Set-Cookie": clearCookie });
   }
 
-  function parseScope(value: string): { kind: "admin" } | { kind: "project"; projectId: string } | undefined {
-    if (value === "admin") return { kind: "admin" };
-    if (value.startsWith("project:")) {
-      const projectId = value.slice("project:".length);
-      if (PROJECT_ID.test(projectId)) return { kind: "project", projectId };
-    }
-    return undefined;
-  }
+  type ScopeChoice = { readonly ok: true; readonly scope: { kind: "admin" } | { kind: "project"; projectId: string } } | { readonly ok: false; readonly message: string };
 
-  const scopeExists = (scope: { kind: "admin" } | { kind: "project"; projectId: string }) =>
-    scope.kind === "admin" || projects.projectExists(scope.projectId);
+  /** The access the operator picked: all projects, or one project by its id (its existence is checked later). */
+  function parseScope(choice: string, projectId: string): ScopeChoice {
+    if (choice === "admin") return { ok: true, scope: { kind: "admin" } };
+    if (choice === "project") {
+      if (projectId === "") return { ok: false, message: "Enter the id of the project." };
+      if (!PROJECT_ID.test(projectId)) return { ok: false, message: "That is not a project id." };
+      return { ok: true, scope: { kind: "project", projectId } };
+    }
+    return { ok: false, message: "Choose how much access to give." };
+  }
 
   function storeCode(code: string, entry: CodeEntry): void {
     const time = now();
@@ -757,14 +824,14 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     return { ok: true, client };
   }
 
-  const tokenResponse = (pair: { accessToken: string; refreshToken: string; accessExpiresAt: number }) =>
+  const tokenResponse = (pair: { accessToken: string; refreshToken: string | null; accessExpiresAt: number }) =>
     jsonOut(
       200,
       {
         access_token: pair.accessToken,
         token_type: "Bearer",
         expires_in: Math.max(1, Math.floor((pair.accessExpiresAt - now()) / 1000)),
-        refresh_token: pair.refreshToken,
+        ...(pair.refreshToken !== null ? { refresh_token: pair.refreshToken } : {}),
       },
       { Pragma: "no-cache" },
     );
@@ -801,10 +868,18 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     }
 
     if (grantType === "refresh_token") {
+      // Only a client that registered the refresh_token grant may use it (RFC 6749 section 5.2).
+      if (!client.grantTypes.includes("refresh_token")) {
+        return oauthError(400, "unauthorized_client", "this client did not register the refresh_token grant");
+      }
       const refresh = form.get("refresh_token");
       if (refresh === undefined || refresh === "") return oauthError(400, "invalid_request", "refresh_token is required");
       const result = store.rotateRefresh(refresh, client.clientId, resource, auditContext(ip));
-      if (!result.ok) return oauthError(400, "invalid_grant", "the refresh token is invalid, expired or revoked");
+      if (!result.ok) {
+        return result.error === "refresh_not_allowed"
+          ? oauthError(400, "unauthorized_client", "this client did not register the refresh_token grant")
+          : oauthError(400, "invalid_grant", "the refresh token is invalid, expired or revoked");
+      }
       return tokenResponse(result);
     }
 
@@ -895,6 +970,11 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
   }
 
   return {
+    unlock: () => {
+      store.audit({ event: "unlock" });
+      seenUnlock = store.latestUnlockId();
+      throttles.reset();
+    },
     handle: async (request, peer) => {
       const url = new URL(request.url);
       const path = url.pathname;

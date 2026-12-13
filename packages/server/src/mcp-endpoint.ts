@@ -136,7 +136,8 @@ export function createMcpEndpoint(deps: McpEndpointDeps): McpEndpoint {
     const remoteAdmin =
       who.scope.kind === "admin"
         ? createOAuthAdminTools({
-            listClients: () => listClientViews(deps.store),
+            // Unapproved registrations are anybody's: the agent does not get to read what they put in their names.
+            listClients: () => listClientViews(deps.store).filter((client) => client.approvedAt !== null),
             revokeClient: (clientId) => {
               if (deps.store.getClient(clientId) === undefined) return "not_found";
               return deps.store.revokeClient(clientId) ? "revoked" : "already_revoked";

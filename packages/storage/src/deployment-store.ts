@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import {
   receiveDeployment,
   transitionDeployment,
@@ -144,18 +144,6 @@ export class DeploymentStore {
     const row = { id: this.#generateId("prj"), createdAt: input.at };
     this.#db.insert(projects).values(row).run();
     return row;
-  }
-
-  /** Project ids, newest first (ties by id), for pickers. `limit` is clamped to 1..500. */
-  listProjects(limit = 100): string[] {
-    const bounded = Number.isSafeInteger(limit) ? Math.min(500, Math.max(1, limit)) : 100;
-    return this.#db
-      .select({ id: projects.id })
-      .from(projects)
-      .orderBy(desc(projects.createdAt), desc(projects.id))
-      .limit(bounded)
-      .all()
-      .map((row) => row.id);
   }
 
   /** True when the project row exists. Malformed ids are simply absent. */

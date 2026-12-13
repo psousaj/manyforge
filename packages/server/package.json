@@ -9,7 +9,8 @@
   "scripts": {
     "start": "bun run src/main.ts",
     "caddyfile": "bun run src/caddyfile-main.ts",
-    "hash-password": "bun run src/hash-password-main.ts"
+    "hash-password": "bun run src/hash-password-main.ts",
+    "unlock": "bun run src/unlock-main.ts"
   },
   "dependencies": {
     "@manyforge/artifacts": "workspace:*",

@@ -25,7 +25,8 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # has no health endpoint: it succeeds when the listener answers any HTTP request (even a 404 for an
 # unknown Host) with a non-5xx status, and fails on a refused connection, a timeout or a 5xx.
 # `hash-password` reads the operator password from stdin without echo (use `docker run -it`) and prints
-# the argon2id string for MANYFORGE_OPERATOR_PASSWORD_HASH; it starts no server.
+# the argon2id string for MANYFORGE_OPERATOR_PASSWORD_HASH; it starts no server. `unlock` clears the OAuth
+# login lockout (`docker exec <container> /usr/local/bin/manyforge unlock`); it needs MANYFORGE_DATA_ROOT.
 RUN cat > /app/container-entry.ts <<'EOF'
 if (Bun.argv[2] === "healthcheck") {
   const configured = process.env.MANYFORGE_LISTEN_ADDRESS ?? "";
@@ -43,6 +44,8 @@ if (Bun.argv[2] === "healthcheck") {
   }
 } else if (Bun.argv[2] === "hash-password") {
   await import("./packages/server/src/hash-password-main.ts");
+} else if (Bun.argv[2] === "unlock") {
+  await import("./packages/server/src/unlock-main.ts");
 } else {
   await import("./packages/server/src/main.ts");
 }

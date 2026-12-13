@@ -96,6 +96,7 @@ describe("migration order", () => {
       "0006_project_data",
       HOLD_MIGRATION,
       "0008_mcp_oauth",
+      "0009_oauth_hardening",
     ]);
   });
 

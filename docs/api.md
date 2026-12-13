@@ -4,6 +4,8 @@ Management API for the static artifact-only mode ([ADR 0007](adr/0007-static-art
 
 Planned and not implemented: jobs and logs, domains, audit events, deployment records, pagination beyond release history, `Idempotency-Key`, correlation IDs, OpenAPI generation, project deletion and token revocation or rotation endpoints.
 
+**Project deletion will need a migration.** `oauth_grants.project_id` references `projects (id) ON DELETE RESTRICT` (migration 0008, which is not edited), so a project that has any OAuth grant, live or revoked, cannot be deleted. When project deletion is built it must first ship a migration that relaxes that key (for example `ON DELETE CASCADE` for the grants of that project, or revoking and detaching them), the same way `api_tokens` and the other per-project tables need a decision then; revoked grants keep their audit rows, which have no foreign keys.
+
 ## Conventions
 
 - All management routes are served on the management host only (see [Process and routing](#process-and-routing)). Bodies are JSON (`Content-Type: application/json`, at most 16 KiB, unknown fields rejected) except the artifact upload. A `Content-Length` that is not a decimal number is `400 invalid_request`; a number above the cap is `413`.
@@ -40,6 +42,7 @@ Order of checks on every route: missing, malformed, unknown or revoked token is 
 | `DELETE /v1/projects/:id/auth/providers/:provider` | project/admin | `204`. Idempotent: removing a provider that is not configured is also `204`. |
 | `GET /v1/oauth/clients` | operator | `200 {clients}`: every OAuth client of the remote MCP endpoint (`clientId`, `clientName`, `authMethod`, `redirectUris`, `createdAt`, `approvedAt`, `lastUsedAt`, `revokedAt`) with its live `grants` (`id`, `scope`, `resource`, `createdAt`, `expiresAt`). Never a secret, hash or token. |
 | `POST /v1/oauth/clients/:id/revoke` | operator | `200 {clientId, revoked: true, alreadyRevoked}`. Revokes the client and every grant it holds (terminal). `404 client_not_found`. |
+| `POST /v1/oauth/unlock` | operator | `200 {unlocked: true}`. Clears the OAuth login lockout (every address bucket and the global ceiling); an `unlock` row is appended to the audit log, which the server replays at startup. |
 | `POST /v1/oauth/grants/:id/revoke` | operator | `200 {grantId, revoked: true, alreadyRevoked}`. Revokes one grant (its access and refresh tokens). `404 grant_not_found`. |
 | `POST /v1/projects/:id/sources` | project/admin | Always `501 unsupported_in_static_mode`. |
 

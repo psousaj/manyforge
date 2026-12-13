@@ -78,6 +78,7 @@ Estas rotas aceitam **somente** um token de administrador `mfk_` (um token de pr
 | `GET /v1/oauth/clients` | `200 {clients}`: aplicativos OAuth e autorizações vivas, sem segredos |
 | `POST /v1/oauth/clients/:id/revoke` | `200 {clientId, revoked, alreadyRevoked}`; revoga o aplicativo e todas as suas autorizações |
 | `POST /v1/oauth/grants/:id/revoke` | `200 {grantId, revoked, alreadyRevoked}`; revoga uma autorização |
+| `POST /v1/oauth/unlock` | `200 {unlocked: true}`; limpa o bloqueio do login OAuth (por rede e global); fica registrado no log de auditoria |
 
 ## Códigos de erro
 

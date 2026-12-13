@@ -188,6 +188,7 @@ export async function setup(
     readonly mcp?: McpConfig;
     readonly oauthTuning?: NonNullable<CreateServerOptions["oauthTuning"]>;
     readonly trustedProxies?: readonly string[];
+    readonly observePeer?: (address: string) => void;
     readonly uploadTuning?: NonNullable<CreateServerOptions["uploadTuning"]>;
   } = {},
 ): Promise<Env> {
@@ -225,6 +226,7 @@ export async function setup(
     artifacts,
     clock: () => clock.now,
     onInternalError: (error) => internalErrors.push(error),
+    observePeer: () => undefined, // the default is a line on stderr
     ...(serverTuning.mcp !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     ...(auth !== undefined ? { authAdmin: auth } : {}),
     ...serverTuning,

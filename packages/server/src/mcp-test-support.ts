@@ -72,7 +72,7 @@ export async function browser(env: Env, authorizationUrl: URL, scope: string): P
     method: "POST",
     redirect: "manual",
     headers: { "content-type": "application/x-www-form-urlencoded", origin: ISSUER, "sec-fetch-site": "same-origin", cookie },
-    body: new URLSearchParams({ rid: field("rid"), csrf: field("csrf"), scope, password: OPERATOR_PASSWORD, decision: "allow" }),
+    body: new URLSearchParams({ rid: field("rid"), csrf: field("csrf"), ...(scope.startsWith("project:") ? { scope: "project", project_id: scope.slice(8) } : { scope }), password: OPERATOR_PASSWORD, decision: "allow" }),
   });
   if (done.status !== 303) throw new Error(`consent answered ${done.status}`);
   return new URL(done.headers.get("location") as string);

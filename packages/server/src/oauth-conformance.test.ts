@@ -55,7 +55,7 @@ async function browser(as: oauth.AuthorizationServer, clientId: string, verifier
     method: "POST",
     redirect: "manual",
     headers: { "content-type": "application/x-www-form-urlencoded", origin: ISSUER, "sec-fetch-site": "same-origin", cookie },
-    body: new URLSearchParams({ rid: field("rid"), csrf: field("csrf"), scope, password: OPERATOR_PASSWORD, decision: "allow" }),
+    body: new URLSearchParams({ rid: field("rid"), csrf: field("csrf"), ...(scope.startsWith("project:") ? { scope: "project", project_id: scope.slice(8) } : { scope }), password: OPERATOR_PASSWORD, decision: "allow" }),
   });
   expect(done.status).toBe(303);
   return new URL(done.headers.get("location") as string);

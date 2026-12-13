@@ -761,6 +761,87 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0009_oauth_hardening",
+    // Appended (0000-0008 are untouched). Two changes to the remote MCP OAuth state:
+    //  1. oauth_clients.grant_types: the grant types a client registered (default: authorization_code and
+    //     refresh_token, which is what an omitted value means). Immutable once set, like the rest of a
+    //     client's identity; refresh tokens are issued and accepted only for clients that registered it.
+    //  2. oauth_audit gets the 'unlock' event (an operator clearing the login lockout), which the startup
+    //     replay of the lockout state must see. SQLite cannot alter a CHECK, so the table is rebuilt: same
+    //     columns, same ids (the AUTOINCREMENT sequence continues), same append-only triggers.
+    sql: `
+ALTER TABLE oauth_clients ADD COLUMN grant_types TEXT NOT NULL DEFAULT '["authorization_code","refresh_token"]' CHECK (
+  json_valid(grant_types)
+  AND json_type(grant_types) = 'array'
+  AND json_array_length(grant_types) BETWEEN 1 AND 2
+);
+
+CREATE TRIGGER oauth_clients_grant_types_guard_insert
+BEFORE INSERT ON oauth_clients
+WHEN CASE
+  WHEN json_valid(NEW.grant_types) AND json_type(NEW.grant_types) = 'array' THEN (
+    EXISTS (
+      SELECT 1 FROM json_each(NEW.grant_types)
+      WHERE type <> 'text' OR value NOT IN ('authorization_code', 'refresh_token')
+    )
+    OR NOT EXISTS (SELECT 1 FROM json_each(NEW.grant_types) WHERE value = 'authorization_code')
+    OR (SELECT count(DISTINCT value) FROM json_each(NEW.grant_types)) <> json_array_length(NEW.grant_types)
+  )
+  ELSE 0
+END
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_clients: grant_types must be authorization_code, optionally with refresh_token');
+END;
+
+CREATE TRIGGER oauth_clients_grant_types_guard_update
+BEFORE UPDATE ON oauth_clients
+WHEN NEW.grant_types <> OLD.grant_types
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_clients: grant_types is immutable');
+END;
+
+CREATE TABLE oauth_audit_v2 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+  at INTEGER NOT NULL CHECK (at >= 0),
+  event TEXT NOT NULL CHECK (event IN (
+    'client_registered', 'client_pruned', 'consent_granted', 'consent_denied', 'login_failed',
+    'lockout', 'token_issued', 'token_refreshed', 'refresh_reuse', 'code_reuse',
+    'grant_revoked', 'client_revoked', 'unlock'
+  )),
+  client_id TEXT CHECK (client_id IS NULL OR (length(client_id) = 26 AND substr(client_id, 1, 4) = 'mfc_')),
+  grant_id TEXT CHECK (grant_id IS NULL OR (length(grant_id) = 26 AND substr(grant_id, 1, 4) = 'mfg_')),
+  ip_bucket TEXT CHECK (ip_bucket IS NULL OR (length(ip_bucket) BETWEEN 1 AND 64 AND instr(ip_bucket, char(0)) = 0))
+) STRICT;
+
+INSERT INTO oauth_audit_v2 (id, at, event, client_id, grant_id, ip_bucket)
+SELECT id, at, event, client_id, grant_id, ip_bucket FROM oauth_audit ORDER BY id;
+
+DROP TABLE oauth_audit;
+ALTER TABLE oauth_audit_v2 RENAME TO oauth_audit;
+
+CREATE INDEX oauth_audit_at ON oauth_audit (at);
+
+CREATE TRIGGER oauth_audit_no_replace
+BEFORE INSERT ON oauth_audit
+WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM oauth_audit WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+
+CREATE TRIGGER oauth_audit_no_update
+BEFORE UPDATE ON oauth_audit
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+
+CREATE TRIGGER oauth_audit_no_delete
+BEFORE DELETE ON oauth_audit
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

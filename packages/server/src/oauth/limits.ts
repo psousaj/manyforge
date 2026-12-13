@@ -107,6 +107,93 @@ export class LoginThrottle {
   }
 }
 
+export type LoginThrottlesOptions = LoginThrottleOptions & {
+  /** Failures from all buckets together, within `globalWindowMs`, that lock every bucket. Default 50. */
+  readonly globalCeiling?: number;
+  /** Default 1 hour. */
+  readonly globalWindowMs?: number;
+  /** Buckets remembered at once. Default 10 000. */
+  readonly maxBuckets?: number;
+};
+
+/**
+ * Login lockout per address bucket, plus a much higher global ceiling.
+ *
+ * Each bucket (the caller's network bucket, or `unknown`) has its own `LoginThrottle`: 5 failures in 15
+ * minutes lock that bucket for 15 minutes, doubling up to 24 hours. A guesser therefore locks out only its
+ * own bucket, never the operator's. Distributed guessing is bounded by the ceiling: `globalCeiling`
+ * failures within `globalWindowMs`, from any buckets, refuse every login until enough of them age out. An
+ * operator unlock (`reset`) clears all of it. Memory is bounded: past `maxBuckets` the oldest bucket that
+ * is not locked is dropped.
+ */
+export class LoginThrottles {
+  readonly #now: () => number;
+  readonly #options: LoginThrottleOptions;
+  readonly #ceiling: number;
+  readonly #windowMs: number;
+  readonly #maxBuckets: number;
+  readonly #buckets = new Map<string, LoginThrottle>();
+  #failures: number[] = [];
+
+  constructor(options: LoginThrottlesOptions) {
+    this.#now = options.now;
+    this.#options = options;
+    this.#ceiling = options.globalCeiling ?? 50;
+    this.#windowMs = options.globalWindowMs ?? 60 * MINUTE_MS;
+    this.#maxBuckets = options.maxBuckets ?? 10_000;
+  }
+
+  #bucket(key: string): LoginThrottle {
+    let throttle = this.#buckets.get(key);
+    if (throttle === undefined) {
+      if (this.#buckets.size >= this.#maxBuckets) {
+        for (const [name, candidate] of this.#buckets) {
+          if (candidate.lockedForSeconds() === 0) {
+            this.#buckets.delete(name);
+            break;
+          }
+        }
+      }
+      throttle = new LoginThrottle(this.#options);
+      this.#buckets.set(key, throttle);
+    }
+    return throttle;
+  }
+
+  /** Seconds a login from `key` stays refused: its own lock or the global ceiling, whichever is longer. */
+  lockedForSeconds(key: string): number {
+    const own = this.#buckets.get(key)?.lockedForSeconds() ?? 0;
+    return Math.max(own, this.#globalLockedSeconds());
+  }
+
+  #globalLockedSeconds(): number {
+    const now = this.#now();
+    this.#failures = this.#failures.filter((time) => now - time < this.#windowMs);
+    if (this.#failures.length < this.#ceiling) return 0;
+    // The earliest failures that must age out for the count to fall below the ceiling.
+    const releasing = this.#failures[this.#failures.length - this.#ceiling] as number;
+    return Math.max(1, Math.ceil((releasing + this.#windowMs - now) / 1000));
+  }
+
+  /** Records a wrong password from `key`. Returns the bucket's new lock duration when this failure locked it. */
+  recordFailure(key: string, at: number = this.#now()): { readonly lockMs: number } | undefined {
+    this.#failures = this.#failures.filter((time) => at - time < this.#windowMs);
+    this.#failures.push(at);
+    return this.#bucket(key).recordFailure(at);
+  }
+
+  /** A correct password from `key` clears that bucket only. */
+  recordSuccess(key: string): void {
+    this.#buckets.get(key)?.recordSuccess();
+  }
+
+  /** Operator unlock: forget every failure and every lock. */
+  reset(): void {
+    this.#buckets.clear();
+    this.#failures = [];
+  }
+}
+
 /** Runs async jobs one at a time and refuses new ones past `maxWaiting`, so password hashing cannot pile up. */
 export class SingleFlight {
   readonly #maxWaiting: number;

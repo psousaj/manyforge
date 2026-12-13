@@ -83,19 +83,17 @@ export type ConsentView = {
   readonly firstApproval: boolean;
   readonly requestId: string;
   readonly csrf: string;
-  readonly projects: readonly string[];
   readonly selectedScope?: string | undefined;
   readonly error?: string | undefined;
 };
 
 export function consentPage(view: ConsentView): string {
+  // The page never lists projects: nothing about them is shown before the operator password is checked.
+  // One project is chosen by typing its id, which the server looks up only after the password is right.
   const options = [
-    `<option value=""${view.selectedScope === undefined ? " selected" : ""} disabled>Choose how much access to give</option>`,
+    `<option value=""${view.selectedScope === undefined || view.selectedScope === "" ? " selected" : ""} disabled>Choose how much access to give</option>`,
     `<option value="admin"${view.selectedScope === "admin" ? " selected" : ""}>Everything: all projects, and creating new ones</option>`,
-    ...view.projects.map((id) => {
-      const value = `project:${id}`;
-      return `<option value="${escapeHtml(value)}"${view.selectedScope === value ? " selected" : ""}>Only project ${escapeHtml(id)}</option>`;
-    }),
+    `<option value="project"${view.selectedScope === "project" ? " selected" : ""}>Only one project (enter its id below)</option>`,
   ].join("\n");
   const notice = view.firstApproval
     ? `<p class="notice">This application registered itself and has never been approved here. Only continue if you started this from it.</p>\n`
@@ -116,6 +114,8 @@ ${notice}${error}<form method="post" action="/oauth/authorize" autocomplete="off
 <select id="scope" name="scope" required>
 ${options}
 </select>
+<label for="project_id">Project id (only for "one project")</label>
+<input id="project_id" name="project_id" type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="prj_...">
 <label for="password">Operator password</label>
 <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
 <div class="actions">

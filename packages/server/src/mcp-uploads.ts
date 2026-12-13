@@ -18,6 +18,7 @@
  *   current count. Base64 is decoded strictly. `size` and `sha256` are optional and verified when given.
  */
 import { createHash, randomBytes, type Hash } from "node:crypto";
+import { constants } from "node:fs";
 import { chmod, mkdir, open, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -155,17 +156,32 @@ export class UploadStaging {
     return this.#stagedBytes;
   }
 
-  /** Removes expired sessions and their files. */
-  async sweep(): Promise<void> {
+  /**
+   * Takes every expired session out of the table and gives its bytes back, synchronously: a slot or a
+   * byte freed by expiry is usable by the very next call, with no await in between. Returns them so the
+   * caller can delete their files.
+   */
+  #collectExpired(): Session[] {
     const now = this.#options.now();
+    const expired: Session[] = [];
     for (const session of [...this.#sessions.values()]) {
       if (session.state === "committing") continue;
-      const expired =
+      const gone =
         session.state === "done"
           ? now - (session.doneAt ?? now) >= this.#options.doneRetentionMs
           : now >= session.expiresAt || now - session.touchedAt >= this.#options.idleTtlMs;
-      if (expired) await this.#drop(session);
+      if (!gone) continue;
+      this.#sessions.delete(session.id);
+      this.#stagedBytes -= session.totalReceived;
+      session.totalReceived = 0;
+      expired.push(session);
     }
+    return expired;
+  }
+
+  /** Removes expired sessions and their files. */
+  async sweep(): Promise<void> {
+    await Promise.all(this.#collectExpired().map((session) => rm(session.dir, { recursive: true, force: true })));
   }
 
   /** Deletes every session and the staging tree (shutdown). */
@@ -217,22 +233,20 @@ export class UploadStaging {
   }
 
   async #begin(owner: string, projectId: string, client: Pick<ManyForgeClient, "listReleases">) {
-    await this.sweep();
-    // The REST API decides whether this grant may touch the project: an unknown project and one the
-    // grant is not scoped to are the same 404, thrown here as the tool's error.
-    await client.listReleases(projectId, { limit: 1 });
+    // Everything that decides whether this call may have a slot happens before the first await, and the
+    // slot is taken in the same breath: concurrent calls cannot all pass the check and then all add.
+    const expired = this.#collectExpired();
     const mine = [...this.#sessions.values()].filter((s) => s.owner === owner && s.state !== "done").length;
     if (mine >= this.#options.maxSessionsPerGrant) {
+      void Promise.all(expired.map((session) => rm(session.dir, { recursive: true, force: true })));
       throw new ToolInputError("too_many_uploads", "this grant already has the maximum number of open uploads; finish or abort one", { limit: this.#options.maxSessionsPerGrant });
     }
     if (this.#sessions.size >= this.#options.maxSessions) {
+      void Promise.all(expired.map((session) => rm(session.dir, { recursive: true, force: true })));
       throw new ToolInputError("server_busy", "too many uploads are in progress on the server; try again later");
     }
     const id = `mfu_${randomBytes(16).toString("base64url")}`;
     const dir = join(this.#options.root, id);
-    await mkdir(this.#options.root, { recursive: true, mode: 0o700 });
-    await mkdir(dir, { mode: 0o700 });
-    await chmod(dir, 0o700);
     const now = this.#options.now();
     const session: Session = {
       id,
@@ -253,7 +267,21 @@ export class UploadStaging {
       doneAt: undefined,
       tail: Promise.resolve(),
     };
-    this.#sessions.set(id, session);
+    this.#sessions.set(id, session); // the reservation: nobody has the id yet, but the slot is counted
+    try {
+      await Promise.all(expired.map((old) => rm(old.dir, { recursive: true, force: true })));
+      // The REST API decides whether this grant may touch the project: an unknown project and one the
+      // grant is not scoped to are the same 404, thrown here as the tool's error.
+      await client.listReleases(projectId, { limit: 1 });
+      await mkdir(this.#options.root, { recursive: true, mode: 0o700 });
+      await mkdir(dir, { mode: 0o700 });
+      await chmod(dir, 0o700);
+    } catch (error) {
+      // Give the slot back and leave nothing behind.
+      if (this.#sessions.get(id) === session) this.#sessions.delete(id);
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
     return { uploadId: id, expiresAt: new Date(session.expiresAt).toISOString(), limits: this.limitsView };
   }
 
@@ -335,12 +363,25 @@ export class UploadStaging {
       throw new ToolInputError("size_mismatch", "last: true but the received bytes differ from the declared size", { path, received: file.received, size });
     }
 
-    // Everything checked: now touch the disk.
-    const handle = await open(join(session.dir, String(file.index)), "a", 0o600);
+    // Everything checked. Take the bytes before the first await (concurrent calls into other sessions must
+    // see them), and give them back if the write does not happen.
+    this.#stagedBytes += bytes.byteLength;
+    session.totalReceived += bytes.byteLength;
     try {
-      await handle.write(bytes);
-    } finally {
-      await handle.close();
+      // Write at the position this file has reached, then cut the file there: whatever a failed earlier
+      // attempt left beyond it is overwritten or removed, never appended after.
+      const handle = await open(join(session.dir, String(file.index)), constants.O_RDWR | constants.O_CREAT, 0o600);
+      try {
+        await handle.chmod(0o600);
+        await handle.write(bytes, 0, bytes.byteLength, file.received);
+        await handle.truncate(file.received + bytes.byteLength);
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      this.#stagedBytes -= bytes.byteLength;
+      session.totalReceived -= bytes.byteLength;
+      throw error;
     }
     if (isNew) {
       session.nextIndex += 1;
@@ -352,8 +393,6 @@ export class UploadStaging {
     file.received += bytes.byteLength;
     file.size = size;
     if (chunk.sha256 !== undefined) file.declaredSha256 = chunk.sha256;
-    session.totalReceived += bytes.byteLength;
-    this.#stagedBytes += bytes.byteLength;
 
     if (finishing) {
       file.complete = true;

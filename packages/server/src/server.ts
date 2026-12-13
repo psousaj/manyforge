@@ -98,6 +98,12 @@ export type CreateServerOptions = TuningOptions & {
    * any unknown path on the management host.
    */
   readonly mcp?: McpConfig;
+  /**
+   * Receives the connecting peer address of the first request that has one, once, so the operator can see
+   * which address a proxy connects from and put it in `MANYFORGE_TRUSTED_PROXIES`. Only the address, never
+   * anything else from the request. Defaults to a line on stderr.
+   */
+  readonly observePeer?: (address: string) => void;
   /** Where the remote upload tools stage files (`<dataRoot>/mcp-staging`); required with `mcp`. See `prepareStagingRoot`. */
   readonly mcpStagingRoot?: string;
   /** Limits and timings of the remote upload staging; for tests and tuning. */
@@ -194,6 +200,7 @@ export function createServer(options: CreateServerOptions): Server {
     releases,
     artifacts,
     oauth,
+    unlockLogin: () => (oauthServer === undefined ? oauth.audit({ event: "unlock" }) : oauthServer.unlock()),
     limits,
     maxConcurrentUploadsPerProject: options.maxConcurrentUploadsPerProject ?? 2,
     maxConcurrentUploads: options.maxConcurrentUploads ?? 8,
@@ -203,6 +210,11 @@ export function createServer(options: CreateServerOptions): Server {
   });
 
   const managementHost = config.managementHost.toLowerCase();
+  let peerObserved = false;
+  const observePeer =
+    options.observePeer ??
+    ((address: string) =>
+      console.error(`manyforge: the first request came from peer address ${address}; if that is a reverse proxy, list it in MANYFORGE_TRUSTED_PROXIES`));
   const onInternalError = options.onInternalError ?? ((error: unknown) => console.error("internal error:", error));
   // ISSUER and RESOURCE come from configuration only, never from a request header.
   const oauthServer: OAuthServer | undefined =
@@ -288,6 +300,18 @@ export function createServer(options: CreateServerOptions): Server {
       previews,
     }),
     fetch: async (request, peer) => {
+      if (!peerObserved && peer !== undefined) {
+        let address: string | undefined;
+        try {
+          address = peer.requestIP(request)?.address;
+        } catch {
+          address = undefined;
+        }
+        if (address !== undefined) {
+          peerObserved = true;
+          observePeer(address);
+        }
+      }
       try {
         return await route(request, peer);
       } catch (error) {

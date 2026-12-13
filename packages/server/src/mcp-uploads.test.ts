@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { encodeArtifactUpload } from "@manyforge/artifacts";
@@ -658,5 +658,192 @@ describe("shutdown", () => {
     expect(await stagedNames()).toEqual([id]);
     await env.server.shutdownUploads();
     expect(await stagedNames()).toEqual([]);
+  });
+});
+
+// ---- audit findings M4, L1, L2 -----------------------------------------------------------------------
+
+describe("M4: session slots are reserved before any await, and released on failure", () => {
+  const limits = { maxEntries: 10, maxTotalBytes: 1000, maxFileBytes: 1000, maxPathBytes: 100 };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const slowProject = (ms = 20, fail?: () => boolean) =>
+    ({
+      listReleases: async () => {
+        await sleep(ms);
+        if (fail?.()) throw new ToolInputError("project_check_failed", "no");
+        return { current: null, siteUrl: null, history: [] };
+      },
+      uploadArtifact: (async () => ({ digest: "d".repeat(64), created: true, fileCount: 1, totalBytes: 1 })) as never,
+    }) as never;
+  const make = (over: ConstructorParameters<typeof UploadStaging>[0] extends infer O ? Partial<O> : never = {}) => {
+    const clock = { now: 1_000_000 };
+    return new UploadStaging({ root: env.stagingRoot, limits, now: () => clock.now, ...over });
+  };
+  const codes = (results: PromiseSettledResult<unknown>[]) => results.filter((r) => r.status === "rejected").map((r) => ((r as PromiseRejectedResult).reason as { code: string }).code);
+
+  test("parallel begin_upload calls from one grant never exceed the per-grant limit", async () => {
+    const staging = make({ maxSessionsPerGrant: 2 });
+    const hooks = staging.hooksFor("grant-a", slowProject());
+    const results = await Promise.allSettled(Array.from({ length: 8 }, () => hooks.begin("prj_x")));
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    expect(codes(results)).toEqual(Array(6).fill("too_many_uploads"));
+    expect(staging.sessionCount).toBe(2);
+    expect(await stagedNames()).toHaveLength(2);
+  });
+
+  test("parallel begin_upload calls across grants never exceed the global limit", async () => {
+    const staging = make({ maxSessionsPerGrant: 2, maxSessions: 3 });
+    const results = await Promise.allSettled(["a", "b", "c", "d", "e"].map((grant) => staging.hooksFor(grant, slowProject()).begin("prj_x")));
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(3);
+    expect(codes(results)).toEqual(["server_busy", "server_busy"]);
+    expect(staging.sessionCount).toBe(3);
+    expect(await stagedNames()).toHaveLength(3);
+  });
+
+  test("a begin that fails the project check releases its slot: in-flight calls hold slots, failed ones give them back", async () => {
+    const staging = make({ maxSessionsPerGrant: 2 });
+    let failing = true;
+    const hooks = staging.hooksFor("grant-a", slowProject(10, () => failing));
+    const together = await Promise.allSettled(Array.from({ length: 5 }, () => hooks.begin("prj_x")));
+    // two calls held the two slots while their project check ran; the other three were refused at once
+    expect(codes(together).sort()).toEqual(["project_check_failed", "project_check_failed", "too_many_uploads", "too_many_uploads", "too_many_uploads"]);
+    expect(staging.sessionCount).toBe(0); // and the failures gave their slots back
+    expect(await stagedNames()).toEqual([]);
+    failing = false;
+    const later = await Promise.allSettled(Array.from({ length: 3 }, () => hooks.begin("prj_x")));
+    expect(later.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    expect(await stagedNames()).toHaveLength(2);
+    // one at a time, failures never leak a slot
+    const serial = make({ maxSessionsPerGrant: 1 }).hooksFor("grant-b", slowProject(1, () => true));
+    for (let i = 0; i < 4; i++) await expect(serial.begin("prj_x")).rejects.toMatchObject({ code: "project_check_failed" });
+  });
+
+  test("a begin that cannot create its directory releases its slot and leaves nothing behind", async () => {
+    const blocker = join(env.workDir, "not-a-directory");
+    await writeFile(blocker, "x");
+    const staging = make({ root: blocker, maxSessionsPerGrant: 1 });
+    const hooks = staging.hooksFor("grant-a", slowProject(1));
+    await expect(hooks.begin("prj_x")).rejects.toBeDefined();
+    expect(staging.sessionCount).toBe(0);
+    await expect(hooks.begin("prj_x")).rejects.not.toMatchObject({ code: "too_many_uploads" });
+  });
+
+  test("an expired session frees its slot synchronously, so a begin right after expiry is not refused", async () => {
+    const clock = { now: 1_000_000 };
+    const staging = new UploadStaging({ root: env.stagingRoot, limits, now: () => clock.now, maxSessionsPerGrant: 1 });
+    const hooks = staging.hooksFor("grant-a", slowProject(1));
+    await hooks.begin("prj_x");
+    clock.now += 16 * MINUTE;
+    const results = await Promise.allSettled([hooks.begin("prj_x"), hooks.begin("prj_x")]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(staging.sessionCount).toBe(1);
+  });
+});
+
+describe("L1: staged bytes are reserved before the write, and rolled back on failure", () => {
+  const limits = { maxEntries: 10, maxTotalBytes: 1000, maxFileBytes: 1000, maxPathBytes: 100 };
+  const project = {
+    listReleases: async () => ({ current: null, siteUrl: null, history: [] }),
+    uploadArtifact: (async () => ({ digest: "d".repeat(64), created: true, fileCount: 1, totalBytes: 1 })) as never,
+  } as never;
+  const make = (over: Record<string, unknown> = {}) => new UploadStaging({ root: env.stagingRoot, limits, now: () => 1_000_000, ...over });
+  const chunk = (path: string, text: string, offset = 0) => ({ path, offset, dataBase64: b64(text) });
+
+  test("parallel puts into different sessions never exceed the staging cap", async () => {
+    const staging = make({ maxStagingBytes: 150, maxSessionsPerGrant: 5 });
+    const hooks = staging.hooksFor("g", project);
+    const ids = await Promise.all([hooks.begin("prj_x"), hooks.begin("prj_x"), hooks.begin("prj_x")]);
+    const results = await Promise.allSettled(ids.map(({ uploadId }) => hooks.put(uploadId, [chunk("f", "x".repeat(60))])));
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    expect(results.filter((r) => r.status === "rejected").map((r) => ((r as PromiseRejectedResult).reason as { code: string }).code)).toEqual(["server_busy"]);
+    expect(staging.stagedBytes).toBe(120);
+    let onDisk = 0;
+    for (const { uploadId } of ids) for (const name of await readdir(join(env.stagingRoot, uploadId))) onDisk += (await stat(join(env.stagingRoot, uploadId, name))).size;
+    expect(onDisk).toBe(120);
+  });
+
+  test("a write that fails gives its bytes back, and the file can be retried at the same offset", async () => {
+    const staging = make({ maxStagingBytes: 100 });
+    const hooks = staging.hooksFor("g", project);
+    const { uploadId } = await hooks.begin("prj_x");
+    await hooks.put(uploadId, [chunk("f", "A".repeat(40))]);
+    expect(staging.stagedBytes).toBe(40);
+    await rm(join(env.stagingRoot, uploadId), { recursive: true }); // the disk side disappears under it
+    await expect(hooks.put(uploadId, [chunk("f", "B".repeat(50), 40)])).rejects.toBeDefined();
+    expect(staging.stagedBytes).toBe(40); // the 50 reserved bytes were returned
+    await mkdir(join(env.stagingRoot, uploadId), { mode: 0o700 });
+    await writeFile(join(env.stagingRoot, uploadId, "0"), "A".repeat(40), { mode: 0o600 });
+    const retry = await hooks.put(uploadId, [chunk("f", "B".repeat(50), 40)]); // not offset_mismatch: received never moved
+    expect(retry.files[0]).toEqual({ path: "f", received: 90, complete: false });
+    expect(staging.stagedBytes).toBe(90);
+  });
+
+  test("a rejected chunk (over a limit) reserves nothing", async () => {
+    const staging = make({ maxStagingBytes: 100 });
+    const hooks = staging.hooksFor("g", project);
+    const { uploadId } = await hooks.begin("prj_x");
+    await expect(hooks.put(uploadId, [chunk("f", "x".repeat(101))])).rejects.toMatchObject({ code: "server_busy" });
+    expect(staging.stagedBytes).toBe(0);
+    await hooks.put(uploadId, [chunk("g", "x".repeat(100))]);
+    expect(staging.stagedBytes).toBe(100);
+  });
+
+  test("abort and expiry return exactly what was staged", async () => {
+    const staging = make({ maxStagingBytes: 1000 });
+    const hooks = staging.hooksFor("g", project);
+    const a = await hooks.begin("prj_x");
+    const b = await hooks.begin("prj_x");
+    await hooks.put(a.uploadId, [chunk("f", "x".repeat(30))]);
+    await hooks.put(b.uploadId, [chunk("f", "x".repeat(50))]);
+    expect(staging.stagedBytes).toBe(80);
+    await hooks.abort(a.uploadId);
+    expect(staging.stagedBytes).toBe(50);
+    await staging.shutdown();
+    expect(staging.stagedBytes).toBe(0);
+  });
+});
+
+describe("L2: bytes are written at an explicit position", () => {
+  const limits = { maxEntries: 10, maxTotalBytes: 1000, maxFileBytes: 1000, maxPathBytes: 100 };
+  let digest = "";
+  const project = {
+    listReleases: async () => ({ current: null, siteUrl: null, history: [] }),
+    uploadArtifact: (async (_p: string, manifest: { digest: string }) => {
+      digest = manifest.digest;
+      return { digest: manifest.digest, created: true, fileCount: 1, totalBytes: 1 };
+    }) as never,
+  } as never;
+  const make = () => new UploadStaging({ root: env.stagingRoot, limits, now: () => 1_000_000 });
+
+  test("junk left in the file beyond the received count is overwritten, not appended after", async () => {
+    const hooks = make().hooksFor("g", project);
+    const { uploadId } = await hooks.begin("prj_x");
+    await hooks.put(uploadId, [{ path: "f.txt", offset: 0, dataBase64: b64("AAAA") }]);
+    const file = join(env.stagingRoot, uploadId, "0");
+    await Bun.write(file, "AAAAJUNKJUNKJUNK"); // what a half-finished earlier write could have left
+    await hooks.put(uploadId, [{ path: "f.txt", offset: 4, dataBase64: b64("BBBB"), last: true }]);
+    expect(await Bun.file(file).text()).toBe("AAAABBBB"); // append mode would have produced AAAAJUNKJUNKJUNKBBBB
+    await hooks.finish(uploadId);
+    expect(digest).toBe(encodeArtifactUpload({ "f.txt": "AAAABBBB" }).digest);
+  });
+
+  test("a shorter retry leaves no longer tail: the file is cut to the received count", async () => {
+    const hooks = make().hooksFor("g", project);
+    const { uploadId } = await hooks.begin("prj_x");
+    await hooks.put(uploadId, [{ path: "f.txt", offset: 0, dataBase64: b64("AAAA") }]);
+    const file = join(env.stagingRoot, uploadId, "0");
+    await Bun.write(file, "AAAA" + "x".repeat(50));
+    await hooks.put(uploadId, [{ path: "f.txt", offset: 4, dataBase64: b64("BB"), last: true }]);
+    expect(await Bun.file(file).text()).toBe("AAAABB");
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+  });
+
+  test("the first write of a file creates it with mode 0600 and no leftovers", async () => {
+    const hooks = make().hooksFor("g", project);
+    const { uploadId } = await hooks.begin("prj_x");
+    await hooks.put(uploadId, [{ path: "f.txt", offset: 0, dataBase64: b64("hello"), last: true }]);
+    const file = join(env.stagingRoot, uploadId, "0");
+    expect(await Bun.file(file).text()).toBe("hello");
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
   });
 });
