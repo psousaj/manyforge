@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RUNTIME_CATALOG } from "@manyforge/artifacts";
 import type { HostProbe } from "@manyforge/hosting";
+import { validateSandboxSpec } from "@manyforge/sandbox";
 import { ConfigError } from "./config";
 import { PreflightError } from "./runtime-preflight";
 import { prepareRuntime } from "./runtime-prepare";
@@ -53,6 +54,7 @@ describe("manyforge runtime prepare", () => {
     expect(t.calls).toEqual([...aliases.flatMap(() => ["create", "start", "destroy"]), "close"]);
     for (const spec of t.specs as any[]) {
       expect(spec).toMatchObject({ purpose: "runtime", network: { mode: "none" }, source: { kind: "image" }, owner: { projectId: "prepare" } });
+      expect(validateSandboxSpec(spec)).toEqual([]); // the real adapter refuses anything the spec validator refuses
       expect(Object.values(RUNTIME_CATALOG).map((c) => c.image)).toContain(spec.source.reference);
     }
     expect(lines.join("\n")).toContain("prepared bun-1.4.5");

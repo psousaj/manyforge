@@ -111,7 +111,8 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
   const layout: HostLayout = config.hostLayout ?? "nested";
   const rollouts = new RolloutStore(storage.db);
   const projectRuntime = new ProjectRuntimeStore(storage.db);
-  const host = createHostProbe({ dataDir: config.dataRoot });
+  // The disk floor is measured on the filesystem that holds the BoxLite home (where VM disks and images live).
+  const host = createHostProbe({ dataDir: runtime.boxliteHome });
   let supervisor: Supervisor;
   try {
     supervisor = createSupervisor({

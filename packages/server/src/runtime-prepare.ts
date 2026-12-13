@@ -31,11 +31,13 @@ export async function prepareRuntime(
   const adapter = options.open !== undefined ? await options.open(runtime) : await openAdapter({ runtime, log }, createRuntimeHooks());
   const results: PrepareResult[] = [];
   try {
+    let index = 0;
     for (const [alias, entry] of Object.entries(RUNTIME_CATALOG)) {
       const started = Date.now();
       const spec: SandboxCreateSpec = {
         purpose: "runtime",
-        owner: { projectId: "prepare", deploymentId: `prepare-${alias}` },
+        // identifiers allow letters, digits, `_` and `-` (an alias holds dots), so the alias is not used in the owner
+        owner: { projectId: "prepare", deploymentId: `prepare_${index++}` },
         source: { kind: "image", reference: entry.image },
         resources: { cpuCount: runtime.hosting.instanceCpuCount, memoryMiB: runtime.hosting.instanceMemoryMiB, diskMiB: runtime.hosting.instanceDiskMiB, maxLifetimeSeconds: 600 },
         network: { mode: "none" },

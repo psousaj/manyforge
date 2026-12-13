@@ -114,7 +114,8 @@ export function runtimePreflight(runtime: RuntimeConfig, options: PreflightOptio
   if (runtime.excludeAddresses.length === 0) problems.push("MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES is not set");
 
   try {
-    const probe = options.probe ?? createHostProbe({ dataDir: options.dataRoot });
+    // The disk floor is measured where the VM disks live: the filesystem that holds the BoxLite home.
+    const probe = options.probe ?? createHostProbe({ dataDir: runtime.boxliteHome });
     const memory = probe.memAvailableMiB();
     if (memory < runtime.hosting.minAvailableMemoryMiB) {
       problems.push(`free memory is ${memory} MiB, below the floor of ${runtime.hosting.minAvailableMemoryMiB} MiB (MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB)`);
