@@ -32,6 +32,12 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_OPERATOR_PASSWORD_HASH` | optional, **marks remote MCP on** | no | argon2id PHC string of the operator password; see [Remote MCP](#remote-mcp-and-the-online-docs). **Mark it "Literal" in Coolify.** |
 | `MANYFORGE_MCP_ALLOWED_ORIGINS` | no | no | Browser `Origin` values allowed at `/mcp`; leave empty unless a browser-based MCP client needs it. |
 | `MANYFORGE_MCP_ALLOW_STATIC_TOKENS` | no | no | Exactly `1` lets `/mcp` accept the long-lived `mfk_` API tokens. Leave unset. |
+| `MANYFORGE_BLOB_STORE` | no | no (`fs`) | `fs` (default) keeps artifacts on the volume; `s3` stores them in an S3-compatible bucket (Cloudflare R2). See [Artifact storage in Cloudflare R2](#artifact-storage-in-cloudflare-r2-opt-in). |
+| `MANYFORGE_S3_ENDPOINT` | **you set** with `s3` | no | `https://<account id>.r2.cloudflarestorage.com` (an origin only). |
+| `MANYFORGE_S3_BUCKET` | **you set** with `s3` | no | e.g. `manyforge-artifacts`. |
+| `MANYFORGE_S3_REGION` | no | no (`auto`) | `auto` for R2. |
+| `MANYFORGE_S3_ACCESS_KEY_ID`, `MANYFORGE_S3_SECRET_ACCESS_KEY` | **you set** with `s3` | no | The R2 API token's key pair. **Mark both "Literal" in Coolify.** |
+| `MANYFORGE_BLOB_CACHE_BYTES` | no | no (1 GiB) | Upper bound of the local verified blob cache, in bytes; at least 67108864 (64 MiB). |
 
 Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment. The remote MCP variables are described in [MCP](mcp.md#remote-mcp-the-authorization-server) and [below](#remote-mcp-and-the-online-docs).
 
@@ -42,6 +48,61 @@ openssl rand -hex 32     # 64 hex characters = 32 bytes
 ```
 
 Paste the output into the platform's secret/environment store. In Coolify, do not mark it (or any variable) "available at build time": the image build does not need runtime configuration, and build-time variables can end up in build output. Changing the secret invalidates every outstanding preview link and cookie (previews must be re-issued) but loses no data; it is not stored in the volume, so a restored backup needs the same value only if you want existing preview links to keep working.
+
+## Artifact storage in Cloudflare R2 (opt-in)
+
+By default artifacts are stored on the `/data` volume. On a host with little free disk, `MANYFORGE_BLOB_STORE=s3` stores artifact files and manifests in a private S3-compatible bucket instead ([ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md)); SQLite (`manyforge.db`) stays on the volume. The volume then holds only upload staging and a bounded blob cache (`MANYFORGE_BLOB_CACHE_BYTES`, 1 GiB by default). Every file is re-hashed when it is fetched from the bucket and is never served or cached unless it matches its manifest; if the bucket is unreachable or an object fails verification, the file answers `503`, never partial content.
+
+### Create the bucket token (Cloudflare dashboard)
+
+1. **R2** → create the bucket `manyforge-artifacts` (private: leave "Public access" disabled and do not attach a custom domain or an `r2.dev` URL).
+2. **R2 → Manage API tokens → Create API token** (an account or user token).
+3. **Permissions: Object Read & Write.** **Specify bucket: `manyforge-artifacts`** only (not "Apply to all buckets"). No admin permissions are needed: ManyForge never creates, lists or deletes buckets, and it never deletes objects.
+4. Create the token and copy the **Access Key ID** and **Secret Access Key** (the secret is shown once). Ignore the "Token value" and the "Use jurisdiction-specific endpoints" line unless the bucket has a jurisdiction (then use that endpoint).
+5. The endpoint is on the same page: `https://<account id>.r2.cloudflarestorage.com`.
+
+### Set the variables in Coolify
+
+Add these as **runtime** variables (do not tick "available at build time"), and tick **Literal** on the two credentials:
+
+```sh
+MANYFORGE_BLOB_STORE=s3
+MANYFORGE_S3_ENDPOINT=https://<account id>.r2.cloudflarestorage.com
+MANYFORGE_S3_BUCKET=manyforge-artifacts
+MANYFORGE_S3_REGION=auto                     # optional; auto is the default
+MANYFORGE_S3_ACCESS_KEY_ID=<Access Key ID>
+MANYFORGE_S3_SECRET_ACCESS_KEY=<Secret Access Key>
+MANYFORGE_BLOB_CACHE_BYTES=1073741824        # optional; 1 GiB is the default
+```
+
+At startup the server checks the bucket: wrong credentials or a wrong bucket name stop it with a message that names the variables (never their values); an unreachable endpoint only prints a warning. The credentials are never logged. Rotate them by creating a new token, updating the two variables and redeploying, then deleting the old token.
+
+### Moving existing artifacts to the bucket
+
+Artifacts already on the volume are not visible in `s3` mode until they are copied. `migrate-blobs` needs only `MANYFORGE_DATA_ROOT` (set in the image) and the `MANYFORGE_S3_*` values, so it can run in a **one-off container on the same volume while the current (`fs`) container keeps serving**; it only reads the artifact tree. Put the values in a private env file (never on the command line) and delete it afterwards:
+
+```sh
+umask 077
+cat > migrate.env <<'ENVFILE'
+MANYFORGE_S3_ENDPOINT=https://<account id>.r2.cloudflarestorage.com
+MANYFORGE_S3_BUCKET=manyforge-artifacts
+MANYFORGE_S3_ACCESS_KEY_ID=<Access Key ID>
+MANYFORGE_S3_SECRET_ACCESS_KEY=<Secret Access Key>
+ENVFILE
+docker run --rm --env-file migrate.env -v <volume>:/data <image> migrate-blobs --dry-run   # what would be copied
+docker run --rm --env-file migrate.env -v <volume>:/data <image> migrate-blobs             # copy and verify
+shred -u migrate.env 2>/dev/null || rm -f migrate.env
+```
+
+(Once the server already runs in `s3` mode you can instead `docker exec <container> /usr/local/bin/manyforge migrate-blobs`.) The command is idempotent (a second run uploads nothing), never deletes or changes a local file, uses its own scratch directory, and finishes by printing which local directories are verified in the bucket. Exit code 0 means every artifact is verified there, 1 means some failed (listed, and never marked removable), 2 means nothing was attempted (configuration or credentials). Cut over in this order: run it, set `MANYFORGE_BLOB_STORE=s3` (and the other variables) in Coolify and redeploy, run it once more to pick up anything uploaded in between, check a preview and a published site, and only then free the disk (the image has no shell, so from the host: `docker run --rm -v <volume>:/data ubuntu:24.04 sh -c 'rm -rf /data/store/artifacts/*'`). Until then the local copy is your rollback: set `MANYFORGE_BLOB_STORE=fs` and the old artifacts are served again.
+
+### What changes operationally
+
+- **Backups.** The `/data` backup no longer contains artifacts; the bucket is their only copy. Decide on R2 object versioning, replication or an extra copy yourself; ManyForge never deletes objects, so only an operator or a leaked credential can.
+- **Disk.** Plan for the cache (`MANYFORGE_BLOB_CACHE_BYTES`) plus staging for concurrent uploads (up to the 256 MiB artifact limit each, at most 8 at once by default) and the SQLite database.
+- **Outage behaviour.** Files already in the cache keep serving; uncached files and uploads answer `503` (`storage_unavailable` for the API) until R2 is back. Nothing is half-written: an artifact exists only after every file is verified and its manifest is written last.
+- **Leftovers.** An upload that dies after some files were stored leaves unreferenced objects in the bucket (invisible, reused by a retry). There is no garbage collector yet.
+- **Not covered by the automated tests:** Cloudflare R2 itself. The behaviour was verified against an in-process S3 fake and a real S3-compatible server (SeaweedFS) with `bun run test:s3`.
 
 ## Hostnames and DNS
 
@@ -148,7 +209,7 @@ Then use the SDK or REST as described in [MCP and SDK](mcp.md) and [REST API](ap
 
 ## Backup and restore
 
-Everything stateful is the `/data` volume: `manyforge.db` (SQLite; control-plane state, token hashes, releases) and `store/` (artifacts). Back up the whole volume. SQLite may be mid-write while the process runs, so take a consistent copy with the container **stopped**:
+Everything stateful is the `/data` volume: `manyforge.db` (SQLite; control-plane state, token hashes, releases) and `store/` (artifacts). Back up the whole volume. **With `MANYFORGE_BLOB_STORE=s3` the artifacts are not on the volume** (`store/` holds only staging and a rebuildable cache): back up the bucket separately (see [Artifact storage in Cloudflare R2](#artifact-storage-in-cloudflare-r2-opt-in)), and note that a restored `manyforge.db` references artifacts that must still exist in the bucket. SQLite may be mid-write while the process runs, so take a consistent copy with the container **stopped**:
 
 ```sh
 docker stop <container>
@@ -178,5 +239,6 @@ Docker 29.9.3, Bun 1.4.5 build image. Build, run (`--read-only --cap-drop=ALL --
 - **Static artifacts only**: no source builds, no Astro SSR, no Elysia, no dynamic workloads, no tenant code runs (`POST .../sources` is `501`). No KVM or BoxLite is involved.
 - **Exposure is not approved (ADR 0007).** Passing this verification does not clear the acceptance gates in the ADR (authentication, per-project authorization, quotas, artifact checks, routing and cleanup evidence) for customers. Treat a public deployment as an operator-only environment. The management host carries the admin API on the public Internet if you route it that way; consider restricting it at the edge (for example an access policy or IP allowlist) in addition to the bearer token.
 - No project deletion or token revocation endpoint yet, no domain verification, no audit log, no built-in TLS in this setup, no monitoring beyond the liveness probe.
+- Artifact storage in R2 was verified against an S3 fake and SeaweedFS, not against Cloudflare R2 itself; there is no garbage collection of the bucket and no deletion of artifacts.
 - Quotas and artifact limits are code defaults (5,000 files, 256 MiB total, 64 MiB per file); there are no per-container CPU or memory settings in the image: set them in the platform.
 - Rebuilds of the image are not reproducible bit-for-bit (the base images are pinned by digest, but package downloads and timestamps are not).

@@ -19,7 +19,7 @@
  * - No TLS, listener, or Caddy here; the cookie is `Secure` and assumes TLS termination in front.
  * - Range requests are not implemented (full-body responses only).
  */
-import type { ArtifactStore } from "@manyforge/artifacts";
+import type { AnyArtifactStore } from "@manyforge/artifacts";
 import type { PreviewStore } from "@manyforge/storage";
 import { assertSecret, PREVIEW_COOKIE_NAME, signAccess, verifyAccess } from "./access";
 import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
@@ -31,7 +31,7 @@ import {
   type HostLayout,
 } from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
-import { bare, createDescriptorCache, serveArtifactPath, type ServePolicy } from "./serve";
+import { bare, createDescriptorCache, loadOr503, serveArtifactPath, type ServePolicy } from "./serve";
 
 export { CACHE_MAX_ARTIFACTS, CACHE_MAX_ENTRIES } from "./serve";
 
@@ -49,7 +49,7 @@ export type PreviewGatewayOptions = {
   /** HMAC key for access tokens and cookies; at least 32 bytes, from trusted configuration. */
   readonly secret: Uint8Array;
   readonly previews: Pick<PreviewStore, "resolve">;
-  readonly artifacts: Pick<ArtifactStore, "lookup">;
+  readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
   /**
    * Host of the management interface, if the gateway's operator wants it checked. Nested layout:
    * construction throws if it equals the base domain, sits under it, or is an ancestor of the
@@ -167,7 +167,8 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
       });
     }
 
-    const loaded = await load(preview.projectId, preview.digest);
+    const loaded = await loadOr503(load, preview.projectId, preview.digest);
+    if (loaded instanceof Response) return loaded;
     if (!loaded) return bare(404);
     return serveArtifactPath(loaded, path, request, PREVIEW_POLICY);
   }

@@ -249,7 +249,7 @@ describe("unknown hosts, projects and releases", () => {
     const missing = createProductionGateway({
       siteBaseDomain: SITE_BASE,
       releases,
-      artifacts: { lookup: async () => undefined },
+      artifacts: { lookup: async () => undefined, open: artifacts.open },
     });
     await empty(await missing.fetch(new Request(`https://${hostOf()}/`)));
   });

@@ -16,7 +16,7 @@ Typed adapter: create/start/stop/destroy, exec with argv, copyIn/copyOut, expose
 
 ## State and storage
 
-Projects, deployments, artifacts, domains, jobs, secrets references and runtime instances have stable IDs. SQLite stores metadata; filesystem stores immutable artifacts and persistent volumes under configured data root. Durable intent, idempotency keys, per-project mutation locks and reconciliation bridge nontransactional gateway/runtime operations. Secrets are not embedded in artifacts. Filesystem paths are derived from validated IDs, never user-controlled path fragments. Use atomic pointer updates for static production releases, retain previous release for rollback.
+Projects, deployments, artifacts, domains, jobs, secrets references and runtime instances have stable IDs. SQLite stores metadata; the filesystem stores immutable artifacts (default) and persistent volumes under configured data root. Artifact blobs and manifests can instead live in S3-compatible object storage (opt-in, [ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md)): the disk then holds only commit staging and a bounded, hash-verified blob cache. Durable intent, idempotency keys, per-project mutation locks and reconciliation bridge nontransactional gateway/runtime operations. Secrets are not embedded in artifacts. Filesystem paths are derived from validated IDs, never user-controlled path fragments. Use atomic pointer updates for static production releases, retain previous release for rollback.
 
 ## Packaging
 

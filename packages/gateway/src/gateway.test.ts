@@ -606,6 +606,7 @@ describe("integrity", () => {
           lookups++;
           return artifacts.lookup(p, d);
         },
+        open: (descriptor, entry) => artifacts.open(descriptor, entry),
       },
       now: () => now,
     });
@@ -673,6 +674,7 @@ describe("descriptor cache bounds", () => {
       secret: SECRET,
       previews,
       artifacts: {
+        open: () => Promise.reject(new Error("a synthetic artifact has no files")),
         lookup: (_project, digest) => {
           calls.push(digest);
           return lookup(digest);

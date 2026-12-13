@@ -27,6 +27,8 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # `hash-password` reads the operator password from stdin without echo (use `docker run -it`) and prints
 # the argon2id string for MANYFORGE_OPERATOR_PASSWORD_HASH; it starts no server. `unlock` clears the OAuth
 # login lockout (`docker exec <container> /usr/local/bin/manyforge unlock`); it needs MANYFORGE_DATA_ROOT.
+# `migrate-blobs [--dry-run]` copies the local artifact store to the S3-compatible bucket (ADR 0011); it reads
+# the server's own MANYFORGE_S3_* environment, never deletes anything and is idempotent.
 RUN cat > /app/container-entry.ts <<'EOF'
 if (Bun.argv[2] === "healthcheck") {
   const configured = process.env.MANYFORGE_LISTEN_ADDRESS ?? "";
@@ -46,6 +48,8 @@ if (Bun.argv[2] === "healthcheck") {
   await import("./packages/server/src/hash-password-main.ts");
 } else if (Bun.argv[2] === "unlock") {
   await import("./packages/server/src/unlock-main.ts");
+} else if (Bun.argv[2] === "migrate-blobs") {
+  await import("./packages/server/src/migrate-blobs-main.ts");
 } else {
   await import("./packages/server/src/main.ts");
 }

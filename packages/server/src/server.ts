@@ -16,7 +16,8 @@
  */
 import { chmod, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { DEFAULT_ARTIFACT_LIMITS, openArtifactStore, type ArtifactLimits, type ArtifactStore } from "@manyforge/artifacts";
+import { DEFAULT_ARTIFACT_LIMITS, type AnyArtifactStore, type ArtifactLimits } from "@manyforge/artifacts";
+import { openConfiguredArtifactStore } from "./blob-store";
 import {
   AuthCapacityError,
   AuthInstanceManager,
@@ -86,7 +87,7 @@ export type CreateServerOptions = TuningOptions & {
     readonly hostLayout?: HostLayout;
   };
   readonly storage: Storage;
-  readonly artifacts: ArtifactStore;
+  readonly artifacts: AnyArtifactStore;
   /** ManyForge Auth, mounted at `/api/auth` on site and preview hosts. Without it those paths are 404. */
   readonly auth?: AuthRoutes;
   /** The management API's side of ManyForge Auth (enable, providers). Without it those routes answer `503 auth_unavailable`. */
@@ -487,7 +488,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   let uploadSweeper: ReturnType<typeof setInterval> | undefined;
   let shutdownUploads: (() => Promise<void>) | undefined;
   try {
-    const artifacts = await openArtifactStore({ root: storeRoot, limits });
+    const { store: artifacts } = await openConfiguredArtifactStore(config, storeRoot, limits);
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage);
     if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
     const stagingRoot = config.mcp === undefined ? undefined : join(config.dataRoot, "mcp-staging");

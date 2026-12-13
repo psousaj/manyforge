@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { isAbsolute, resolve } from "node:path";
+import { DEFAULT_ARTIFACT_LIMITS, DEFAULT_BLOB_CACHE_BYTES } from "@manyforge/artifacts";
 import { AUTH_ENV_NAMES, AuthConfigError, loadAuthConfig, type AuthConfig } from "@manyforge/auth-service";
 import { DATA_ENV_NAMES, readDataEnabled } from "@manyforge/data-service";
 import {
@@ -71,6 +72,61 @@ export type McpConfig = {
 
 export const MCP_ENV_NAMES = ["MANYFORGE_OPERATOR_PASSWORD_HASH", "MANYFORGE_MCP_ALLOWED_ORIGINS", "MANYFORGE_MCP_ALLOW_STATIC_TOKENS"] as const;
 
+
+/**
+ * Artifact blobs in S3-compatible object storage (`MANYFORGE_BLOB_STORE=s3`, ADR 0011). Absent means the
+ * filesystem store. The credentials live in private fields behind prototype getters, so they are not own
+ * properties at all: `JSON.stringify`, `Object.keys`, spreading and Bun's `inspect`/`console.log` of the
+ * config cannot show them (non-enumerable properties would not be enough: Bun's `inspect` prints those).
+ */
+export type S3BlobStoreConfig = {
+  readonly endpoint: string;
+  readonly bucket: string;
+  readonly region: string;
+  /** Upper bound in bytes of the local verified blob cache. */
+  readonly cacheBytes: number;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+};
+
+class S3BlobStoreSettings implements S3BlobStoreConfig {
+  readonly endpoint: string;
+  readonly bucket: string;
+  readonly region: string;
+  readonly cacheBytes: number;
+  readonly #accessKeyId: string;
+  readonly #secretAccessKey: string;
+  constructor(values: S3BlobStoreConfig) {
+    this.endpoint = values.endpoint;
+    this.bucket = values.bucket;
+    this.region = values.region;
+    this.cacheBytes = values.cacheBytes;
+    this.#accessKeyId = values.accessKeyId;
+    this.#secretAccessKey = values.secretAccessKey;
+    Object.freeze(this);
+  }
+  get accessKeyId(): string {
+    return this.#accessKeyId;
+  }
+  get secretAccessKey(): string {
+    return this.#secretAccessKey;
+  }
+}
+
+export const BLOB_ENV_NAMES = [
+  "MANYFORGE_BLOB_STORE",
+  "MANYFORGE_S3_ENDPOINT",
+  "MANYFORGE_S3_BUCKET",
+  "MANYFORGE_S3_REGION",
+  "MANYFORGE_S3_ACCESS_KEY_ID",
+  "MANYFORGE_S3_SECRET_ACCESS_KEY",
+  "MANYFORGE_BLOB_CACHE_BYTES",
+] as const;
+const S3_ENV_NAMES = BLOB_ENV_NAMES.filter((name) => name !== "MANYFORGE_BLOB_STORE");
+/** The cache must hold the largest admissible file; the ceiling only catches typos. */
+const MIN_BLOB_CACHE_BYTES = DEFAULT_ARTIFACT_LIMITS.maxFileBytes;
+const MAX_BLOB_CACHE_BYTES = 2 ** 40;
+
 export type ServerConfig = {
   readonly mode: ServerMode;
   /** Absolute, existing, operator-private directory holding the database and the artifact store. */
@@ -108,6 +164,8 @@ export type ServerConfig = {
   readonly dataEnabled?: true;
   /** TLS termination by Caddy; absent means plain HTTP on the listener only. */
   readonly tls?: TlsConfig;
+  /** Artifact blobs in S3-compatible object storage; absent means the filesystem store (the default). */
+  readonly blobStore?: S3BlobStoreConfig;
 };
 
 export class ConfigError extends Error {
@@ -138,6 +196,8 @@ const KNOWN = new Set([
   ...TLS_ENV_NAMES,
   // Owned and validated here (`readMcp`).
   ...MCP_ENV_NAMES,
+  // Owned and validated here (`readBlobStore`).
+  ...BLOB_ENV_NAMES,
 ]);
 
 const ACME_EMAIL = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
@@ -276,6 +336,122 @@ function readMcp(env: Readonly<Record<string, string | undefined>>, problems: st
   const config = { allowedOrigins: Object.freeze(origins), allowStaticTokens } as { allowedOrigins: readonly string[]; allowStaticTokens: boolean };
   Object.defineProperty(config, "operatorPasswordHash", { value: hash, enumerable: false });
   return Object.freeze(config) as McpConfig;
+}
+
+
+const S3_BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const S3_REGION = /^[a-z0-9-]{1,32}$/;
+const S3_ACCESS_KEY_ID = /^[A-Za-z0-9_.-]{8,128}$/;
+const S3_SECRET = /^[\x21-\x7e]{8,256}$/;
+
+/**
+ * Parses the artifact blob store settings. Values are never echoed in problems, and a secret is
+ * never validated by quoting it back.
+ */
+function readBlobStore(env: Readonly<Record<string, string | undefined>>, problems: string[]): S3BlobStoreConfig | undefined {
+  const isSet = (name: string) => env[name] !== undefined && env[name] !== "";
+  const kindText = isSet("MANYFORGE_BLOB_STORE") ? env.MANYFORGE_BLOB_STORE : "fs";
+  if (kindText !== "fs" && kindText !== "s3") {
+    problems.push('MANYFORGE_BLOB_STORE must be "fs" (the default) or "s3"');
+    return undefined;
+  }
+  if (kindText === "fs") {
+    for (const name of S3_ENV_NAMES) {
+      if (isSet(name)) problems.push(`${name} requires MANYFORGE_BLOB_STORE=s3`);
+    }
+    return undefined;
+  }
+  const before = problems.length;
+  const need = (name: string): string | undefined => {
+    if (isSet(name)) return env[name];
+    problems.push(`${name} is required when MANYFORGE_BLOB_STORE=s3`);
+    return undefined;
+  };
+
+  let endpoint: string | undefined;
+  const endpointText = need("MANYFORGE_S3_ENDPOINT");
+  if (endpointText !== undefined) {
+    let url: URL | undefined;
+    try {
+      url = new URL(endpointText);
+    } catch {
+      url = undefined;
+    }
+    const secure = url?.protocol === "https:" || (url?.protocol === "http:" && isLoopbackOriginHost(url.hostname));
+    // `origin` drops credentials, path, query and fragment; requiring equality refuses all of them, so a
+    // secret pasted into the URL is refused rather than kept.
+    if (url === undefined || !secure || (endpointText !== url.origin && endpointText !== `${url.origin}/`)) {
+      problems.push("MANYFORGE_S3_ENDPOINT must be an origin such as https://<account>.r2.cloudflarestorage.com (https; http only for loopback; no credentials or path)");
+    } else endpoint = url.origin;
+  }
+
+  const bucketText = need("MANYFORGE_S3_BUCKET");
+  let bucket: string | undefined;
+  if (bucketText !== undefined) {
+    if (!S3_BUCKET.test(bucketText) || bucketText.includes("..")) {
+      problems.push("MANYFORGE_S3_BUCKET must be a bucket name (3-63 characters of a-z, 0-9, \".\" and \"-\")");
+    } else bucket = bucketText;
+  }
+
+  let region = "auto";
+  if (isSet("MANYFORGE_S3_REGION")) {
+    if (!S3_REGION.test(env.MANYFORGE_S3_REGION as string)) problems.push('MANYFORGE_S3_REGION must be a region name such as "auto" (a-z, 0-9, "-")');
+    else region = env.MANYFORGE_S3_REGION as string;
+  }
+
+  const keyText = need("MANYFORGE_S3_ACCESS_KEY_ID");
+  let accessKeyId: string | undefined;
+  if (keyText !== undefined) {
+    if (!S3_ACCESS_KEY_ID.test(keyText)) problems.push("MANYFORGE_S3_ACCESS_KEY_ID is not a valid access key id (8-128 characters of A-Z, a-z, 0-9, \"_\", \".\", \"-\")");
+    else accessKeyId = keyText;
+  }
+  const secretText = need("MANYFORGE_S3_SECRET_ACCESS_KEY");
+  let secretAccessKey: string | undefined;
+  if (secretText !== undefined) {
+    if (!S3_SECRET.test(secretText)) problems.push("MANYFORGE_S3_SECRET_ACCESS_KEY is not a valid secret access key (8-256 printable characters, no spaces)");
+    else secretAccessKey = secretText;
+  }
+
+  let cacheBytes = DEFAULT_BLOB_CACHE_BYTES;
+  if (isSet("MANYFORGE_BLOB_CACHE_BYTES")) {
+    const text = env.MANYFORGE_BLOB_CACHE_BYTES as string;
+    const value = /^[0-9]{1,15}$/.test(text) ? Number(text) : NaN;
+    if (!(value >= MIN_BLOB_CACHE_BYTES && value <= MAX_BLOB_CACHE_BYTES)) {
+      problems.push(
+        `MANYFORGE_BLOB_CACHE_BYTES must be an integer number of bytes from ${MIN_BLOB_CACHE_BYTES} (the largest file) to ${MAX_BLOB_CACHE_BYTES}`,
+      );
+    } else cacheBytes = value;
+  }
+
+  if (
+    problems.length > before ||
+    endpoint === undefined ||
+    bucket === undefined ||
+    accessKeyId === undefined ||
+    secretAccessKey === undefined
+  ) {
+    return undefined;
+  }
+  return new S3BlobStoreSettings({ endpoint, bucket, region, cacheBytes, accessKeyId, secretAccessKey });
+}
+
+/**
+ * What `migrate-blobs` needs and nothing more: the data root and the S3 settings (validated exactly like
+ * the server's, `MANYFORGE_BLOB_STORE` being implied). It does not require the host names or the preview
+ * secret, so a one-off container can run it with a short env file. Values are never echoed.
+ */
+export function loadBlobMigrationConfig(env: Readonly<Record<string, string | undefined>>): {
+  readonly dataRoot: string;
+  readonly blobStore: S3BlobStoreConfig;
+} {
+  const problems: string[] = [];
+  const dataRoot = env.MANYFORGE_DATA_ROOT;
+  if (dataRoot === undefined || dataRoot === "") problems.push("MANYFORGE_DATA_ROOT is required");
+  else if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot) problems.push("MANYFORGE_DATA_ROOT must be a normalized absolute path");
+  if (env.MANYFORGE_BLOB_STORE === "fs") problems.push('MANYFORGE_BLOB_STORE is "fs"; migrate-blobs copies to the bucket and needs "s3" or the variable unset');
+  const blobStore = readBlobStore({ ...env, MANYFORGE_BLOB_STORE: "s3" }, problems);
+  if (problems.length > 0 || dataRoot === undefined || blobStore === undefined) throw new ConfigError(problems);
+  return { dataRoot, blobStore };
 }
 
 /**
@@ -422,6 +598,8 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     );
   }
 
+  const blobStore = readBlobStore(env, problems);
+
   const tls = readTls(env, problems);
   if (tls !== undefined) {
     // Caddy is the only client of the listener; it must not be reachable from anywhere else. Only
@@ -475,5 +653,6 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     ...(mcp !== undefined ? { mcp } : {}),
     ...(data.enabled ? { dataEnabled: true as const } : {}),
     ...(tls !== undefined ? { tls } : {}),
+    ...(blobStore !== undefined ? { blobStore } : {}),
   };
 }

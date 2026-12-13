@@ -1,7 +1,16 @@
 import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openArtifactStore, type ArtifactLimits, type ArtifactStore } from "@manyforge/artifacts";
+import {
+  S3BlobBackend,
+  openArtifactStore,
+  openObjectArtifactStore,
+  type AnyArtifactStore,
+  type ArtifactLimits,
+  type ArtifactStore,
+  type ObjectArtifactStore,
+} from "@manyforge/artifacts";
+import { startFakeS3, type FakeS3 } from "@manyforge/artifacts/test-support";
 import { projectSiteLabel, type HostLayout } from "@manyforge/gateway";
 import { createAuthCrypto, type ProvisionError, type ProvisionResult } from "@manyforge/auth-service";
 import { ProjectAuthStore, openStorage, type Storage } from "@manyforge/storage";
@@ -162,12 +171,12 @@ export function fakeAuthAdmin(storage: Storage, options: { provisionTimeoutMs?: 
   return fake;
 }
 
-export type Env = {
+export type EnvOf<A extends AnyArtifactStore> = {
   readonly server: Server;
   /** Present when `setup` was given `authAdmin`. */
   readonly auth?: FakeAuth;
   readonly storage: Storage;
-  readonly artifacts: ArtifactStore;
+  readonly artifacts: A;
   readonly workDir: string;
   readonly storeRoot: string;
   /** `<workDir>/mcp-staging`, where remote uploads are staged. */
@@ -177,9 +186,9 @@ export type Env = {
   readonly adminToken: string;
   cleanup(): Promise<void>;
 };
+export type Env = EnvOf<ArtifactStore>;
 
-export async function setup(
-  tuning: TuningOptions & {
+type SetupTuning = TuningOptions & {
     readonly authAdmin?: (storage: Storage) => FakeAuth;
     readonly mode?: ServerMode;
     /** `flat`: one shared base domain (`FLAT_BASE`), management at `FLAT_MGMT`. Default: nested. */
@@ -190,8 +199,54 @@ export async function setup(
     readonly trustedProxies?: readonly string[];
     readonly observePeer?: (address: string) => void;
     readonly uploadTuning?: NonNullable<CreateServerOptions["uploadTuning"]>;
-  } = {},
-): Promise<Env> {
+};
+
+export const setup = (tuning: SetupTuning = {}): Promise<Env> =>
+  buildEnv(tuning, (storeRoot, limits) => openArtifactStore({ root: storeRoot, limits }));
+
+export const S3_TEST_CREDENTIALS = { accessKeyId: "AKIATESTKEYID123456", secretAccessKey: "s3cr3t-s3cr3t-s3cr3t-value" } as const;
+
+/**
+ * The same server over the object-storage artifact store, talking to an in-process fake S3 (tests only;
+ * see `@manyforge/artifacts/test-support`). `fake` is exposed for tampering and fault injection.
+ */
+export async function setupObjectStore(
+  tuning: SetupTuning & { readonly cacheBytes?: number; readonly readTimeoutMs?: (size: number) => number } = {},
+): Promise<EnvOf<ObjectArtifactStore> & { readonly fake: FakeS3; readonly integrity: Array<{ key: string; reason: string }> }> {
+  const fake = startFakeS3({ bucket: "artifacts", ...S3_TEST_CREDENTIALS });
+  const integrity: Array<{ key: string; reason: string }> = [];
+  const { cacheBytes, readTimeoutMs, ...rest } = tuning;
+  const env = await buildEnv(rest, (storeRoot, limits) =>
+    openObjectArtifactStore({
+      root: storeRoot,
+      limits,
+      backend: new S3BlobBackend({
+        endpoint: fake.endpoint,
+        bucket: fake.bucket,
+        region: "auto",
+        ...S3_TEST_CREDENTIALS,
+        retries: 0,
+      }),
+      ...(cacheBytes !== undefined ? { cacheBytes } : {}),
+      ...(readTimeoutMs !== undefined ? { readTimeoutMs } : {}),
+      onIntegrityFailure: (failure) => integrity.push(failure),
+    }),
+  );
+  return {
+    ...env,
+    fake,
+    integrity,
+    cleanup: async () => {
+      await env.cleanup();
+      await fake.stop();
+    },
+  };
+}
+
+async function buildEnv<A extends AnyArtifactStore>(
+  tuning: SetupTuning,
+  makeStore: (storeRoot: string, limits: ArtifactLimits) => Promise<A>,
+): Promise<EnvOf<A>> {
   const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", ...serverTuning } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
@@ -203,7 +258,7 @@ export async function setup(
     maxFileBytes: 50_000,
     maxPathBytes: 200,
   };
-  const artifacts = await openArtifactStore({ root: storeRoot, limits });
+  const artifacts = await makeStore(storeRoot, limits);
   const storage = openStorage(":memory:");
   const clock = { now: NOW };
   const internalErrors: unknown[] = [];
@@ -291,7 +346,7 @@ export function uploadInit(upload: { body: Uint8Array; contentLength: number }, 
 
 export const siteHost = (projectId: string) => `${projectSiteLabel(projectId)}.${SITE_BASE}`;
 
-export async function createProject(env: Env): Promise<{ id: string; token: string }> {
+export async function createProject(env: Pick<Env, "server" | "adminToken">): Promise<{ id: string; token: string }> {
   const created = await api(env.server, "/v1/projects", env.adminToken, "POST");
   if (created.status !== 201) throw new Error(`create project failed: ${created.text}`);
   return { id: created.json.id, token: created.json.token };

@@ -21,12 +21,12 @@
  *   artifact that reuses a `_astro/` name with different bytes would be cached stale by clients.
  * - No TLS, listener or Caddy here. Range requests are not implemented.
  */
-import type { ArtifactStore } from "@manyforge/artifacts";
+import type { AnyArtifactStore } from "@manyforge/artifacts";
 import type { ReleaseStore } from "@manyforge/storage";
 import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
 import { assertFlatLayout, assertSiteDomainSeparate, normalizeBaseDomain, parseSiteHost, type HostLayout } from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
-import { bare, createDescriptorCache, serveArtifactPath, type ServePolicy } from "./serve";
+import { bare, createDescriptorCache, loadOr503, serveArtifactPath, type ServePolicy } from "./serve";
 
 export type ProductionGatewayOptions = {
   /** e.g. `sites.example.com`; projects are served at `<projectSiteLabel>.sites.example.com`. */
@@ -38,7 +38,7 @@ export type ProductionGatewayOptions = {
    */
   readonly layout?: HostLayout;
   readonly releases: Pick<ReleaseStore, "current">;
-  readonly artifacts: Pick<ArtifactStore, "lookup">;
+  readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
   /**
    * Host of the management interface, if the operator wants it checked. Nested layout:
    * construction throws if it equals the site base domain, sits under it, or is an ancestor of it.
@@ -110,7 +110,8 @@ export function createProductionGateway(options: ProductionGatewayOptions): Prod
     const path = parseServePath(target.rawPath);
     if (!path) return bare(400);
 
-    const loaded = await load(release.projectId, release.digest);
+    const loaded = await loadOr503(load, release.projectId, release.digest);
+    if (loaded instanceof Response) return loaded;
     if (!loaded) return bare(404);
     return serveArtifactPath(loaded, path, request, PRODUCTION_POLICY);
   }

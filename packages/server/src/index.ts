@@ -2,11 +2,13 @@ export { ApiError } from "./errors";
 export {
   ConfigError,
   DEFAULT_LISTEN_ADDRESS,
+  BLOB_ENV_NAMES,
   loadConfig,
   MCP_ENV_NAMES,
   STATIC_MODE,
   TLS_ENV_NAMES,
   type McpConfig,
+  type S3BlobStoreConfig,
   type ServerConfig,
   type TlsConfig,
 } from "./config";

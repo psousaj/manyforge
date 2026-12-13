@@ -3,8 +3,7 @@
  * per-file integrity checks and the bounded descriptor cache. Each gateway supplies only its own
  * host parsing, access control and `ServePolicy` (cache and robots headers).
  */
-import { lstat } from "node:fs/promises";
-import type { ArtifactDescriptor, ArtifactEntry, ArtifactStore } from "@manyforge/artifacts";
+import { ArtifactStoreError, type AnyArtifactStore, type ArtifactDescriptor, type ArtifactEntry, type ArtifactFile } from "@manyforge/artifacts";
 import { resolveEntry, type ServePath } from "./path";
 
 /** The descriptor cache holds at most this many artifacts and this many manifest entries in total. */
@@ -14,6 +13,8 @@ export const CACHE_MAX_ENTRIES = 20_000;
 export type LoadedArtifact = {
   readonly descriptor: ArtifactDescriptor;
   readonly entries: ReadonlyMap<string, ArtifactEntry>;
+  /** Opens one manifest entry of this artifact in the store that produced the descriptor. */
+  readonly open: (entry: ArtifactEntry) => Promise<ArtifactFile>;
   /** Drops this exact cache slot, and only if it is still the one cached for its key. */
   readonly evict: () => void;
 };
@@ -84,7 +85,7 @@ export type DescriptorCache = {
 };
 
 /** Per-gateway cache of verified descriptors keyed by (projectId, digest); misses are never cached. */
-export function createDescriptorCache(artifacts: Pick<ArtifactStore, "lookup">): DescriptorCache {
+export function createDescriptorCache(artifacts: Pick<AnyArtifactStore, "lookup" | "open">): DescriptorCache {
   const cache = new Map<string, Slot>();
 
   function evictIfCurrent(key: string, slot: Slot): void {
@@ -117,6 +118,7 @@ export function createDescriptorCache(artifacts: Pick<ArtifactStore, "lookup">):
         return {
           descriptor,
           entries: new Map(descriptor.manifest.entries.map((entry) => [entry.path, entry])),
+          open: (entry) => artifacts.open(descriptor, entry),
           evict: () => evictIfCurrent(key, slot),
         };
       },
@@ -133,6 +135,40 @@ export function createDescriptorCache(artifacts: Pick<ArtifactStore, "lookup">):
   return { load };
 }
 
+/**
+ * Object storage that cannot be reached, or whose object failed verification, is a 503 (retry later,
+ * or an operator must look): the bytes are never served. `undefined` for any other error, which the
+ * caller treats as an internal failure.
+ */
+export function storageFailureResponse(error: unknown): Response | undefined {
+  if (error instanceof ArtifactStoreError && error.code === "blob-unavailable") return bare(503, { "Retry-After": "5" });
+  if (error instanceof ArtifactStoreError && error.code === "blob-corrupt") return bare(503);
+  return undefined;
+}
+
+/** A broken local store drops the cache slot and answers 500. */
+function storeFailure(loaded: LoadedArtifact, error: unknown): Response {
+  const unavailable = storageFailureResponse(error);
+  if (unavailable !== undefined) return unavailable;
+  loaded.evict();
+  return bare(500);
+}
+
+/** `load`, with a storage outage or integrity failure turned into its 503 instead of an internal error. */
+export async function loadOr503(
+  load: DescriptorCache["load"],
+  projectId: string,
+  digest: string,
+): Promise<LoadedArtifact | undefined | Response> {
+  try {
+    return await load(projectId, digest);
+  } catch (error) {
+    const response = storageFailureResponse(error);
+    if (response !== undefined) return response;
+    throw error;
+  }
+}
+
 async function serveEntry(
   loaded: LoadedArtifact,
   entry: ArtifactEntry,
@@ -140,12 +176,11 @@ async function serveEntry(
   request: Request,
   policy: ServePolicy,
 ): Promise<Response> {
-  const { descriptor } = loaded;
-  const file = `${descriptor.serveDirectory}/${entry.path}`;
-  const stat = await lstat(file).catch(() => undefined);
-  if (!stat?.isFile() || stat.size !== entry.size) {
-    loaded.evict();
-    return bare(500);
+  let file: ArtifactFile;
+  try {
+    file = await loaded.open(entry);
+  } catch (error) {
+    return storeFailure(loaded, error);
   }
   const etag = `"${entry.sha256}"`;
   const headers: Record<string, string> = {
@@ -168,7 +203,13 @@ async function serveEntry(
   if (request.method === "HEAD") {
     return new Response(null, { status, headers: { ...headers, "Content-Length": String(entry.size) } });
   }
-  return new Response(Bun.file(file), { status, headers });
+  let body: Blob;
+  try {
+    body = await file.body();
+  } catch (error) {
+    return storeFailure(loaded, error);
+  }
+  return new Response(body, { status, headers });
 }
 
 /**

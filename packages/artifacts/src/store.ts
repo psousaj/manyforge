@@ -39,243 +39,45 @@
  * later) and only gate new uploads; they never make an already stored artifact unreadable.
  * Admission limits may not exceed the persisted bounds, or the store refuses to open.
  */
-import { createHash, randomUUID } from "node:crypto";
-import { constants as fsc, type Stats } from "node:fs";
-import { lstat, mkdir, open, readFile, realpath, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { ArtifactManifestError, parseArtifactManifest, type ArtifactLimits, type ArtifactManifest } from "./manifest";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { validateArtifactPath, parseArtifactManifest, type ArtifactEntry, type ArtifactLimits, type ArtifactManifest } from "./manifest";
+import {
+  ArtifactStoreError,
+  DIR_MODE,
+  FILE_MODE,
+  MANIFEST_FILE,
+  PERSISTED_LIMITS,
+  PERSISTED_MAX_MANIFEST_BYTES,
+  assertPathFits,
+  ensurePrivateDirectory,
+  errnoCode,
+  fail,
+  longestEntryPath,
+  lstatOrUndefined,
+  parseStoredManifest,
+  requireManifestEntry,
+  serializeManifest,
+  stageFile,
+  validateDigest,
+  validateLimits,
+  validateProjectId,
+  validateRoot,
+} from "./store-common";
+import type {
+  ArtifactCommitResult,
+  ArtifactDescriptor,
+  ArtifactFile,
+  ArtifactStore,
+  FilesystemArtifactDescriptor,
+} from "./types";
 
-export type ArtifactStoreErrorCode =
-  | "invalid-root"
-  | "invalid-project-id"
-  | "invalid-digest"
-  | "invalid-input"
-  | "invalid-chunk"
-  | "missing-file"
-  | "duplicate-file"
-  | "unexpected-file"
-  | "size-mismatch"
-  | "digest-mismatch"
-  | "corrupt-store"
-  | "path-too-long"
-  | "cleanup-failed";
+export { ArtifactStoreError } from "./store-common";
+export type { ArtifactStoreErrorCode, ArtifactFileInput } from "./store-common";
+export type { ArtifactCommitResult, ArtifactDescriptor, ArtifactFile, ArtifactStore, FilesystemArtifactDescriptor } from "./types";
 
-/**
- * Messages never echo untrusted values. For `cleanup-failed`, `cleanupError` is the
- * filesystem error from removing staging, and `cause` is the original ingestion error when
- * the commit had already failed, otherwise the cleanup error itself.
- */
-export class ArtifactStoreError extends Error {
-  readonly code: ArtifactStoreErrorCode;
-  readonly cleanupError?: unknown;
-  constructor(code: ArtifactStoreErrorCode, message: string, options?: { cause: unknown; cleanupError?: unknown }) {
-    super(message, options ? { cause: options.cause } : undefined);
-    this.name = "ArtifactStoreError";
-    this.code = code;
-    if (options && "cleanupError" in options) this.cleanupError = options.cleanupError;
-  }
-}
-
-function fail(code: ArtifactStoreErrorCode, message: string): never {
-  throw new ArtifactStoreError(code, message);
-}
-
-export interface ArtifactFileInput {
-  /** Manifest path of the file; must match a manifest entry exactly. */
-  readonly path: string;
-  /** Raw file bytes. Non-empty `Uint8Array` chunks only. */
-  readonly chunks: Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
-}
-
-/** Minimal read-only view of a stored artifact. */
-export interface ArtifactDescriptor {
-  readonly projectId: string;
-  readonly digest: string;
-  readonly manifest: ArtifactManifest;
-  /** Absolute directory holding the files named by `manifest.entries`. */
-  readonly serveDirectory: string;
-}
-
-export interface ArtifactCommitResult {
-  /** False when the identical artifact was already stored (nothing was overwritten). */
-  readonly created: boolean;
-  readonly artifact: ArtifactDescriptor;
-}
-
-export interface ArtifactStore {
-  /**
-   * Validates `manifest`, streams every file into private staging while enforcing declared
-   * sizes and hashes, then publishes the whole artifact atomically. All input is always
-   * verified, even when the artifact already exists. This call's staging directory is removed on
-   * every path; if that fails, rejects with `cleanup-failed` instead of reporting success.
-   */
-  commit(args: {
-    readonly projectId: string;
-    readonly manifest: unknown;
-    readonly files: Iterable<ArtifactFileInput> | AsyncIterable<ArtifactFileInput>;
-    readonly signal?: AbortSignal;
-  }): Promise<ArtifactCommitResult>;
-  /** Returns the stored artifact or `undefined`; throws `corrupt-store` on inconsistency. */
-  lookup(projectId: string, digest: string): Promise<ArtifactDescriptor | undefined>;
-}
-
-const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const SHA256_HEX = /^[0-9a-f]{64}$/;
-const MANIFEST_FILE = "manifest.json";
 const SERVE_DIR = "serve";
-const DIR_MODE = 0o700;
-const FILE_MODE = 0o600;
-/** Linux PATH_MAX counts the terminating NUL. */
-const PATH_MAX = 4096;
-
-/**
- * Persisted-format bounds: the hard limits for what a stored `manifest.json` may contain.
- * Deliberately fixed and separate from admission limits, so reopening the store with
- * stricter quotas can never make a retained artifact unreadable.
- */
-const PERSISTED_LIMITS: ArtifactLimits = Object.freeze({
-  maxEntries: 10_000,
-  maxPathBytes: 1024,
-  maxFileBytes: Number.MAX_SAFE_INTEGER,
-  maxTotalBytes: Number.MAX_SAFE_INTEGER,
-});
-// Canonical JSON written by this store: a path doubles at worst (`"` escapes), plus fixed
-// per-entry overhead (keys, 64-hex digest, size digits, punctuation) of under 160 bytes.
-const PERSISTED_MAX_MANIFEST_BYTES = PERSISTED_LIMITS.maxEntries * (PERSISTED_LIMITS.maxPathBytes * 2 + 160) + 64;
-
-// Intrinsic %TypedArray%.prototype accessors so chunks cannot lie about type or length.
-const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
-const intrinsicByteLength = Object.getOwnPropertyDescriptor(TypedArrayProto, "byteLength")?.get as (
-  this: unknown,
-) => number;
-const intrinsicTag = Object.getOwnPropertyDescriptor(TypedArrayProto, Symbol.toStringTag)?.get as (
-  this: unknown,
-) => string | undefined;
-
-function errnoCode(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null ? (error as { code?: string }).code : undefined;
-}
-
-/** `undefined` for ENOENT; ENOTDIR (a path component is not a directory) is `onNotDir`. */
-async function lstatOrUndefined(path: string, onNotDir?: () => never): Promise<Stats | undefined> {
-  try {
-    return await lstat(path);
-  } catch (error) {
-    const code = errnoCode(error);
-    if (code === "ENOENT") return undefined;
-    if (code === "ENOTDIR" && onNotDir) onNotDir();
-    throw error;
-  }
-}
-
-function assertPathFits(path: string): void {
-  if (Buffer.byteLength(path, "utf8") + 1 > PATH_MAX) {
-    fail("path-too-long", "absolute path exceeds the platform path limit");
-  }
-}
-
-function longestEntryPath(manifest: ArtifactManifest): string {
-  let longest = "";
-  let longestBytes = -1;
-  for (const entry of manifest.entries) {
-    const bytes = Buffer.byteLength(entry.path, "utf8");
-    if (bytes > longestBytes) {
-      longest = entry.path;
-      longestBytes = bytes;
-    }
-  }
-  return longest;
-}
-
-async function ensurePrivateDirectory(path: string, onNotDirectory: () => never): Promise<void> {
-  try {
-    await mkdir(path, { mode: DIR_MODE });
-  } catch (error) {
-    if (errnoCode(error) !== "EEXIST") throw error;
-  }
-  const stat = await lstat(path);
-  if (!stat.isDirectory()) onNotDirectory();
-}
-
-async function validateRoot(root: string): Promise<void> {
-  if (typeof root !== "string" || !isAbsolute(root) || resolve(root) !== root) {
-    fail("invalid-root", "root must be a normalized absolute path");
-  }
-  const stat = await lstatOrUndefined(root, () => fail("invalid-root", "root must be an existing directory"));
-  if (!stat || !stat.isDirectory()) fail("invalid-root", "root must be an existing directory, not a link");
-  if ((await realpath(root)) !== root) fail("invalid-root", "root path must not traverse symlinks");
-  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
-    fail("invalid-root", "root must be owned by the current user");
-  }
-  if ((stat.mode & 0o022) !== 0) fail("invalid-root", "root must not be group or world writable");
-}
-
-function validateProjectId(projectId: unknown): string {
-  if (typeof projectId !== "string" || !PROJECT_ID.test(projectId)) {
-    fail("invalid-project-id", "project id is not a valid identifier");
-  }
-  return projectId;
-}
-
-function validateDigest(digest: unknown): string {
-  if (typeof digest !== "string" || !SHA256_HEX.test(digest)) {
-    fail("invalid-digest", "digest must be 64 lowercase hex characters");
-  }
-  return digest;
-}
-
-async function writeAll(handle: FileHandle, bytes: Uint8Array): Promise<void> {
-  let offset = 0;
-  while (offset < bytes.length) {
-    const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset);
-    if (bytesWritten <= 0) throw new Error("file write made no progress");
-    offset += bytesWritten;
-  }
-}
-
-async function writeEntry(
-  serveDirectory: string,
-  entry: ArtifactManifest["entries"][number],
-  chunks: ArtifactFileInput["chunks"],
-  signal: AbortSignal | undefined,
-): Promise<void> {
-  if (
-    typeof chunks !== "object" ||
-    chunks === null ||
-    (typeof (chunks as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] !== "function" &&
-      typeof (chunks as Iterable<Uint8Array>)[Symbol.iterator] !== "function")
-  ) {
-    fail("invalid-input", "file input must provide a chunk iterable");
-  }
-  const target = join(serveDirectory, entry.path);
-  await mkdir(dirname(target), { recursive: true, mode: DIR_MODE });
-  // O_EXCL|O_NOFOLLOW: never reuse or follow anything that already exists at the target.
-  const handle = await open(target, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, FILE_MODE);
-  try {
-    const hash = createHash("sha256");
-    let received = 0;
-    for await (const chunk of chunks) {
-      signal?.throwIfAborted();
-      if (intrinsicTag.call(chunk) !== "Uint8Array") fail("invalid-chunk", "chunk is not a Uint8Array");
-      const length = intrinsicByteLength.call(chunk);
-      if (length === 0) fail("invalid-chunk", "empty chunks are not accepted");
-      // Bound check happens before any excess byte is copied or written.
-      if (length > entry.size - received) fail("size-mismatch", "file is larger than declared");
-      // Private copy: the producer may mutate its buffer after yielding, so hash and
-      // write exactly the same snapshot.
-      const copy = new Uint8Array(length);
-      copy.set(chunk);
-      hash.update(copy);
-      await writeAll(handle, copy);
-      received += length;
-    }
-    if (received !== entry.size) fail("size-mismatch", "file is smaller than declared");
-    if (hash.digest("hex") !== entry.sha256) fail("digest-mismatch", "file content does not match its digest");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
 
 export async function openArtifactStore(options: {
   readonly root: string;
@@ -283,21 +85,7 @@ export async function openArtifactStore(options: {
   readonly limits: ArtifactLimits;
 }): Promise<ArtifactStore> {
   const { root, limits } = options;
-  // Fail fast on bad limits before touching disk.
-  const positive = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
-  if (
-    typeof limits !== "object" ||
-    limits === null ||
-    !positive(limits.maxEntries) ||
-    !positive(limits.maxTotalBytes) ||
-    !positive(limits.maxFileBytes) ||
-    !positive(limits.maxPathBytes)
-  ) {
-    throw new TypeError("limits must be positive safe integers");
-  }
-  if (limits.maxEntries > PERSISTED_LIMITS.maxEntries || limits.maxPathBytes > PERSISTED_LIMITS.maxPathBytes) {
-    throw new TypeError("limits exceed the persisted artifact format bounds");
-  }
+  validateLimits(limits);
   await validateRoot(root);
   const artifactsDirectory = join(root, "artifacts");
   const stagingRoot = join(root, ".staging");
@@ -321,21 +109,10 @@ export async function openArtifactStore(options: {
       if (errnoCode(error) === "ENOTDIR") corrupt("stored manifest is invalid");
       throw error;
     }
-    let manifest: ArtifactManifest;
-    try {
-      // Persisted bounds, not admission limits (see PERSISTED_LIMITS).
-      manifest = parseArtifactManifest(JSON.parse(text), PERSISTED_LIMITS);
-    } catch (error) {
-      if (error instanceof SyntaxError || error instanceof ArtifactManifestError) {
-        corrupt("stored manifest is invalid");
-      }
-      throw error;
-    }
-    if (manifest.digest !== digest) corrupt("stored manifest does not match its digest");
-    return manifest;
+    return parseStoredManifest(text, digest);
   }
 
-  async function lookup(projectIdInput: string, digestInput: string): Promise<ArtifactDescriptor | undefined> {
+  async function lookup(projectIdInput: string, digestInput: string): Promise<FilesystemArtifactDescriptor | undefined> {
     const projectId = validateProjectId(projectIdInput);
     const digest = validateDigest(digestInput);
     const projectDirectory = join(artifactsDirectory, projectId);
@@ -394,12 +171,14 @@ export async function openArtifactStore(options: {
         if (!entry) fail("unexpected-file", "file is not part of the manifest");
         if (seen.has(entry.path)) fail("duplicate-file", "file was supplied more than once");
         seen.add(entry.path);
-        await writeEntry(serveDirectory, entry, chunks, signal);
+        const target = join(serveDirectory, entry.path);
+        await mkdir(dirname(target), { recursive: true, mode: DIR_MODE });
+        await stageFile({ target, entry, chunks, signal });
       }
       if (seen.size !== manifest.entries.length) fail("missing-file", "manifest files were not all supplied");
       await writeFile(
         join(stagingDirectory, MANIFEST_FILE),
-        JSON.stringify({ version: manifest.version, entries: manifest.entries }),
+        serializeManifest(manifest),
         { flag: "wx", mode: FILE_MODE },
       );
 
@@ -432,7 +211,7 @@ export async function openArtifactStore(options: {
       } else {
         const existing = await lookup(projectId, manifest.digest);
         if (!existing) corrupt("artifact vanished during commit");
-        result = { created: false, artifact: existing as ArtifactDescriptor };
+        result = { created: false, artifact: existing as FilesystemArtifactDescriptor };
       }
     } catch (error) {
       failure = { error };
@@ -453,5 +232,21 @@ export async function openArtifactStore(options: {
     return result as ArtifactCommitResult;
   }
 
-  return { commit, lookup };
+  /**
+   * The path is rebuilt from the validated project id, the digest and a manifest entry, never taken from
+   * the descriptor. The same checks `lookup` ran (a regular file of the declared size) run again, so a
+   * file altered after the descriptor was cached still fails closed.
+   */
+  async function open(descriptor: ArtifactDescriptor, entryInput: ArtifactEntry): Promise<ArtifactFile> {
+    const projectId = validateProjectId(descriptor.projectId);
+    const digest = validateDigest(descriptor.digest);
+    const entry = requireManifestEntry(descriptor.manifest, entryInput);
+    validateArtifactPath(entry.path, PERSISTED_LIMITS);
+    const file = join(artifactsDirectory, projectId, digest, SERVE_DIR, entry.path);
+    const stat = await lstatOrUndefined(file, () => corrupt("stored file path is not a directory chain"));
+    if (!stat?.isFile() || stat.size !== entry.size) corrupt("stored file is missing or altered");
+    return { body: async () => Bun.file(file) };
+  }
+
+  return { commit, lookup, open };
 }

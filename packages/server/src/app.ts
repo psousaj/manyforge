@@ -24,7 +24,7 @@ import {
   ArtifactStoreError,
   parseArtifactManifest,
   type ArtifactLimits,
-  type ArtifactStore,
+  type AnyArtifactStore,
 } from "@manyforge/artifacts";
 import {
   providerSecretColumn,
@@ -100,7 +100,7 @@ export type ManagementDeps = {
   readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken">;
   readonly previews: Pick<PreviewStore, "create" | "deleteForProject">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
-  readonly artifacts: Pick<ArtifactStore, "commit" | "lookup">;
+  readonly artifacts: Pick<AnyArtifactStore, "commit" | "lookup">;
   /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
   readonly unlockLogin: () => void;
   /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
@@ -502,6 +502,17 @@ export function createManagementApp(deps: ManagementDeps) {
   return new Elysia()
     .onError(({ code, error }) => {
       if (error instanceof ApiError) return errorResponse(error);
+      if (error instanceof ArtifactStoreError && (error.code === "blob-unavailable" || error.code === "blob-corrupt" || error.code === "blob-conflict")) {
+        // Object storage (ADR 0011) could not be used or an object failed verification: the request
+        // can be retried, nothing was half-done (the manifest is written last). The message is fixed;
+        // the error itself carries no endpoint, key or credential.
+        if (error.code !== "blob-unavailable") deps.onInternalError(error);
+        return errorResponse(
+          new ApiError(503, "storage_unavailable", "artifact storage is unavailable or failed verification; retry later", {
+            headers: { "Retry-After": "10" },
+          }),
+        );
+      }
       if (code === "NOT_FOUND") return errorResponse(new ApiError(404, "not_found", "no such route"));
       if (code === "PARSE" || code === "VALIDATION" || code === "INVALID_COOKIE_SIGNATURE") {
         return errorResponse(new ApiError(400, "invalid_request", "the request is malformed"));

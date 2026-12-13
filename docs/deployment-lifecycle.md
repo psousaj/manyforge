@@ -65,6 +65,8 @@ Malformed arguments (bad duration, token or reason) and an invalid clock reading
 
 ## Artifact store
 
+Two backends implement the same contract (`commit`, `lookup`, `open`): the filesystem store described here (the default) and an S3-compatible object store ([ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md), `openObjectArtifactStore`), where blobs live under `blobs/sha256/<hex>` and the manifest, written last as the commit record, under `artifacts/<projectId>/<digest>/manifest.json`; reads go through a bounded, re-hashing LRU cache. The rest of this section describes the filesystem store.
+
 `packages/artifacts` provides `openArtifactStore({ root, limits })`, a filesystem store for verified static artifacts. The management REST API streams uploads into it and the gateways serve from it ([REST API](api.md)); it is not wired to a job runner or Caddy.
 
 - `root` is an operator-owned, private directory. It must be an existing real directory (not a symlink, with no symlinked ancestors), owned by the current user and not group- or world-writable. Relative, unnormalized, symlinked or file roots are rejected. The store does not defend against another local writer inside `root`.

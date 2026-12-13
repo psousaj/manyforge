@@ -7,13 +7,17 @@ export {
   verifyArtifactContent,
 } from "./manifest";
 export { ArtifactStoreError, openArtifactStore } from "./store";
+export type { ArtifactFileInput, ArtifactStoreErrorCode } from "./store-common";
 export type {
+  AnyArtifactStore,
   ArtifactCommitResult,
+  ArtifactCommitResultOf,
   ArtifactDescriptor,
-  ArtifactFileInput,
+  ArtifactFile,
   ArtifactStore,
-  ArtifactStoreErrorCode,
-} from "./store";
+  ArtifactStoreOf,
+  FilesystemArtifactDescriptor,
+} from "./types";
 export type {
   ArtifactEntry,
   ArtifactLimits,
@@ -28,3 +32,30 @@ export {
   UPLOAD_HEADER_BYTES,
   type EncodedUpload,
 } from "./upload-format";
+export {
+  BlobBackendError,
+  S3BlobBackend,
+  type BlobBackend,
+  type BlobBackendErrorKind,
+  type BlobMetadata,
+  type BlobReadResult,
+  type BlobRequestOptions,
+  type S3BlobBackendOptions,
+} from "./blob-backend";
+export { BlobCache, type BlobCacheOptions, type BlobCacheStats } from "./blob-cache";
+export {
+  DEFAULT_BLOB_CACHE_BYTES,
+  blobKey,
+  manifestKey,
+  openObjectArtifactStore,
+  type ObjectArtifactStore,
+  type ObjectArtifactStoreOptions,
+} from "./object-store";
+export {
+  formatMigrationReport,
+  migrateFilesystemArtifacts,
+  type MigratedArtifact,
+  type MigrateOptions,
+  type MigrationReport,
+  type MigrationStatus,
+} from "./migrate";
