@@ -39,7 +39,8 @@ afterAll(async () => {
 test("the compiled server entry serves a real sign-up against PostgreSQL", async () => {
   // 1. Compile the production entry point.
   const binary = join(workDir, "manyforge");
-  const build = Bun.spawn(["bun", "build", "--compile", "packages/server/src/main.ts", "--outfile", binary], {
+  const build = Bun.spawn(// --external playwright-core: the BoxLite SDK (bundled for artifact-hosting mode) has an optional import of it (docs/runtime-interface.md)
+    ["bun", "build", "--compile", "--external", "playwright-core", "packages/server/src/main.ts", "--outfile", binary], {
     cwd: REPO_ROOT,
     stdout: "pipe",
     stderr: "pipe",
@@ -121,7 +122,7 @@ test("the compiled server entry serves a real sign-up against PostgreSQL", async
     body: JSON.stringify({ email: "compiled@example.com", password: "correct horse battery", name: "Compiled" }),
   });
   expect(response.status).toBe(200);
-  expect(response.headers.getSetCookie().some((c) => c.startsWith("__Secure-mf_auth.session_token="))).toBe(true);
+  expect(response.headers.getSetCookie().some((c) => c.startsWith("__Host-mf_auth.session_token="))).toBe(true);
   expect(((await response.json()) as { user: { email: string } }).user.email).toBe("compiled@example.com");
 
   const url = new URL(SUPERUSER_URL as string);

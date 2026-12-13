@@ -231,7 +231,7 @@ describe("request rebuild", () => {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          cookie: "a=1; __Host-mf_preview=SECRETVALUE; __Secure-mf_auth.session_token=tok; b=2",
+          cookie: "a=1; __Host-mf_preview=SECRETVALUE; __Host-mf_auth.session_token=tok; b=2",
           forwarded: "for=1.1.1.1;host=evil.example",
           "x-forwarded-for": "198.51.100.1",
           "x-forwarded-host": "evil.example",
@@ -258,7 +258,7 @@ describe("request rebuild", () => {
     const names = [...call.headers.keys()].sort();
     expect(names).toEqual(["content-type", "cookie", "origin", "user-agent", "x-manyforge-client-ip"].sort());
     expect(call.headers.get("x-manyforge-client-ip")).toBe("203.0.113.7");
-    expect(call.headers.get("cookie")).toBe("a=1; __Secure-mf_auth.session_token=tok; b=2");
+    expect(call.headers.get("cookie")).toBe("a=1; __Host-mf_auth.session_token=tok; b=2");
     expect(call.headers.get("cookie")).not.toContain("mf_preview");
   });
 
@@ -343,7 +343,7 @@ describe("body handling", () => {
 });
 
 describe("response filtering", () => {
-  test("only __Secure-mf_auth.* cookies pass; no CORS; never cached; nosniff", async () => {
+  test("only __Host-mf_auth.* cookies pass; no CORS; never cached; nosniff", async () => {
     reply = () => {
       const headers = new Headers({
         "content-type": "application/json",
@@ -353,17 +353,17 @@ describe("response filtering", () => {
         "x-content-type-options": "sniff",
         location: "https://provider.example/auth",
       });
-      headers.append("set-cookie", "__Secure-mf_auth.session_token=a; Path=/; Secure; HttpOnly");
+      headers.append("set-cookie", "__Host-mf_auth.session_token=a; Path=/; Secure; HttpOnly");
       headers.append("set-cookie", "__Host-mf_preview=evil; Path=/; Secure");
       headers.append("set-cookie", "other=1; Domain=sites.example.com");
       headers.append("set-cookie", "mf_auth.session_token=b; Path=/");
-      headers.append("set-cookie", "__Secure-mf_auth.dont_remember=c; Path=/; Secure");
+      headers.append("set-cookie", "__Host-mf_auth.dont_remember=c; Path=/; Secure");
       return new Response("{}", { status: 200, headers });
     };
     const res = await site.fetch(new Request(`https://${siteHost()}/api/auth/sign-in/email`), peerAt("203.0.113.7"));
     expect(res.headers.getSetCookie().map((cookie) => cookie.split("=")[0])).toEqual([
-      "__Secure-mf_auth.session_token",
-      "__Secure-mf_auth.dont_remember",
+      "__Host-mf_auth.session_token",
+      "__Host-mf_auth.dont_remember",
     ]);
     expect(res.headers.get("access-control-allow-origin")).toBeNull();
     expect(res.headers.get("access-control-allow-credentials")).toBeNull();
@@ -406,7 +406,7 @@ describe("preview host", () => {
     const res = await preview.fetch(
       new Request(`https://${host}/api/auth/sign-in/email`, {
         method: "POST",
-        headers: { cookie: `${cookie}; __Secure-mf_auth.session_token=t`, "content-type": "application/json" },
+        headers: { cookie: `${cookie}; __Host-mf_auth.session_token=t`, "content-type": "application/json" },
         body: "{}",
       }),
       peerAt("203.0.113.7"),
@@ -417,7 +417,7 @@ describe("preview host", () => {
     expect(call.projectId).toBe(projectId);
     expect(call.surface).toBe("preview");
     expect(call.url).toBe(`https://${host}/api/auth/sign-in/email`);
-    expect(call.headers.get("cookie")).toBe("__Secure-mf_auth.session_token=t");
+    expect(call.headers.get("cookie")).toBe("__Host-mf_auth.session_token=t");
   });
 
   test("an expired preview (cookie still signed) is a 404", async () => {

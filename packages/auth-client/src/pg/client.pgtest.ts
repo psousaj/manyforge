@@ -30,7 +30,7 @@ if (ADMIN_URL === undefined || process.env.MANYFORGE_TEST_PG_SUPERUSER_URL === u
 const MGMT = "manage.forge.example";
 const PREVIEW_BASE = "forge-previews.example";
 const SITE_BASE = "forge-sites.example";
-const SESSION_COOKIE = "__Secure-mf_auth.session_token";
+const SESSION_COOKIE = "__Host-mf_auth.session_token";
 const PASSWORD = "correct horse battery";
 
 type Env = {

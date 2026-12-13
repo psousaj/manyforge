@@ -37,7 +37,7 @@ const SUPERUSER_URL = process.env.MANYFORGE_TEST_PG_SUPERUSER_URL;
 if (ADMIN_URL === undefined || SUPERUSER_URL === undefined) {
   throw new Error("MANYFORGE_TEST_PG_ADMIN_URL and MANYFORGE_TEST_PG_SUPERUSER_URL are required; use `bun run test:pg`");
 }
-const SESSION_COOKIE = "__Secure-mf_auth.session_token";
+const SESSION_COOKIE = "__Host-mf_auth.session_token";
 const PASSWORD = "correct horse battery";
 const TRUSTED_PROXY = "10.0.0.1";
 
@@ -284,7 +284,7 @@ async function openPreview(env: Env, project: string) {
 }
 
 describe("sign-up, sessions and cookies on the site host", () => {
-  test("sign-up sets a host-only __Secure-mf_auth.session_token and get-session works with it", async () => {
+  test("sign-up sets a host-only __Host-mf_auth.session_token and get-session works with it", async () => {
     const env = await makeEnv();
     const a = await newProvisionedProject(env);
     const up = await signUp(env, siteHost(a), "ada@example.com");
@@ -295,7 +295,7 @@ describe("sign-up, sessions and cookies on the site host", () => {
     expect(up.headers.get("access-control-allow-origin")).toBeNull();
     const cookies = up.headers.getSetCookie();
     expect(cookies.length).toBeGreaterThan(0);
-    for (const cookie of cookies) expect(cookie.startsWith("__Secure-mf_auth.")).toBe(true);
+    for (const cookie of cookies) expect(cookie.startsWith("__Host-mf_auth.")).toBe(true);
     const raw = cookies.find((c) => c.startsWith(`${SESSION_COOKIE}=`)) as string;
     expect(raw).toBeDefined();
     expect(raw).toMatch(/;\s*Secure/i);
@@ -842,7 +842,7 @@ describe("NODE_ENV independence", () => {
       // The production behaviour of /api/auth/error: a redirect, never an HTML page.
       errorPage: { status: 302, location: "/?error=ACCESS_DENIED&error_description=x", contentType: null },
       hostileOrigin: 403,
-      signUp: { status: 200, cookies: ["__Secure-mf_auth.session_token"] },
+      signUp: { status: 200, cookies: ["__Host-mf_auth.session_token"] },
       signIns: [401, 401, 401, 429],
     };
     for (const [name, result] of Object.entries(results)) {

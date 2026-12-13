@@ -10,7 +10,7 @@
  * - the request handed on is rebuilt from scratch: `https://<validated authority><raw path+query>`,
  *   an allowlist of headers, the preview cookie removed, a bounded body, and a single trusted
  *   `x-manyforge-client-ip` the gateway computes (clients cannot set it);
- * - the response is filtered: only `__Secure-mf_auth.*` cookies pass, no CORS headers, never cached.
+ * - the response is filtered: only `__Host-mf_auth.*` cookies pass, no CORS headers, never cached.
  *
  * Better Auth itself is not imported here.
  */
@@ -23,7 +23,13 @@ export const AUTH_PATH_PREFIX = "/api/auth";
 /** Header the auth service reads the client address from. Must match `CLIENT_IP_HEADER` in auth-service. */
 export const CLIENT_IP_HEADER = "x-manyforge-client-ip";
 /** Only cookies with this name prefix leave the gateway. */
-export const AUTH_COOKIE_NAME_PREFIX = "__Secure-mf_auth.";
+export const AUTH_COOKIE_NAME_PREFIX = "__Host-mf_auth.";
+/**
+ * The name the auth cookies had before they became `__Host-` (a `__Secure-` cookie can be shadowed by a sibling host's
+ * `Domain` cookie). Never accepted or emitted any more; a tenant still may not set it. No deployment exposed auth under
+ * the old name (customer exposure is not approved), so there is no migration window: such a session simply ends.
+ */
+export const LEGACY_AUTH_COOKIE_NAME_PREFIX = "__Secure-mf_auth.";
 export const MAX_AUTH_BODY_BYTES = 16 * 1024;
 export const AUTH_BODY_TIMEOUT_MS = 10_000;
 

@@ -3,6 +3,7 @@ import type { Dialect } from "kysely";
 import {
   assertSafeBetterAuthEnvironment,
   AUTH_BASE_PATH,
+  AUTH_COOKIE_NAME_PREFIX,
   AUTH_COOKIE_PREFIX,
   runtimeOptions,
   schemaOptions,
@@ -47,8 +48,11 @@ describe("runtimeOptions", () => {
     expect(o.rateLimit).toMatchObject({ enabled: true, window: 10, max: 100 });
     expect(o.rateLimit?.customRules?.["/sign-up/email"]).toEqual({ window: 60, max: 5 });
     expect(o.advanced).toMatchObject({
-      useSecureCookies: true,
+      // `__Host-` names (Secure, Path=/, no Domain) come from the prefix and the explicit attributes: Better Auth adds `__Secure-` in
+      // front of a name when useSecureCookies is on, and a `__Secure-` cookie can be shadowed by a sibling host's `Domain` cookie.
+      useSecureCookies: false,
       cookiePrefix: AUTH_COOKIE_PREFIX,
+      defaultCookieAttributes: { httpOnly: true, secure: true, sameSite: "lax", path: "/" },
       disableCSRFCheck: false,
       disableOriginCheck: false,
       trustedProxyHeaders: false,
@@ -144,5 +148,18 @@ describe("redactLog", () => {
     expect(line).not.toContain("abcdefghijklmnopqrstuvwxyz");
     expect(line).not.toContain("\n");
     expect(line.length).toBeLessThanOrEqual(300);
+  });
+
+  test("the session cookie is __Host-mf_auth.session_token: Secure, Path=/, no Domain, so no sibling host can set or shadow it", async () => {
+    const { getCookies } = await import("better-auth/cookies");
+    const cookies = getCookies(build());
+    for (const cookie of [cookies.sessionToken, cookies.sessionData, cookies.dontRememberToken]) {
+      expect(cookie.name.startsWith("__Host-mf_auth.")).toBe(true);
+      expect(cookie.name.startsWith("__Secure-")).toBe(false);
+      expect(cookie.attributes).toMatchObject({ secure: true, path: "/", httpOnly: true, sameSite: "lax" });
+      expect(cookie.attributes.domain).toBeUndefined(); // __Host- forbids it
+    }
+    expect(cookies.sessionToken.name).toBe("__Host-mf_auth.session_token");
+    expect(AUTH_COOKIE_NAME_PREFIX).toBe("__Host-mf_auth.");
   });
 });

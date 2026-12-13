@@ -7,9 +7,13 @@ import type { RateLimitStorage } from "./rate-limit";
 export const AUTH_SCHEMA = "auth";
 /** Where Better Auth is mounted on every site and preview host. */
 export const AUTH_BASE_PATH = "/api/auth";
-/** Cookie names are `__Secure-<prefix>.<name>`; the gateway only lets cookies with this prefix through. */
-export const AUTH_COOKIE_PREFIX = "mf_auth";
-export const AUTH_SECURE_COOKIE_PREFIX = `__Secure-${AUTH_COOKIE_PREFIX}.`;
+/**
+ * Cookie names are `__Host-mf_auth.<name>`: the browser accepts a `__Host-` cookie only with `Secure`, `Path=/` and no
+ * `Domain`, so it is host-only and no sibling host (on the flat layout, another tenant's site) can set or shadow it with
+ * a `Domain` cookie. A `__Secure-` name could be shadowed that way. The gateway only lets cookies with this prefix through.
+ */
+export const AUTH_COOKIE_PREFIX = "__Host-mf_auth";
+export const AUTH_COOKIE_NAME_PREFIX = `${AUTH_COOKIE_PREFIX}.`;
 /** The only header Better Auth reads the client address from. The gateway sets it; clients cannot. */
 export const CLIENT_IP_HEADER = "x-manyforge-client-ip";
 
@@ -99,7 +103,9 @@ export function runtimeOptions(input: RuntimeOptionsInput): BetterAuthOptions {
     },
     account: { encryptOAuthTokens: true },
     advanced: {
-      useSecureCookies: true,
+      // Better Auth puts `__Secure-` in front of every name when this is on, which would give `__Secure-__Host-...`.
+      // The `Secure` attribute comes from `defaultCookieAttributes` instead, and the `__Host-` name from the prefix.
+      useSecureCookies: false,
       cookiePrefix: AUTH_COOKIE_PREFIX,
       disableCSRFCheck: false,
       disableOriginCheck: false,

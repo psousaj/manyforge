@@ -26,7 +26,7 @@ const SUPERUSER_URL = process.env.MANYFORGE_TEST_PG_SUPERUSER_URL;
 if (ADMIN_URL === undefined || SUPERUSER_URL === undefined) {
   throw new Error("MANYFORGE_TEST_PG_ADMIN_URL and MANYFORGE_TEST_PG_SUPERUSER_URL are required; use `bun run test:pg`");
 }
-const SESSION_COOKIE = "__Secure-mf_auth.session_token";
+const SESSION_COOKIE = "__Host-mf_auth.session_token";
 const PASSWORD = "correct horse battery";
 const PROVIDER_SECRET = "GOCSPX-pg-secret-value-0123456789abcdef";
 
