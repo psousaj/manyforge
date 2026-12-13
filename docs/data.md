@@ -167,7 +167,51 @@ Not provided here, and still required before any customer exposure: the query en
 - `manyforge.uid` and `manyforge.role` are ordinary custom settings that **any** role may set with `set_config`. They are trustworthy only because the browser never sends SQL: the Block 2 engine builds every statement from a validated query and sets them itself. Raw SQL from a browser, in any form, would let a user claim any identity.
 - The role and database names in a shared cluster are listable by agent SQL (ADR 0009 accepts this for v1). Other projects' ids can be learned from them, not their data.
 
-## Requirements for Block 2 (recorded here; Block 2 is not started)
+### Migration ledger read helper (`migration-ledger.ts`)
+
+`decideMigrationFromLedger(client, projectId, candidate)` is a **read-only helper** for the future runner. It executes no tenant SQL, writes nothing and changes no setting. Nothing calls it yet: there is no migration runner, route, SDK or MCP surface.
+
+**Statements.** On success it sends **three** fixed, parameterised `SELECT`s, in this order, on the caller's connection:
+
+1. **Search-path probe.** `SELECT pg_catalog.current_setting('search_path')::pg_catalog.text`. It has no operator, no comparison and no unqualified name, so it means the same under any path. Only if the answer is exactly `pg_catalog, pg_temp` are the later statements sent, because they use operators that resolve through the path.
+2. **Preconditions.** The transaction isolation is `read committed`; the database is the project's `mfd_<h>`; `current_user = session_user = mfd_<h>_app`; this backend holds the project's advisory lock (checked in `pg_locks`); and the ledger's RLS admits `_app` through a permissive `true` policy with no restrictive policy.
+3. **Ledger read.** One `SELECT ... LIMIT 10001` with no `ORDER BY`. Any failed or mismatched check above returns `ledger_precondition_failed` before this statement is sent, and the ledger is not read.
+
+The helper takes a **snapshot** of the candidate's id and checksum once, before the first query, and works on a private copy, so later changes by the caller do not affect the decision.
+
+**Caller's obligations (not all can be proven from here).** The connection is fresh, carries no session advisory lock and no unverified state; the transaction is a fresh top-level `BEGIN ISOLATION LEVEL READ COMMITTED` with no savepoint open; and the caller took the project lock with `acquireProjectTransactionLock` in that transaction.
+
+**Limits of the checks.**
+- `pg_locks` does not say whether an advisory lock is a transaction lock or a session lock, nor whether a transaction block is top-level. A session lock on the same key, or a call outside a transaction block, would satisfy the lock check. Freshness and top-level status are the caller's responsibility.
+- Statements 2 and 3 are separate. Every privileged writer of the ledger's policies and of `_app`'s privileges (the provisioner's in-database stages and any operator with the owner role) must take the same project lock. A writer that ignores it can change them in between, and nothing here detects that.
+- `READ COMMITTED` means each statement sees what was committed before it began, so the decision is only as current as its read. The delta gate (requirement 1) re-checks at commit time.
+
+**Outcomes.** Decided in this order:
+
+| Result | Meaning |
+| --- | --- |
+| `ledger_too_large` or `ledger_invalid` | refused **even when the candidate's id is already recorded**: validity and size take precedence over the retry rule |
+| `ok: true`, `already_applied` | the same id is recorded with the same 32-byte checksum (compared in constant time) |
+| `migration_conflict` | the same id is recorded with a different checksum |
+| `migration_out_of_order` | the id is absent and sorts before the newest recorded id (plain code-unit order of the canonical id) |
+| `ledger_full` | the ledger holds `MAX_LEDGER_HISTORY` (10 000) rows and would take another; only for `apply` |
+| `ok: true`, `apply` | otherwise |
+| `ledger_precondition_failed` | a precondition above failed |
+| `ledger_read_failed` | a query call failed; `errorCode` is the SQLSTATE or Node code, never a message |
+
+The `ok: true` result also reports `ledgerSize`.
+
+**History validity (`ledger_invalid`).** Each row must have a canonical id, a 32-byte checksum, and a `seq` that is a canonical positive int8 decimal (no sign, no leading zero, no whitespace, at most 2^63 − 1). A repeated id, a repeated `seq`, or ids that do not increase along `seq` also invalidate the history. Rows are ordered by `seq` numerically, not by insertion or by the order the database returned them. Gaps in `seq` are allowed and carry no meaning.
+
+**Bounds: rows returned, not server cost.** The helper accepts at most 10 000 rows and reads 10 001 to detect an oversize ledger. Values are cut to at most 79 id bytes and a 32-byte checksum before they leave the server, so the rows this process receives and processes are bounded. The `LIMIT` does not bound the server's work: heap reads, detoasting, elapsed time and I/O are limited only by the connection's own `statement_timeout`, which this code does not set.
+
+**What a pass establishes.** A history that passes is only well-formed. `_app` can insert any row with any id, checksum and `seq`, so the helper cannot tell who wrote a row, in what order it was inserted, or that it describes something that ran. The transactional delta gate (requirement 1) is still required and is not replaced by this helper.
+
+**Not provided.** No runner, no external contract, no authorship validation, no cross-process admission.
+
+Requirements 1–6 below are unchanged by this helper. None is marked met.
+
+## Requirements for Block 2 (recorded here; Block 2 components are in progress, and no runner exists yet)
 
 These are gates, not suggestions. A Block 2 change that does not meet them does not ship.
 
