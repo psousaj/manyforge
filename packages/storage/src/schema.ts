@@ -228,3 +228,82 @@ export const projectData = sqliteTable("project_data", {
   /** Migration 0007. NULL: not held. Otherwise why the project is held out of service. */
   holdReason: text("hold_reason", { enum: PROJECT_DATA_HOLD_REASONS }),
 });
+
+export const OAUTH_AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"] as const;
+export type OAuthAuthMethod = (typeof OAUTH_AUTH_METHODS)[number];
+export const OAUTH_SCOPE_KINDS = ["admin", "project"] as const;
+export const OAUTH_REVOKE_REASONS = ["operator", "client", "refresh_reuse", "code_reuse", "client_revoked"] as const;
+export type OAuthRevokeReason = (typeof OAUTH_REVOKE_REASONS)[number];
+export const OAUTH_TOKEN_KINDS = ["access", "refresh"] as const;
+export const OAUTH_AUDIT_EVENTS = [
+  "client_registered",
+  "client_pruned",
+  "consent_granted",
+  "consent_denied",
+  "login_failed",
+  "lockout",
+  "token_issued",
+  "token_refreshed",
+  "refresh_reuse",
+  "code_reuse",
+  "grant_revoked",
+  "client_revoked",
+] as const;
+export type OAuthAuditEvent = (typeof OAUTH_AUDIT_EVENTS)[number];
+
+/** Migration 0008. Dynamically registered OAuth clients of the remote MCP endpoint. `secretHash` is SHA-256 hex, null iff `authMethod` is `none`. */
+export const oauthClients = sqliteTable("oauth_clients", {
+  clientId: text("client_id").primaryKey(),
+  authMethod: text("auth_method", { enum: OAUTH_AUTH_METHODS }).notNull(),
+  secretHash: text("secret_hash"),
+  clientName: text("client_name").notNull(),
+  /** JSON array of 1 to 5 strings. */
+  redirectUris: text("redirect_uris").notNull(),
+  createdAt: integer("created_at").notNull(),
+  approvedAt: integer("approved_at"),
+  lastUsedAt: integer("last_used_at"),
+  revokedAt: integer("revoked_at"),
+});
+
+/** An operator's consent for one client: an admin or one-project scope bound to one resource. */
+export const oauthGrants = sqliteTable("oauth_grants", {
+  id: text("id").primaryKey(),
+  clientId: text("client_id")
+    .notNull()
+    .references(() => oauthClients.clientId, { onDelete: "restrict" }),
+  scopeKind: text("scope_kind", { enum: OAUTH_SCOPE_KINDS }).notNull(),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "restrict" }),
+  resource: text("resource").notNull(),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  revokedAt: integer("revoked_at"),
+  revokeReason: text("revoke_reason", { enum: OAUTH_REVOKE_REASONS }),
+});
+
+/** Access and refresh tokens, stored only as SHA-256 hex of the secret. */
+export const oauthTokens = sqliteTable("oauth_tokens", {
+  tokenHash: text("token_hash").primaryKey(),
+  grantId: text("grant_id")
+    .notNull()
+    .references(() => oauthGrants.id, { onDelete: "restrict" }),
+  kind: text("kind", { enum: OAUTH_TOKEN_KINDS }).notNull(),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  usedAt: integer("used_at"),
+});
+
+/** One-row switch that lets the store delete expired tokens by its own clock; `now` is 0 (disarmed) outside that transaction. */
+export const oauthPruneGate = sqliteTable("oauth_prune_gate", {
+  id: integer("id").primaryKey(),
+  now: integer("now").notNull(),
+});
+
+/** Append-only. No foreign keys, so rows outlive a pruned client. */
+export const oauthAudit = sqliteTable("oauth_audit", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  at: integer("at").notNull(),
+  event: text("event", { enum: OAUTH_AUDIT_EVENTS }).notNull(),
+  clientId: text("client_id"),
+  grantId: text("grant_id"),
+  ipBucket: text("ip_bucket"),
+});

@@ -85,7 +85,7 @@ const columnNames = (sqlite: Database) =>
   (sqlite.query("PRAGMA table_info(project_data)").all() as Array<{ name: string }>).map((c) => c.name);
 
 describe("migration order", () => {
-  test("0007_project_data_hold is appended last and nothing before it moved", () => {
+  test("0007_project_data_hold follows 0006 and nothing before it moved (0008_mcp_oauth is appended after it)", () => {
     expect(MIGRATIONS.map((m) => m.id)).toEqual([
       "0000_projects_deployments",
       "0001_preparation_jobs",
@@ -95,6 +95,7 @@ describe("migration order", () => {
       "0005_project_auth",
       "0006_project_data",
       HOLD_MIGRATION,
+      "0008_mcp_oauth",
     ]);
   });
 
@@ -136,7 +137,7 @@ describe("upgrade from a populated 0006 database", () => {
         rowsBefore.map((r) => ({ ...r, hold_reason: null })),
       );
       expect(rowsAfter.every((r) => r.hold_reason === null)).toBe(true);
-      expect(triggersOf(storage.sqlite)).toEqual(triggersBefore);
+      expect(triggersOf(storage.sqlite).filter((t) => !(t as { name: string }).name.startsWith("oauth_"))).toEqual(triggersBefore); // 0008 only adds oauth_* triggers
 
       // The triggers still work after the ALTER.
       const id = PROJECT_IDS[0];

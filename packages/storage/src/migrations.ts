@@ -518,6 +518,249 @@ ALTER TABLE project_data ADD COLUMN hold_reason TEXT CHECK (
 );
 `,
   },
+  {
+    id: "0008_mcp_oauth",
+    // Appended (0000-0007 are untouched). OAuth 2.1 authorization-server state for the remote MCP
+    // endpoint: dynamically registered clients, operator-approved grants, hashed access/refresh tokens
+    // and an append-only audit log. Secrets are only ever stored as SHA-256 hex. Times are epoch
+    // milliseconds. oauth_prune_gate is a one-row switch: the store arms it with its own clock inside
+    // the transaction that deletes expired tokens and disarms it (now = 0) before committing, so the
+    // delete trigger can judge "expired" by the store's clock rather than the wall clock.
+    sql: `
+CREATE TABLE oauth_clients (
+  client_id TEXT PRIMARY KEY NOT NULL CHECK (
+    length(client_id) = 26 AND substr(client_id, 1, 4) = 'mfc_'
+    AND substr(client_id, 5) NOT GLOB '*[^A-Za-z0-9_-]*'
+  ),
+  auth_method TEXT NOT NULL CHECK (auth_method IN ('none', 'client_secret_post', 'client_secret_basic')),
+  secret_hash TEXT CHECK (secret_hash IS NULL OR (length(secret_hash) = 64 AND secret_hash NOT GLOB '*[^0-9a-f]*')),
+  client_name TEXT NOT NULL CHECK (length(client_name) BETWEEN 1 AND 100 AND instr(client_name, char(0)) = 0),
+  redirect_uris TEXT NOT NULL CHECK (
+    length(redirect_uris) <= 10000
+    AND json_valid(redirect_uris)
+    AND json_type(redirect_uris) = 'array'
+    AND json_array_length(redirect_uris) BETWEEN 1 AND 5
+  ),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  approved_at INTEGER CHECK (approved_at IS NULL OR approved_at >= created_at),
+  last_used_at INTEGER CHECK (last_used_at IS NULL OR last_used_at >= created_at),
+  revoked_at INTEGER CHECK (revoked_at IS NULL OR revoked_at >= created_at),
+  CHECK ((auth_method = 'none') = (secret_hash IS NULL))
+) STRICT;
+
+CREATE TRIGGER oauth_clients_no_replace
+BEFORE INSERT ON oauth_clients
+WHEN EXISTS (SELECT 1 FROM oauth_clients WHERE client_id = NEW.client_id)
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_clients rows are never replaced');
+END;
+
+CREATE TRIGGER oauth_clients_guard_insert
+BEFORE INSERT ON oauth_clients
+WHEN NEW.approved_at IS NOT NULL
+  OR NEW.last_used_at IS NOT NULL
+  OR NEW.revoked_at IS NOT NULL
+  OR CASE
+    WHEN json_valid(NEW.redirect_uris) AND json_type(NEW.redirect_uris) = 'array' THEN EXISTS (
+      SELECT 1 FROM json_each(NEW.redirect_uris)
+      WHERE type <> 'text' OR length(value) NOT BETWEEN 1 AND 2048 OR instr(value, char(0)) > 0
+    )
+    ELSE 0
+  END
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_clients: a client starts unapproved with only text redirect URIs');
+END;
+
+CREATE TRIGGER oauth_clients_guard_update
+BEFORE UPDATE ON oauth_clients
+WHEN OLD.revoked_at IS NOT NULL
+  OR NEW.client_id <> OLD.client_id
+  OR NEW.auth_method <> OLD.auth_method
+  OR NEW.secret_hash IS NOT OLD.secret_hash
+  OR NEW.client_name <> OLD.client_name
+  OR NEW.redirect_uris <> OLD.redirect_uris
+  OR NEW.created_at <> OLD.created_at
+  OR (OLD.approved_at IS NOT NULL AND NEW.approved_at IS NOT OLD.approved_at)
+  OR (OLD.last_used_at IS NOT NULL AND (NEW.last_used_at IS NULL OR NEW.last_used_at < OLD.last_used_at))
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_clients: identity is immutable and revocation is terminal');
+END;
+
+CREATE TRIGGER oauth_clients_guard_delete
+BEFORE DELETE ON oauth_clients
+WHEN OLD.approved_at IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_clients: only unapproved clients may be deleted');
+END;
+
+CREATE TABLE oauth_grants (
+  id TEXT PRIMARY KEY NOT NULL CHECK (
+    length(id) = 26 AND substr(id, 1, 4) = 'mfg_' AND substr(id, 5) NOT GLOB '*[^A-Za-z0-9_-]*'
+  ),
+  client_id TEXT NOT NULL REFERENCES oauth_clients (client_id) ON DELETE RESTRICT,
+  scope_kind TEXT NOT NULL CHECK (scope_kind IN ('admin', 'project')),
+  project_id TEXT REFERENCES projects (id) ON DELETE RESTRICT,
+  resource TEXT NOT NULL CHECK (length(resource) BETWEEN 1 AND 512 AND instr(resource, char(0)) = 0),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  expires_at INTEGER NOT NULL CHECK (expires_at > created_at AND expires_at - created_at <= 7776000000),
+  revoked_at INTEGER CHECK (revoked_at IS NULL OR revoked_at >= created_at),
+  revoke_reason TEXT CHECK (
+    revoke_reason IS NULL
+    OR revoke_reason IN ('operator', 'client', 'refresh_reuse', 'code_reuse', 'client_revoked')
+  ),
+  CHECK ((scope_kind = 'admin') = (project_id IS NULL)),
+  CHECK ((revoked_at IS NULL) = (revoke_reason IS NULL))
+) STRICT;
+
+CREATE INDEX oauth_grants_client ON oauth_grants (client_id);
+CREATE INDEX oauth_grants_project ON oauth_grants (project_id);
+
+CREATE TRIGGER oauth_grants_no_replace
+BEFORE INSERT ON oauth_grants
+WHEN EXISTS (SELECT 1 FROM oauth_grants WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_grants rows are never replaced');
+END;
+
+CREATE TRIGGER oauth_grants_guard_insert
+BEFORE INSERT ON oauth_grants
+WHEN NEW.revoked_at IS NOT NULL
+  OR NOT EXISTS (
+    SELECT 1 FROM oauth_clients
+    WHERE client_id = NEW.client_id AND approved_at IS NOT NULL AND revoked_at IS NULL
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_grants: a grant needs an approved, unrevoked client and starts unrevoked');
+END;
+
+CREATE TRIGGER oauth_grants_guard_update
+BEFORE UPDATE ON oauth_grants
+WHEN OLD.revoked_at IS NOT NULL
+  OR NEW.revoked_at IS NULL
+  OR NEW.id <> OLD.id
+  OR NEW.client_id <> OLD.client_id
+  OR NEW.scope_kind <> OLD.scope_kind
+  OR NEW.project_id IS NOT OLD.project_id
+  OR NEW.resource <> OLD.resource
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_grants: only revocation may be recorded');
+END;
+
+CREATE TRIGGER oauth_grants_no_delete
+BEFORE DELETE ON oauth_grants
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_grants rows are never deleted');
+END;
+
+CREATE TABLE oauth_prune_gate (
+  id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+  now INTEGER NOT NULL CHECK (now >= 0)
+) STRICT;
+
+INSERT INTO oauth_prune_gate (id, now) VALUES (1, 0);
+
+CREATE TRIGGER oauth_prune_gate_no_insert
+BEFORE INSERT ON oauth_prune_gate
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_prune_gate has exactly one row');
+END;
+
+CREATE TRIGGER oauth_prune_gate_no_delete
+BEFORE DELETE ON oauth_prune_gate
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_prune_gate has exactly one row');
+END;
+
+CREATE TABLE oauth_tokens (
+  token_hash TEXT PRIMARY KEY NOT NULL CHECK (length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*'),
+  grant_id TEXT NOT NULL REFERENCES oauth_grants (id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+  used_at INTEGER CHECK (used_at IS NULL OR used_at >= created_at),
+  CHECK (used_at IS NULL OR kind = 'refresh')
+) STRICT;
+
+CREATE INDEX oauth_tokens_grant ON oauth_tokens (grant_id);
+CREATE INDEX oauth_tokens_expires ON oauth_tokens (expires_at);
+
+CREATE TRIGGER oauth_tokens_no_replace
+BEFORE INSERT ON oauth_tokens
+WHEN EXISTS (SELECT 1 FROM oauth_tokens WHERE token_hash = NEW.token_hash)
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_tokens rows are never replaced');
+END;
+
+CREATE TRIGGER oauth_tokens_guard_insert
+BEFORE INSERT ON oauth_tokens
+WHEN NEW.used_at IS NOT NULL
+  OR NOT EXISTS (
+    SELECT 1 FROM oauth_grants g
+    WHERE g.id = NEW.grant_id AND g.revoked_at IS NULL AND NEW.expires_at <= g.expires_at
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_tokens: a token needs an unrevoked grant, never outlives it and starts unused');
+END;
+
+CREATE TRIGGER oauth_tokens_guard_update
+BEFORE UPDATE ON oauth_tokens
+WHEN OLD.used_at IS NOT NULL
+  OR NEW.used_at IS NULL
+  OR OLD.kind <> 'refresh'
+  OR NEW.token_hash <> OLD.token_hash
+  OR NEW.grant_id <> OLD.grant_id
+  OR NEW.kind <> OLD.kind
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_tokens: only the one-time use of a refresh token may be recorded');
+END;
+
+CREATE TRIGGER oauth_tokens_guard_delete
+BEFORE DELETE ON oauth_tokens
+WHEN OLD.expires_at > (SELECT now FROM oauth_prune_gate WHERE id = 1)
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_tokens: only expired tokens may be deleted');
+END;
+
+CREATE TABLE oauth_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+  at INTEGER NOT NULL CHECK (at >= 0),
+  event TEXT NOT NULL CHECK (event IN (
+    'client_registered', 'client_pruned', 'consent_granted', 'consent_denied', 'login_failed',
+    'lockout', 'token_issued', 'token_refreshed', 'refresh_reuse', 'code_reuse',
+    'grant_revoked', 'client_revoked'
+  )),
+  -- No foreign keys: an unapproved client may be pruned and its audit rows must outlive it.
+  client_id TEXT CHECK (client_id IS NULL OR (length(client_id) = 26 AND substr(client_id, 1, 4) = 'mfc_')),
+  grant_id TEXT CHECK (grant_id IS NULL OR (length(grant_id) = 26 AND substr(grant_id, 1, 4) = 'mfg_')),
+  ip_bucket TEXT CHECK (ip_bucket IS NULL OR (length(ip_bucket) BETWEEN 1 AND 64 AND instr(ip_bucket, char(0)) = 0))
+) STRICT;
+
+CREATE INDEX oauth_audit_at ON oauth_audit (at);
+
+CREATE TRIGGER oauth_audit_no_replace
+BEFORE INSERT ON oauth_audit
+WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM oauth_audit WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+
+CREATE TRIGGER oauth_audit_no_update
+BEFORE UPDATE ON oauth_audit
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+
+CREATE TRIGGER oauth_audit_no_delete
+BEFORE DELETE ON oauth_audit
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {
