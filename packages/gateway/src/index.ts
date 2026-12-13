@@ -28,6 +28,7 @@ export { createProductionGateway, type ProductionGateway, type ProductionGateway
 export {
   ALLOWED_METHODS,
   createDynamicHosting,
+  dropSetCookie,
   DEFAULT_MAX_REQUEST_BYTES,
   MAX_INFLIGHT_PER_CLIENT,
   MAX_INFLIGHT_PER_INSTANCE,
@@ -49,3 +50,4 @@ export {
   type HostnameProblem,
 } from "./custom-host";
 export { domainsOverlap } from "./host";
+export { splitRequestTarget, type RequestTarget } from "./path";

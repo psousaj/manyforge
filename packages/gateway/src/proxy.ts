@@ -84,6 +84,11 @@ export type ProxyInput = {
   /** The digest the gateway means to serve: the pointer read on this request, or the preview's digest. */
   readonly expectedDigest: string;
   readonly layout: HostLayout;
+  /**
+   * The request arrived on a customer's own domain (issue #15). Whatever the layout, a tenant's `Set-Cookie` that names a `Domain`
+   * is dropped: it would scope the cookie beyond the one host the customer pointed at ManyForge.
+   */
+  readonly customHost?: boolean;
   readonly peer: PeerInfo | undefined;
   readonly trustedProxies: ReadonlySet<string>;
 };
@@ -153,11 +158,11 @@ export function buildUpstreamHeaders(request: Request, authority: string, client
 }
 
 /** True when a `Set-Cookie` line must not reach the client. */
-export function dropSetCookie(line: string, layout: HostLayout): boolean {
+export function dropSetCookie(line: string, layout: HostLayout, customHost = false): boolean {
   const eq = line.indexOf("=");
   const name = line.slice(0, Math.max(eq, 0)).trim();
   if (name === PREVIEW_COOKIE_NAME || name.startsWith(AUTH_COOKIE_NAME_PREFIX) || name.startsWith(LEGACY_AUTH_COOKIE_NAME_PREFIX)) return true;
-  if (layout === "flat") {
+  if (layout === "flat" || customHost) {
     // Attributes follow the first `;`. A `Domain` attribute would scope the cookie to the shared base domain.
     for (const attribute of line.split(";").slice(1)) {
       if (attribute.trim().toLowerCase().startsWith("domain")) return true;
@@ -316,6 +321,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
         ...(declaredLength !== undefined ? { declaredLength } : {}),
         surface,
         layout: input.layout,
+        customHost: input.customHost === true,
         release,
       });
     } catch {
@@ -335,6 +341,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
     readonly declaredLength?: number;
     readonly surface: "site" | "preview";
     readonly layout: HostLayout;
+    readonly customHost: boolean;
     readonly release: () => void;
   };
 
@@ -469,7 +476,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
 }
 
 /** The client-facing response: filtered headers and a body stream whose end releases the lease exactly once. */
-function buildResponse(res: IncomingMessage, f: { readonly method: string; readonly surface: "site" | "preview"; readonly layout: HostLayout }, done: () => void): Response | undefined {
+function buildResponse(res: IncomingMessage, f: { readonly method: string; readonly surface: "site" | "preview"; readonly layout: HostLayout; readonly customHost: boolean }, done: () => void): Response | undefined {
   const status = res.statusCode ?? 502;
   if (status < 200 || status > 599) return undefined;
   const connection = namedInConnection(typeof res.headers.connection === "string" ? res.headers.connection : undefined);
@@ -483,7 +490,7 @@ function buildResponse(res: IncomingMessage, f: { readonly method: string; reado
       // Headers a proxy in front of us (nginx, NPM) acts on: they must never be the tenant's to set.
       if (lower.startsWith("x-accel-") || lower === "x-sendfile" || lower === "x-lighttpd-send-file") continue;
       if (lower === "set-cookie") {
-        if (!dropSetCookie(value, f.layout)) headers.append("Set-Cookie", value);
+        if (!dropSetCookie(value, f.layout, f.customHost)) headers.append("Set-Cookie", value);
         continue;
       }
       if (f.surface === "preview" && lower === "x-robots-tag") continue;

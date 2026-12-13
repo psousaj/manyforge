@@ -68,6 +68,12 @@ export type ProductionGatewayOptions = {
    * as static files, exactly as before.
    */
   readonly dynamic?: DynamicHosting;
+  /**
+   * Customer-owned domains (issue #15): maps a request authority that is not a `prj-` host to the project that serves it, or
+   * `undefined`. Only the caller's active, serving domains may resolve. A project served this way is the same project as
+   * on its `prj-` host (same releases, same auth), with one difference: a tenant cookie that names a `Domain` is always dropped.
+   */
+  readonly resolveProject?: (authority: string) => string | undefined;
 };
 
 export type ProductionGateway = {
@@ -100,7 +106,9 @@ export function createProductionGateway(options: ProductionGatewayOptions): Prod
 
   async function handle(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const target = splitRequestTarget(request.url);
-    const projectId = target && parseSiteHost(target.authority, siteBaseDomain);
+    const siteProject = target && parseSiteHost(target.authority, siteBaseDomain);
+    const projectId = siteProject || (target && options.resolveProject?.(target.authority));
+    const customHost = !siteProject;
     if (!target || !projectId) return bare(404);
 
     // Reserved before the release lookup and artifact resolution: an artifact file never answers it.
@@ -120,6 +128,7 @@ export function createProductionGateway(options: ProductionGatewayOptions): Prod
         projectId,
         expectedDigest: release.digest,
         layout: options.layout ?? "nested",
+        ...(customHost ? { customHost: true } : {}),
         peer,
         trustedProxies,
       });

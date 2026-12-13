@@ -8,6 +8,7 @@ import {
   createDynamicHosting,
   createPreviewGateway,
   createProductionGateway,
+  dropSetCookie,
   previewHostname,
   projectSiteLabel,
   type DynamicHosting,
@@ -741,5 +742,71 @@ describe("a client cannot take a whole instance's capacity (audit L5)", () => {
     await Bun.sleep(50);
     expect((await siteReq("/", {}, "198.51.100.1")).status).toBe(200); // capacity returned
     expect(fx.leases.released).toBe(fx.leases.taken);
+  });
+});
+
+describe("customer domains (issue #15)", () => {
+  const CUSTOM = "www.cliente.com.br";
+  const customSite = (layout: "nested" | "flat" = "nested") =>
+    createProductionGateway({
+      siteBaseDomain: SITE_BASE,
+      layout,
+      releases: { current: (id: string) => (id === PROJECT ? { projectId: id, digest: fx.digest.current, seq: 1, at: 1 } : undefined) },
+      artifacts: { lookup: async () => undefined, open: async () => { throw new Error("static path must not be used"); } },
+      dynamic: fx.dynamic,
+      resolveProject: (authority) => (authority === CUSTOM ? PROJECT : undefined),
+      trustedProxies: new Set(["10.0.0.1"]),
+    });
+
+  test("a resolved custom host serves the project's release; any other host is an empty 404 that never reaches the app", async () => {
+    const gateway = customSite();
+    fx.handler.fn = () => new Response("custom ok");
+    const served = await gateway.fetch(new Request(`https://${CUSTOM}/page?x=1`));
+    expect([served.status, await served.text()]).toEqual([200, "custom ok"]);
+    expect(fx.seen[0]).toMatchObject({ url: "/page?x=1" });
+    expect(fx.calls).toEqual([{ kind: "site", id: PROJECT }]);
+    for (const host of ["other.cliente.com.br", `${CUSTOM}.evil.example`, "cliente.com.br"]) {
+      const refused = await gateway.fetch(new Request(`https://${host}/`));
+      expect(refused.status).toBe(404);
+      expect(await refused.text()).toBe("");
+    }
+    expect(fx.seen).toHaveLength(1);
+  });
+
+  test("on a custom host a Set-Cookie with a Domain attribute is always dropped, even in the nested layout; host-only cookies pass", async () => {
+    const gateway = customSite("nested");
+    fx.handler.fn = () => {
+      const headers = new Headers();
+      headers.append("set-cookie", "a=1; Path=/; HttpOnly");
+      headers.append("set-cookie", "b=2; Domain=cliente.com.br");
+      headers.append("set-cookie", "c=3; path=/; DOMAIN=.cliente.com.br; Secure");
+      headers.append("set-cookie", "d=4; domain =cliente.com.br");
+      headers.append("set-cookie", "__Host-mf_auth.session=evil; Path=/; Secure");
+      headers.append("set-cookie", "e=5; Max-Age=60");
+      return new Response("c", { headers });
+    };
+    const custom = await gateway.fetch(new Request(`https://${CUSTOM}/`));
+    expect(custom.headers.getSetCookie()).toEqual(["a=1; Path=/; HttpOnly", "e=5; Max-Age=60"]);
+    // The project's own site host keeps the nested layout's behaviour (Domain passes), so only custom hosts are stricter.
+    const site = await siteReq("/");
+    expect(site.headers.getSetCookie()).toEqual(["a=1; Path=/; HttpOnly", "b=2; Domain=cliente.com.br", "c=3; path=/; DOMAIN=.cliente.com.br; Secure", "d=4; domain =cliente.com.br", "e=5; Max-Age=60"]);
+  });
+
+  test("the identity headers a client sends never reach the app, and the host it sees is the customer's", async () => {
+    const gateway = customSite();
+    await gateway.fetch(new Request(`https://${CUSTOM}/`, { headers: { "x-forwarded-host": "evil.example", "x-manyforge-project": "prj_x", forwarded: "host=evil" } }));
+    expect(fx.seen[0]?.headers["x-forwarded-host"]).toBe(CUSTOM);
+    expect(fx.seen[0]?.headers["x-manyforge-project"]).toBeUndefined();
+    expect(fx.seen[0]?.headers.forwarded).toBeUndefined();
+    expect(fx.seen[0]?.headers.host).toBe(CUSTOM);
+  });
+
+  test("dropSetCookie: the custom flag adds the Domain rule to any layout and changes nothing else", () => {
+    for (const layout of ["nested", "flat"] as const) {
+      expect(dropSetCookie("a=1; Domain=x.com", layout, true)).toBe(true);
+      expect(dropSetCookie("a=1; Path=/", layout, true)).toBe(false);
+      expect(dropSetCookie("__Host-mf_preview=x", layout, true)).toBe(true);
+    }
+    expect(dropSetCookie("a=1; Domain=x.com", "nested")).toBe(false);
   });
 });

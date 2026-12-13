@@ -8,7 +8,10 @@
  * - the management host;
  * - `prj-<uuid>.<siteBaseDomain>` for a project that exists;
  * - `<32 hex>.preview.<previewBaseDomain>` for a preview that is live (known, unexpired, not deleted);
- *   in the flat layout `pv-<32 hex>.<base>`.
+ *   in the flat layout `pv-<32 hex>.<base>`;
+ * - a customer's own domain (issue #15) whose owner proved control of it (state `verifying` or `active`), and only when
+ *   ManyForge's own Caddy issues the certificates (`MANYFORGE_DOMAIN_PROVIDER=caddy`). With Cloudflare for SaaS the edge holds
+ *   the certificate and Caddy is never asked.
  *
  * Everything else is refused, including names with a port, a trailing dot, non-ASCII (IDN names
  * arrive from browsers as punycode and match nothing), wildcards or any other shape. Names are
@@ -21,7 +24,7 @@
 import { parsePreviewHost, parseSiteHost, type HostLayout } from "@manyforge/gateway";
 
 export type CertificateDecision =
-  | { readonly allow: true; readonly kind: "management" | "site" | "preview" }
+  | { readonly allow: true; readonly kind: "management" | "site" | "preview" | "custom" }
   | { readonly allow: false };
 
 export type CertificateDeciderOptions = {
@@ -33,6 +36,8 @@ export type CertificateDeciderOptions = {
   readonly projects: { readonly projectExists: (projectId: string) => boolean };
   /** `resolve` returns a value only for a live (known, unexpired, undeleted) preview. */
   readonly previews: { readonly resolve: (previewId: string) => unknown };
+  /** Present only when Caddy issues customers' certificates: whether some project holds the claim on this name. */
+  readonly customDomains?: { readonly claimState: (hostname: string) => "verifying" | "active" | undefined };
 };
 
 const DENY: CertificateDecision = { allow: false };
@@ -56,6 +61,7 @@ export function createCertificateDecider(options: CertificateDeciderOptions): (n
     if (previewId !== undefined) {
       return options.previews.resolve(previewId) !== undefined ? { allow: true, kind: "preview" } : DENY;
     }
+    if (options.customDomains?.claimState(host) !== undefined) return { allow: true, kind: "custom" };
     return DENY;
   };
 }

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { generateCaddyfile } from "./caddyfile";
 import type { ServerConfig, TlsConfig } from "./config";
 import { startServer, type RunningServer } from "./server";
+import { FakeTxtVerifier } from "./domains/testing";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE, encodeArtifactUpload } from "./upload-format";
 
 const CADDY = process.env.MANYFORGE_CADDY_BIN;
@@ -325,6 +326,106 @@ describe.skipIf(CADDY === undefined)("Caddy in front of ManyForge (real Caddy, i
       const adapted = JSON.parse(await new Response(proc.stdout).text()) as { admin?: { disabled?: boolean } };
       expect(adapted.admin?.disabled).toBe(true);
     });
+  });
+
+  describe("customer domains with the caddy provider", () => {
+    const WWW = "www.cliente.mf.test";
+    const APEX = "cliente.mf.test";
+    let running: RunningServer;
+    let caddy: CaddyProcess;
+    let ports: { listen: number; ask: number; http: number; https: number };
+    let adminToken: string;
+    const txt = new FakeTxtVerifier();
+
+    beforeAll(async () => {
+      const [listen, ask, http, https] = (await freePorts(4)) as [number, number, number, number];
+      ports = { listen, ask, http, https };
+      const dataRoot = await tempDir();
+      const caddyDir = await tempDir();
+      const storage = join(caddyDir, "storage");
+      const tls: TlsConfig = { askPort: ask, ca: "internal", httpPort: http, httpsPort: https, caddyStorage: storage };
+      const config: ServerConfig = {
+        mode: "static-artifact-only",
+        dataRoot,
+        hostLayout: "nested",
+        managementHost: MGMT,
+        previewBaseDomain: PREVIEW_BASE,
+        siteBaseDomain: SITE_BASE,
+        previewSecret: new Uint8Array(32).fill(5),
+        listenAddress: "127.0.0.1",
+        listenPort: listen,
+        trustedProxies: [],
+        tls,
+        domains: { provider: "caddy", cnameTarget: `sites.${SITE_BASE}` },
+      };
+      const printed: string[] = [];
+      running = await startServer(config, { print: (text) => printed.push(text), txtVerifier: txt });
+      cleanups.push(() => running.stop());
+      adminToken = /mfk_[A-Za-z0-9_-]{43}/.exec(printed[0] as string)?.[0] as string;
+      caddy = await startCaddy(generateCaddyfile({ ...config, tls }), caddyDir, storage, https);
+      cleanups.push(() => caddy.stop());
+    }, 60_000);
+
+    const https = (name: string, init: Omit<Parameters<typeof request>[0], "port" | "name" | "ca"> = {}) => request({ port: ports.https, name, ca: caddy.root, ...init });
+    const json = (value: unknown, headers: Record<string, string>) => ({
+      headers: { ...headers, "content-type": "application/json" },
+      body: new TextEncoder().encode(JSON.stringify(value)),
+    });
+    const ask = async (name: string) => (await fetch(`http://127.0.0.1:${ports.ask}/ask?domain=${encodeURIComponent(name)}`)).status;
+
+    test("a customer's host gets a certificate only after the proof, then serves the site over HTTPS; the secondary redirects", async () => {
+      const created = await https(MGMT, { method: "POST", path: "/v1/projects", headers: { authorization: `Bearer ${adminToken}` } });
+      const project = JSON.parse(created.text) as { id: string; token: string };
+      const bearer = { authorization: `Bearer ${project.token}` };
+      const encoded = encodeArtifactUpload({ "index.html": "<h1>customer site</h1>" });
+      await https(MGMT, {
+        method: "POST",
+        path: `/v1/projects/${project.id}/artifacts`,
+        headers: { ...bearer, "content-type": ARTIFACT_UPLOAD_CONTENT_TYPE, "content-length": String(encoded.contentLength) },
+        body: encoded.body,
+      });
+      await https(MGMT, { method: "POST", path: `/v1/projects/${project.id}/previews`, ...json({ digest: encoded.digest, ttlSeconds: 120 }, bearer) });
+      expect((await https(MGMT, { method: "POST", path: `/v1/projects/${project.id}/publish`, ...json({ digest: encoded.digest, expectedCurrentDigest: null }, bearer) })).status).toBe(200);
+
+      const domainsPath = `/v1/projects/${project.id}/domains`;
+      const add = async (hostname: string) => {
+        const reply = await https(MGMT, { method: "POST", path: domainsPath, ...json({ hostname }, bearer) });
+        expect(reply.status).toBe(201);
+        const record = (JSON.parse(reply.text) as { dnsInstructions: Array<{ type: string; value: string }> }).dnsInstructions.find((i) => i.type === "TXT") as { value: string };
+        return record.value.replace("mf-verify=", "");
+      };
+      const verify = async (hostname: string) => (JSON.parse((await https(MGMT, { method: "POST", path: `${domainsPath}/${hostname}/verify`, headers: bearer })).text) as { state: string }).state;
+
+      // Claimed but unproven: no certificate, so no handshake.
+      const wwwToken = await add(WWW);
+      expect(await ask(WWW)).toBe(403);
+      await expect(https(WWW)).rejects.toThrow();
+
+      txt.publish(WWW, wwwToken);
+      expect(await verify(WWW)).toBe("active");
+      expect(await ask(WWW)).toBe(200);
+      const live = await https(WWW);
+      expect([live.status, live.text]).toEqual([200, "<h1>customer site</h1>"]);
+      expect(live.headers["strict-transport-security"]).toBe("max-age=31536000");
+      expect(live.headers["set-cookie"]).toBeUndefined();
+
+      // The apex is a secondary domain: its certificate is issued too, and it answers 308 to the primary.
+      const apexToken = await add(APEX);
+      txt.publish(APEX, apexToken);
+      await Bun.sleep(5_100); // the manual-verification throttle
+      expect(await verify(APEX)).toBe("active");
+      const redirect = await https(APEX, { path: "/page?x=1" });
+      expect([redirect.status, redirect.headers["location"]]).toEqual([308, `https://${WWW}/page?x=1`]);
+
+      // A name nobody claimed, and the management surface on the customer's host, are still refused.
+      await expect(https("www.unclaimed.mf.test")).rejects.toThrow();
+      const probe = await https(WWW, { path: "/v1/projects", headers: { authorization: `Bearer ${adminToken}` } });
+      expect(probe.status).toBe(404);
+
+      // Removing the domain ends the approval.
+      expect((await https(MGMT, { method: "DELETE", path: `${domainsPath}/${APEX}`, headers: bearer })).status).toBe(204);
+      expect(await ask(APEX)).toBe(403);
+    }, 90_000);
   });
 
   describe("forwarded client address", () => {

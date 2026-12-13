@@ -38,6 +38,7 @@ import {
   parsePreviewHost,
   parseSiteHost,
   projectSiteLabel,
+  splitRequestTarget,
   type AuthRoutes,
   type HostLayout,
   type PeerInfo,
@@ -189,6 +190,24 @@ export type Server = {
 const empty = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
 
+/**
+ * A secondary domain of a project answers `308` to the same path and query on the primary. The target is `https://<primary>`
+ * from the routing table, followed by the path and query exactly as the client sent them; nothing of the request decides the host.
+ */
+function redirectToPrimary(request: Request, primary: string): Response {
+  const target = splitRequestTarget(request.url);
+  if (target === undefined) return empty(400);
+  const query = target.rawQuery === undefined ? "" : `?${target.rawQuery}`;
+  return new Response(null, {
+    status: 308,
+    headers: {
+      Location: `https://${primary}${target.rawPath}${query}`,
+      "Cache-Control": "public, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
 export function createServer(options: CreateServerOptions): Server {
   const { config, storage, artifacts } = options;
   const clock = options.clock ?? Date.now;
@@ -281,6 +300,15 @@ export function createServer(options: CreateServerOptions): Server {
     managementHost: config.managementHost,
     previewBaseDomain: config.previewBaseDomain,
     ...(dynamic !== undefined ? { dynamic } : {}),
+    // A customer's own domain serves the same site as its `prj-` host; only an active, serving domain resolves.
+    ...(domainService !== undefined
+      ? {
+          resolveProject: (authority: string) => {
+            const route = domainService.resolve(authority);
+            return route?.kind === "serve" ? route.projectId : undefined;
+          },
+        }
+      : {}),
     ...authOptions,
   });
   // The in-process REST client of `/mcp` presents short-lived `mfi_` credentials; they resolve before
@@ -388,6 +416,10 @@ export function createServer(options: CreateServerOptions): Server {
     }
     if (parsePreviewHost(authority, config.previewBaseDomain, layout) !== undefined) return previewGateway.fetch(request, peer);
     if (parseSiteHost(authority, config.siteBaseDomain) !== undefined) return productionGateway.fetch(request, peer);
+    // A customer's own domain (issue #15), after every platform pattern: those are reserved, so a custom host can never be one.
+    const custom = domainService?.resolve(authority);
+    if (custom?.kind === "serve") return productionGateway.fetch(request, peer);
+    if (custom?.kind === "redirect") return redirectToPrimary(request, custom.to);
     return empty(404);
   }
 
@@ -406,6 +438,8 @@ export function createServer(options: CreateServerOptions): Server {
       siteBaseDomain: config.siteBaseDomain,
       projects,
       previews,
+      // Only when ManyForge's own Caddy issues the certificates; with Cloudflare for SaaS the edge holds them.
+      ...(domainService !== undefined && options.domains?.provider.name === "caddy" ? { customDomains: domainService } : {}),
     }),
     fetch: async (request, peer) => {
       if (!peerObserved && peer !== undefined) {
@@ -439,6 +473,8 @@ export type RunningServer = {
 export type StartOptions = TuningOptions & {
   /** Receives the bootstrap admin token text exactly once; defaults to stdout. */
   readonly print?: (text: string) => void;
+  /** Tests only: replaces the public-DNS TXT lookup of custom domains. */
+  readonly txtVerifier?: TxtVerifier;
 };
 
 async function prepareDataRoot(dataRoot: string): Promise<string> {
@@ -482,6 +518,7 @@ async function startAuth(
   config: ServerConfig,
   auth: NonNullable<ServerConfig["auth"]>,
   storage: Storage,
+  customOrigin: (projectId: string) => string | undefined,
 ): Promise<AuthRuntime> {
   try {
     // With Data on, one check covers both: auth's requirement plus what data adds.
@@ -515,7 +552,9 @@ async function startAuth(
       crypto,
       siteOrigin: (projectId) => {
         const label = projectSiteLabel(projectId);
-        return label === undefined ? undefined : `https://${label}.${config.siteBaseDomain}`;
+        if (label === undefined) return undefined;
+        // The project's active primary custom domain, when it has one, is the origin its auth is configured for.
+        return customOrigin(projectId) ?? `https://${label}.${config.siteBaseDomain}`;
       },
     });
   } catch (error) {
@@ -616,6 +655,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   let dataRuntime: DataRuntime | undefined;
   let uploadSweeper: ReturnType<typeof setInterval> | undefined;
   let domainReconciler: DomainReconciler | undefined;
+  /** Set once the server exists; the auth instance manager asks it for a project's primary origin when it builds an instance. */
+  let domainsService: DomainService | undefined;
   let shutdownUploads: (() => Promise<void>) | undefined;
   try {
     const { store: artifacts } = await openConfiguredArtifactStore(config, storeRoot, limits);
@@ -626,7 +667,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       const { startHostingRuntime } = await import("./hosting-runtime");
       hostingRuntime = await startHostingRuntime({ config, runtime: config.runtime, storage, artifacts, envBox });
     }
-    if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage);
+    if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage, (projectId) => domainsService?.primaryOrigin(projectId));
     if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
     const domains: DomainsSetup | undefined =
       config.domains === undefined
@@ -636,7 +677,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
               config.domains.provider === "cloudflare" && config.domains.cloudflare !== undefined
                 ? new CloudflareSaasProvider({ zoneId: config.domains.cloudflare.zoneId, apiToken: config.domains.cloudflare.apiToken })
                 : new CaddyProvider(),
-            verifier: new DnsTxtVerifier(),
+            verifier: options.txtVerifier ?? new DnsTxtVerifier(),
             cnameTarget: config.domains.cnameTarget,
             ...(config.domains.cloudflare?.zoneName !== undefined ? { zoneName: config.domains.cloudflare.zoneName } : {}),
           };
@@ -658,6 +699,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       ...(domains !== undefined ? { domains } : {}),
     });
     domainReconciler = server.domains?.reconciler;
+    domainsService = server.domains?.service;
     if (config.mcp !== undefined) {
       uploadSweeper = setInterval(() => void server.sweepUploads().catch(() => console.error("manyforge-mcp: sweeping staged uploads failed")), 60_000);
       uploadSweeper.unref();

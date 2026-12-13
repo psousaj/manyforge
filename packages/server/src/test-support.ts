@@ -274,6 +274,8 @@ export type Env = EnvOf<ArtifactStore>;
 
 type SetupTuning = TuningOptions & {
     readonly authAdmin?: (storage: Storage) => FakeAuth;
+    /** The gateways' `/api/auth` handler (ManyForge Auth's runtime side); without it those paths are 404. */
+    readonly auth?: CreateServerOptions["auth"];
     readonly mode?: ServerMode;
     /** Turns per-project environment values on (the box a real start builds from `MANYFORGE_SECRETS_KEY`). */
     readonly envBox?: SecretBox;
@@ -339,7 +341,7 @@ async function buildEnv<A extends AnyArtifactStore>(
   tuning: SetupTuning,
   makeStore: (storeRoot: string, limits: ArtifactLimits) => Promise<A>,
 ): Promise<EnvOf<A>> {
-  const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, domains: domainsOptions, ...serverTuning } = tuning;
+  const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, domains: domainsOptions, auth: authRoutes, ...serverTuning } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
   const storeRoot = join(workDir, "store");
@@ -383,6 +385,7 @@ async function buildEnv<A extends AnyArtifactStore>(
     observePeer: () => undefined, // the default is a line on stderr
     ...(serverTuning.mcp !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     ...(auth !== undefined ? { authAdmin: auth } : {}),
+    ...(authRoutes !== undefined ? { auth: authRoutes } : {}),
     ...serverTuning,
     ...(envBox !== undefined ? { envBox } : {}),
     ...(hosting !== undefined ? { hosting: hosting.backend } : {}),
