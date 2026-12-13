@@ -1,5 +1,5 @@
 # ADR 0005 — Control-plane runtime
-Status: Accepted (2026-12-10). Implementation validation in progress; see [M0 #1 validation](../validation/m0-issue-1.md).
+Status: Accepted (2026-12-10). Implementation validation in progress; see [M0 #1 validation](../validation/m0-issue-1.md) and, for the real-KVM run of the SDK, lifecycle and compiled executable (2026-12-13), [M0 nested-KVM validation](../validation/m0-ovh-nested-kvm.md). That run found no blocker for the decision; its findings (jailer/detach leak, cgroup leak, network defaults) are adapter requirements, not grounds for a superseding ADR.
 
 Decision: Bun + native BoxLite SDK + executable compiled with `bun build --compile`. Use Elysia and TypeScript; do not implement parallel Node, CLI or REST runtime adapters. Package Caddy, BoxLite shim and native assets alongside the executable where required; a single physical file is not a requirement.
 

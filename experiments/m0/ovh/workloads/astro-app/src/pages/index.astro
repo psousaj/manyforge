@@ -1,0 +1,6 @@
+---
+const renderedAt = new Date().toISOString();
+const rt = typeof Bun !== "undefined" ? `bun ${Bun.version}` : `node ${process.versions.node}`;
+---
+<html lang="en"><head><meta charset="utf-8" /><title>M0 Astro SSR</title></head>
+<body><h1>M0 Astro SSR</h1><p id="rt">{rt}</p><p id="at">{renderedAt}</p></body></html>

@@ -1,0 +1,12 @@
+{
+  "name": "m0-astro-ssr",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "astro build"
+  },
+  "dependencies": {
+    "@astrojs/node": "11.2.0",
+    "astro": "7.5.1"
+  }
+}

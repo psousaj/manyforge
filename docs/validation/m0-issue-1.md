@@ -1,5 +1,10 @@
 # M0 issue #1 — runtime probe validation
 
+> **Update 2026-12-13:** the hosted-runner blocker recorded below was bypassed by running on a dedicated
+> nested-KVM host. The real lifecycle, compiled-executable, Docker, isolation and workload results are in
+> [m0-ovh-nested-kvm.md](m0-ovh-nested-kvm.md). Everything below remains the historical record of the
+> GitHub Actions attempts and is not edited.
+
 Status: local preparation evidence was recorded 2026-12-12 against HEAD `2585447`. The first GitHub
 Actions dispatch ran commit `d92cd7d` (`d92cd7da6ec1141fe72ebab63c7abcef1be8e753`). The second
 dispatch ([run 49003806890](https://github.com/psousaj/manyforge/actions/runs/49003806890), job
