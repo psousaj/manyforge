@@ -7,6 +7,7 @@ import { createAuthCrypto, type ProvisionError, type ProvisionResult } from "@ma
 import { ProjectAuthStore, openStorage, type Storage } from "@manyforge/storage";
 import type { AuthAdmin } from "./app";
 import type { McpConfig, ServerMode } from "./config";
+import { prepareStagingRoot } from "./mcp-uploads";
 import { createServer, type CreateServerOptions, type Server, type TuningOptions } from "./server";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE } from "./upload-format";
 
@@ -169,6 +170,8 @@ export type Env = {
   readonly artifacts: ArtifactStore;
   readonly workDir: string;
   readonly storeRoot: string;
+  /** `<workDir>/mcp-staging`, where remote uploads are staged. */
+  readonly stagingRoot: string;
   readonly internalErrors: unknown[];
   readonly clock: { now: number };
   readonly adminToken: string;
@@ -185,6 +188,7 @@ export async function setup(
     readonly mcp?: McpConfig;
     readonly oauthTuning?: NonNullable<CreateServerOptions["oauthTuning"]>;
     readonly trustedProxies?: readonly string[];
+    readonly uploadTuning?: NonNullable<CreateServerOptions["uploadTuning"]>;
   } = {},
 ): Promise<Env> {
   const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", ...serverTuning } = tuning;
@@ -203,6 +207,8 @@ export async function setup(
   const clock = { now: NOW };
   const internalErrors: unknown[] = [];
   const auth = makeAuth?.(storage);
+  const stagingRoot = join(workDir, "mcp-staging");
+  if (serverTuning.mcp !== undefined) await prepareStagingRoot(stagingRoot);
   const server = createServer({
     config:
       layout === "flat"
@@ -219,6 +225,7 @@ export async function setup(
     artifacts,
     clock: () => clock.now,
     onInternalError: (error) => internalErrors.push(error),
+    ...(serverTuning.mcp !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     ...(auth !== undefined ? { authAdmin: auth } : {}),
     ...serverTuning,
     limits,
@@ -231,6 +238,7 @@ export async function setup(
     artifacts,
     workDir,
     storeRoot,
+    stagingRoot,
     internalErrors,
     clock,
     adminToken,

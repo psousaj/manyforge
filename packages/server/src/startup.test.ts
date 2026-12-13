@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openStorage, TokenStore } from "@manyforge/storage";
 import { ConfigError, loadConfig, startServer, type ServerConfig } from "./index";
 import { createServer } from "./server";
-import { setup, MGMT, PREVIEW_BASE, SECRET, SITE_BASE } from "./test-support";
+import { setup, MGMT, PREVIEW_BASE, SECRET, SITE_BASE, testMcpConfig } from "./test-support";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE, encodeArtifactUpload } from "./upload-format";
 
 const GOOD_ENV = {
@@ -205,6 +205,38 @@ describe("startServer", () => {
     await expect(startServer(configFor(join(await root(), "missing")))).rejects.toThrow(/existing directory/);
     await expect(startServer(configFor(await root(0o750)))).rejects.toThrow(/0700/);
     await expect(startServer(configFor(await root(0o707)))).rejects.toThrow(/0700/);
+  });
+
+  test("with the remote MCP endpoint: staged uploads of a previous run are purged, the staging root is 0700, and it is removed on stop", async () => {
+    const dataRoot = await root();
+    await mkdir(join(dataRoot, "mcp-staging", "mfu_stale"), { recursive: true });
+    await writeFile(join(dataRoot, "mcp-staging", "mfu_stale", "0"), "left over from a crash");
+    const running = await startServer({ ...configFor(dataRoot), mcp: await testMcpConfig(), trustedProxies: [] }, { print: () => undefined });
+    try {
+      expect(await readdir(join(dataRoot, "mcp-staging"))).toEqual([]);
+      expect((await stat(join(dataRoot, "mcp-staging"))).mode & 0o777).toBe(0o700);
+      const origin = `http://127.0.0.1:${running.port}`;
+      const via = (path: string, init: RequestInit = {}) => fetch(`${origin}${path}`, { ...init, redirect: "manual", headers: { ...(init.headers as object), host: MGMT } });
+      expect((await via("/.well-known/oauth-authorization-server")).status).toBe(200);
+      const unauthenticated = await via("/mcp", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+      expect(unauthenticated.status).toBe(401);
+      expect(unauthenticated.headers.get("www-authenticate")).toContain("resource_metadata=");
+    } finally {
+      await running.stop();
+    }
+    expect(await readdir(dataRoot)).not.toContain("mcp-staging");
+  });
+
+  test("without the operator password there is no staging directory and no OAuth surface", async () => {
+    const dataRoot = await root();
+    const running = await startServer(configFor(dataRoot), { print: () => undefined });
+    try {
+      expect(await readdir(dataRoot)).not.toContain("mcp-staging");
+      const res = await fetch(`http://127.0.0.1:${running.port}/.well-known/oauth-authorization-server`, { headers: { host: MGMT } });
+      expect(res.status).toBe(404);
+    } finally {
+      await running.stop();
+    }
   });
 
   test("real Bun.serve smoke: bootstrap token once, full journey over HTTP on loopback", async () => {

@@ -62,6 +62,8 @@ import type { McpConfig, ServerConfig } from "./config";
 import { createOAuthServer, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
 import { InternalCredentials } from "./internal-credentials";
 import { createMcpEndpoint, type McpEndpoint } from "./mcp-endpoint";
+import { UploadStaging, prepareStagingRoot, type UploadStagingOptions } from "./mcp-uploads";
+import { createRemoteUploadTools } from "@manyforge/mcp-tools";
 import { ApiError, errorResponse } from "./errors";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
@@ -95,6 +97,10 @@ export type CreateServerOptions = TuningOptions & {
    * any unknown path on the management host.
    */
   readonly mcp?: McpConfig;
+  /** Where the remote upload tools stage files (`<dataRoot>/mcp-staging`); required with `mcp`. See `prepareStagingRoot`. */
+  readonly mcpStagingRoot?: string;
+  /** Limits and timings of the remote upload staging; for tests and tuning. */
+  readonly uploadTuning?: Partial<Omit<UploadStagingOptions, "root" | "limits" | "now">>;
   /** Limits and the password verifier of the authorization server; for tests and tuning. */
   readonly oauthTuning?: Partial<Pick<OAuthServerDeps, "limits" | "verifyPassword">>;
 };
@@ -105,6 +111,10 @@ export type Server = {
   readonly tokens: TokenStore;
   /** OAuth clients, grants and tokens of the remote MCP endpoint (used by the authorization server). */
   readonly oauth: OAuthStore;
+  /** Removes expired remote-upload sessions and their staged files. Call it periodically. */
+  readonly sweepUploads: () => Promise<void>;
+  /** Deletes all staged remote uploads (shutdown). */
+  readonly shutdownUploads: () => Promise<void>;
   /** In-process credentials of live `/mcp` requests; empty between requests (tests assert it). */
   readonly internalCredentials: InternalCredentials;
   /** Largest request body any route accepts; use as the transport-level cap. */
@@ -209,6 +219,13 @@ export function createServer(options: CreateServerOptions): Server {
           ...options.oauthTuning,
         });
 
+  if (options.mcp !== undefined && options.mcpStagingRoot === undefined) {
+    throw new TypeError("mcpStagingRoot is required when the remote MCP endpoint is enabled");
+  }
+  const staging =
+    options.mcpStagingRoot === undefined
+      ? undefined
+      : new UploadStaging({ root: options.mcpStagingRoot, limits, now: clock, ...options.uploadTuning });
   const mcpEndpoint: McpEndpoint | undefined =
     options.mcp === undefined
       ? undefined
@@ -221,6 +238,10 @@ export function createServer(options: CreateServerOptions): Server {
           app,
           allowedOrigins: options.mcp.allowedOrigins,
           allowStaticTokens: options.mcp.allowStaticTokens,
+          extraTools: (context) =>
+            staging === undefined
+              ? []
+              : createRemoteUploadTools(staging.hooksFor(context.grantId ?? `static:${JSON.stringify(context.scope)}`, context.client)),
           onInternalError,
         });
 
@@ -249,6 +270,8 @@ export function createServer(options: CreateServerOptions): Server {
     tokens,
     oauth,
     internalCredentials: internal,
+    sweepUploads: async () => staging?.sweep(),
+    shutdownUploads: async () => staging?.shutdown(),
     maxRequestBodyBytes: maxUploadBodyBytes(limits),
     decideCertificate: createCertificateDecider({
       managementHost: config.managementHost,
@@ -431,10 +454,15 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   let askListener: ReturnType<typeof Bun.serve> | undefined;
   let authRuntime: AuthRuntime | undefined;
   let dataRuntime: DataRuntime | undefined;
+  let uploadSweeper: ReturnType<typeof setInterval> | undefined;
+  let shutdownUploads: (() => Promise<void>) | undefined;
   try {
     const artifacts = await openArtifactStore({ root: storeRoot, limits });
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage);
     if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
+    const stagingRoot = config.mcp === undefined ? undefined : join(config.dataRoot, "mcp-staging");
+    // Staged uploads never survive a restart: anything left from a previous run is deleted first.
+    if (stagingRoot !== undefined) await prepareStagingRoot(stagingRoot);
     const server = createServer({
       ...options,
       config,
@@ -444,7 +472,13 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       trustedProxies: config.trustedProxies,
       ...(authRuntime !== undefined ? { auth: authRuntime.manager, authAdmin: authRuntime.admin } : {}),
       ...(config.mcp !== undefined ? { mcp: config.mcp } : {}),
+      ...(stagingRoot !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     });
+    if (config.mcp !== undefined) {
+      uploadSweeper = setInterval(() => void server.sweepUploads().catch(() => console.error("manyforge-mcp: sweeping staged uploads failed")), 60_000);
+      uploadSweeper.unref();
+      shutdownUploads = server.shutdownUploads;
+    }
     if (config.mcp !== undefined && config.trustedProxies.length === 0) {
       console.error(
         "manyforge-mcp: MANYFORGE_TRUSTED_PROXIES is not set; OAuth rate limits use the connecting address, which is a proxy's behind one (required before exposure)",
@@ -489,8 +523,10 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       }
     }
   } catch (error) {
+    clearInterval(uploadSweeper);
     await askListener?.stop(true);
     await listener?.stop(true);
+    await shutdownUploads?.().catch(() => undefined);
     await dataRuntime?.close();
     await authRuntime?.close();
     storage.close();
@@ -504,8 +540,10 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     hostname: bound.hostname ?? config.listenAddress,
     port: bound.port ?? config.listenPort,
     stop: async () => {
+      clearInterval(uploadSweeper);
       await ask?.stop(true);
       await bound.stop(true);
+      await shutdownUploads?.().catch(() => undefined);
       await data?.close();
       await runtime?.close();
       storage.close();

@@ -1,19 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createHash, randomBytes } from "node:crypto";
-import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import { createHash } from "node:crypto";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { OAuthClientInformationMixed, OAuthClientMetadata, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import type { OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { createClient, ManyForgeApiError } from "@manyforge/sdk";
 import { createManagementApp, type ManagementDeps } from "./app";
-import { api, createProject, MGMT, OPERATOR_PASSWORD, setup, testMcpConfig, type Env } from "./test-support";
+import { authorizedClient as authorizedClientFor, browser as browserFor, connectWith as connectWithFor, Provider, REDIRECT, RESOURCE, ISSUER } from "./mcp-test-support";
+import { api, createProject, MGMT, setup, testMcpConfig, type Env } from "./test-support";
 
-const ISSUER = `https://${MGMT}`;
-const RESOURCE = `${ISSUER}/mcp`;
-const REDIRECT = "http://127.0.0.1:8123/cb";
 const HOUR = 3_600_000;
-const COOKIE = "__Host-mf_consent";
 
 let env: Env;
 beforeEach(async () => {
@@ -48,88 +45,9 @@ async function http(path: string, init: RequestInit = {}) {
   return { status: response.status, headers: response.headers, text, json: parsed };
 }
 
-/** An in-memory `OAuthClientProvider`: what a real MCP client keeps between its HTTP calls. */
-class Provider implements OAuthClientProvider {
-  info: OAuthClientInformationMixed | undefined;
-  saved: OAuthTokens | undefined;
-  verifier: string | undefined;
-  authorizationUrl: URL | undefined;
-  readonly stateValue = "state-" + randomBytes(6).toString("hex");
-  readonly tokenHistory: OAuthTokens[] = [];
-  get redirectUrl() {
-    return REDIRECT;
-  }
-  get clientMetadata(): OAuthClientMetadata {
-    return {
-      redirect_uris: [REDIRECT],
-      client_name: "e2e agent",
-      token_endpoint_auth_method: "none",
-      grant_types: ["authorization_code", "refresh_token"],
-      response_types: ["code"],
-    };
-  }
-  state() {
-    return this.stateValue;
-  }
-  clientInformation() {
-    return this.info;
-  }
-  saveClientInformation(info: OAuthClientInformationMixed) {
-    this.info = info;
-  }
-  tokens() {
-    return this.saved;
-  }
-  saveTokens(tokens: OAuthTokens) {
-    this.saved = tokens;
-    this.tokenHistory.push(tokens);
-  }
-  redirectToAuthorization(url: URL) {
-    this.authorizationUrl = url;
-  }
-  saveCodeVerifier(verifier: string) {
-    this.verifier = verifier;
-  }
-  codeVerifier() {
-    return this.verifier as string;
-  }
-}
-
-/** The browser leg: opens the authorization URL, types the password, returns the redirect target. */
-async function browser(authorizationUrl: URL, scope: string): Promise<URL> {
-  const page = await inProcess(authorizationUrl);
-  expect(page.status).toBe(200);
-  const html = await page.text();
-  const field = (name: string) => new RegExp(`name="${name}" value="([^"]*)"`).exec(html)?.[1] as string;
-  const cookie = /(__Host-mf_consent=[^;]+)/.exec(page.headers.get("set-cookie") as string)?.[1] as string;
-  const done = await inProcess(`${ISSUER}/oauth/authorize`, {
-    method: "POST",
-    redirect: "manual",
-    headers: { "content-type": "application/x-www-form-urlencoded", origin: ISSUER, "sec-fetch-site": "same-origin", cookie },
-    body: new URLSearchParams({ rid: field("rid"), csrf: field("csrf"), scope, password: OPERATOR_PASSWORD, decision: "allow" }),
-  });
-  expect(done.status).toBe(303);
-  return new URL(done.headers.get("location") as string);
-}
-
-const connectWith = async (provider: Provider) => {
-  const client = new Client({ name: "e2e", version: "0.0.0" });
-  const transport = new StreamableHTTPClientTransport(new URL(RESOURCE), { authProvider: provider, fetch: inProcess });
-  await client.connect(transport);
-  return { client, transport };
-};
-
-/** Runs the whole OAuth dance with the SDK client and returns a connected one. */
-async function authorizedClient(scope = "admin") {
-  const provider = new Provider();
-  const first = new Client({ name: "e2e", version: "0.0.0" });
-  const firstTransport = new StreamableHTTPClientTransport(new URL(RESOURCE), { authProvider: provider, fetch: inProcess });
-  await expect(first.connect(firstTransport)).rejects.toBeInstanceOf(UnauthorizedError);
-  const redirect = await browser(provider.authorizationUrl as URL, scope);
-  await firstTransport.finishAuth(redirect.searchParams.get("code") as string);
-  const { client, transport } = await connectWith(provider);
-  return { provider, client, transport, redirect };
-}
+const authorizedClient = (scope = "admin") => authorizedClientFor(env, scope);
+const connectWith = (provider: Provider) => connectWithFor(env, provider);
+const browser = (url: URL, scope: string) => browserFor(env, url, scope);
 
 type ToolReply = { isError?: boolean; structuredContent?: any; content: { type: string; text: string }[] };
 const call = async (client: Client, name: string, args: Record<string, unknown> = {}) => (await client.callTool({ name, arguments: args })) as unknown as ToolReply;
@@ -167,8 +85,9 @@ describe("remote MCP end to end, with the SDK client", () => {
     expect(provider.saved?.access_token).toMatch(/^mfat_/);
     const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
     expect(names).toEqual([
-      "create_preview", "create_project", "delete_preview", "get_auth_config", "get_guide", "get_releases", "list_oauth_clients",
-      "publish", "remove_auth_provider", "revoke_oauth_client", "rollback", "set_auth_enabled", "set_auth_provider",
+      "abort_upload", "begin_upload", "create_preview", "create_project", "delete_preview", "finish_upload", "get_auth_config", "get_guide",
+      "get_releases", "list_oauth_clients", "publish", "put_files", "remove_auth_provider", "revoke_oauth_client", "rollback",
+      "set_auth_enabled", "set_auth_provider",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");
