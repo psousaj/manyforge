@@ -152,6 +152,7 @@ A failed call returns `isError` and JSON `{"error": {"kind", "code", "message", 
 | `rollout_in_progress` (409) | Another rollout of this project is still running. | `get_runtime_status` or `get_rollout`, wait for it to end, then retry once. |
 | `runtime_capacity` (503) | The server has no room for another instance (`details.reason`). | Wait `retryAfterSeconds`, retry once. Tell the user if it persists: a preview may be taking the slot, `delete_preview` frees it. |
 | `runtime_unavailable` (503) | This server does not run dynamic apps, or the runtime is not ready. | Tell the user. Do not retry in a loop. |
+| `too_many_previews` (429) | This project started too many previews in the last 10 minutes (10 are allowed). | Wait `retryAfterSeconds`, then retry once; reuse a running preview instead of creating new ones. |
 | `rollout_not_found` (404) | Unknown rollout, or another project's. | Use the `rolloutId` from `publish`, `rollback`, `update_env` or `get_runtime_status`. |
 | `env_unavailable` (503) | Environment values are not configured on this server, or the stored ones cannot be read. | Tell the user. Do not retry. |
 | `too_many_uploads` (429) | Too many uploads are running. | Wait `retryAfterSeconds` (or a few seconds), then retry once. |

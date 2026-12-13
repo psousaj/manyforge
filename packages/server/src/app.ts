@@ -76,6 +76,7 @@ import {
   rolloutFailure,
   rolloutView,
   runtimeUnavailable,
+  tooManyPreviews,
   type HostingBackend,
   type PreviewInstanceState,
 } from "./hosting-api";
@@ -639,6 +640,8 @@ export function createManagementApp(deps: ManagementDeps) {
         return capacityError(outcome.refusal);
       case "env_incomplete":
         return envIncomplete(outcome.missing, { scope: "preview" });
+      case "rate_limited":
+        return tooManyPreviews(outcome.retryAfterSeconds);
       case "artifact_not_found":
         return new ApiError(404, "artifact_not_found", "no such artifact in this project");
       case "unknown":

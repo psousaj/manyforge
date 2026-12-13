@@ -150,6 +150,40 @@ describe("previews of dynamic artifacts", () => {
     expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).status).toBe(201);
   });
 
+  test("too many preview starts for one project is 429 too_many_previews with Retry-After, and the preview is not created", async () => {
+    const e = await start({ config: { maxInstances: 16, maxMemoryMiB: 8192 } });
+    const { id, token } = await createProject(e);
+    const digest = await uploadSite(e, id, token, site("v1"));
+    for (let i = 0; i < 10; i++) expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).status).toBe(201);
+    const refused = await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 });
+    expect([refused.status, refused.json.error.code]).toEqual([429, "too_many_previews"]);
+    expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(refused.json.error.details.retryAfterSeconds).toBeGreaterThan(0);
+    expect(previewCount(e)).toBe(10);
+    const other = await createProject(e);
+    const otherDigest = await uploadSite(e, other.id, other.token, site("o"));
+    expect((await rest(e, other.token, "POST", `/v1/projects/${other.id}/previews`, { digest: otherDigest, ttlSeconds: 3600 })).status).toBe(201);
+  });
+
+  test("a second queued publish is 409 rollout_in_progress at once", async () => {
+    const e = await start({ rolloutWaitMs: 30, config: { maxInstances: 4, maxMemoryMiB: 1024 } });
+    const { id, token, digest: v1 } = await liveRelease(e, "v1");
+    const v2 = await uploadSite(e, id, token, site("v2"));
+    await approvedPreview(e, id, token, v2);
+    const v3 = await uploadSite(e, id, token, site("v3"));
+    await approvedPreview(e, id, token, v3);
+    // no fake time passes in these calls: the first is running, the second queued, the third refused
+    const first = api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v2, expectedCurrentDigest: v1 });
+    await Bun.sleep(10);
+    const second = api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v3, expectedCurrentDigest: v1 });
+    await Bun.sleep(10);
+    const third = await api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v3, expectedCurrentDigest: v1 });
+    expect([third.status, third.json.error.code]).toEqual([409, "rollout_in_progress"]);
+    await e.hosting.clock.advance(60_000);
+    await Promise.all([first, second]);
+    await e.hosting.clock.advance(60_000);
+  });
+
   test("runtime_capacity is a 503 with Retry-After and leaves nothing behind", async () => {
     const e = await start({ config: { maxInstances: 1 } });
     const { id, token, digest } = await liveRelease(e);

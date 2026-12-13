@@ -42,7 +42,7 @@ import {
   type RuntimeInstanceStore,
 } from "@manyforge/storage";
 import { checkFloors, type AdmissionRefusal, type HostProbe } from "./admission";
-import { Mutex, type Clock } from "./clock";
+import { Mutex, type Clock, type Lane } from "./clock";
 import type { HostingConfig } from "./config";
 import type { HealthProbe } from "./health";
 import { LogRing, OutputBudget, PERSISTED_LOG_BYTES, PersistentLogs, Redactor, RetiredRings, compileRedaction, type CompiledRedaction, type LogLine } from "./logs";
@@ -78,6 +78,11 @@ export const PREVIEW_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
 export const PRODUCTION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 export const PRODUCTION_RECYCLE_AFTER_MS = PRODUCTION_LIFETIME_MS - 60 * 60 * 1000; // 6 days 23 hours
 export const RECYCLE_RETRY_MS = 15 * 60 * 1000;
+/** A project may start this many previews per window (restarting a stopped one counts); more is `rate_limited`. */
+export const PREVIEW_STARTS_PER_WINDOW = 10;
+export const PREVIEW_START_WINDOW_MS = 10 * 60 * 1000;
+/** Per project: one running and one queued publish, rollback or env apply; anything more is `rollout_in_progress`. */
+export const MAX_QUEUED_ROLLOUT_CALLS = 2;
 /** A production VM that no rolling recycle could replace is replaced in place this long before the adapter halts it. */
 export const IN_PLACE_RECYCLE_LEAD_MS = 10 * 60 * 1000;
 export const DRAIN_TIMEOUT_MS = 30_000;
@@ -555,7 +560,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         await fail(live, "crashloop");
         return;
       }
-      const outcome = await provisionLive(live);
+      const outcome = await provisionLive(live, "high");
       if (outcome !== "ready" && !isClosed(live)) await fail(live, "crashloop");
       return;
     }
@@ -568,6 +573,7 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   /** Re-serves the workload in the same VM. */
   async function reserve(live: Live): Promise<void> {
+    // Same-VM restarts are recovery work: they go ahead of queued provisioning.
     await provisioning.run(async () => {
       if (live.state !== "restarting" || closed) return;
       if (live.sandboxId === undefined) return;
@@ -581,7 +587,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       // Count the failed attempt like an exit, outside the provisioning lock.
       const code = typeof outcome === "object" && outcome.exitCode !== undefined ? outcome.exitCode : null;
       background(onExit(live, code));
-    });
+    }, "high");
   }
 
   function handleServeExit(sandboxId: SandboxId, _port: number, exitCode: number | null): void {
@@ -622,7 +628,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   // ---------------------------------------------------------------------------------------------- provisioning
 
   /** Creates the VM (if there is none), delivers the artifact, serves and gates. One provision at a time. */
-  async function provisionLive(live: Live): Promise<"ready" | "health_gate_failed" | "provision_failed"> {
+  async function provisionLive(live: Live, lane: Lane = "normal"): Promise<"ready" | "health_gate_failed" | "provision_failed"> {
     return provisioning.run(async () => {
       if (isClosed(live) || closed) return "provision_failed";
       try {
@@ -655,7 +661,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         }
         return "provision_failed";
       }
-    });
+    }, lane);
   }
 
   /** Ends an instance for good: its VM is destroyed, its ring retained, its status final. */
@@ -716,6 +722,24 @@ export function createSupervisor(deps: SupervisorDeps) {
     readonly expiresAt: number;
   };
 
+  /** Start times of recent previews per project (sliding window). Returns the retry time when the limit is reached. */
+  const previewStarts = new Map<string, number[]>();
+  function previewStartLimit(projectId: string): number | undefined {
+    const now = clock.now();
+    const recent = (previewStarts.get(projectId) ?? []).filter((at) => at > now - PREVIEW_START_WINDOW_MS);
+    if (recent.length >= PREVIEW_STARTS_PER_WINDOW) {
+      previewStarts.set(projectId, recent);
+      return Math.max(1, Math.ceil(((recent[0] as number) + PREVIEW_START_WINDOW_MS - now) / 1000));
+    }
+    previewStarts.set(projectId, recent);
+    return undefined;
+  }
+  const noteDynamicPreviewStart = (projectId: string): void => {
+    const list = previewStarts.get(projectId) ?? [];
+    list.push(clock.now());
+    previewStarts.set(projectId, list);
+  };
+
   async function startPreview(args: PreviewStart): Promise<PreviewStartOutcome> {
     assertOpen();
     const hash = args.previewHash;
@@ -723,6 +747,9 @@ export function createSupervisor(deps: SupervisorDeps) {
     if (existing !== undefined && lives.has(existing)) return { ok: true, state: "already", instanceId: existing };
     const lifetime = Math.min(args.expiresAt - clock.now(), PREVIEW_MAX_LIFETIME_MS);
     if (lifetime <= 0) return { ok: false, reason: "unknown" };
+    // Only starts that would use a VM count: a static preview or a refused one is cheap.
+    const limited = previewStartLimit(args.projectId);
+    if (limited !== undefined) return { ok: false, reason: "rate_limited", retryAfterSeconds: limited };
     const desc = await descriptorOf(args.projectId, args.digest);
     if (desc === "artifact_not_found") return { ok: false, reason: "artifact_not_found" };
     if (desc === undefined) return { ok: true, state: "static", instanceId: undefined };
@@ -734,6 +761,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     // Re-check: `admit` may have awaited, and a concurrent call may have started this preview meanwhile.
     const raced = previewInstances.get(hash);
     if (raced !== undefined && lives.has(raced)) return { ok: true, state: "already", instanceId: raced };
+    noteDynamicPreviewStart(args.projectId); // counted once it is certain a VM will be started
     const values = deps.env.values(args.projectId, "preview", revision === 0 ? undefined : revision);
     const id = newId("rin");
     const record = deps.instances.create({
@@ -1016,7 +1044,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       await destroySandbox(live);
       live.stopping = undefined;
       renewLifetime(live);
-      const outcome = await provisionLive(live);
+      const outcome = await provisionLive(live, "high");
       if (outcome === "ready") {
         scheduleRecycle(live);
         return;
@@ -1028,6 +1056,25 @@ export function createSupervisor(deps: SupervisorDeps) {
   /** One rollout per project at a time (the database also enforces it with a partial unique index). */
   function rolloutExclusive<T>(projectId: string, work: () => Promise<T>): Promise<T> {
     return lockFor(projectId).run(work);
+  }
+
+  /** Calls from outside (publish, rollback, env apply) per project, running or queued. */
+  const outstandingCalls = new Map<string, number>();
+  /**
+   * `rolloutExclusive` for the public calls: a project has at most one running and one queued call, so one caller
+   * cannot pile up an unbounded queue behind a slow candidate; the next is refused at once.
+   */
+  async function rolloutCall(projectId: string, work: () => Promise<RolloutOutcome>): Promise<RolloutOutcome> {
+    const outstanding = outstandingCalls.get(projectId) ?? 0;
+    if (outstanding >= MAX_QUEUED_ROLLOUT_CALLS) return { ok: false, reason: "rollout_in_progress" };
+    outstandingCalls.set(projectId, outstanding + 1);
+    try {
+      return await rolloutExclusive(projectId, work);
+    } finally {
+      const left = (outstandingCalls.get(projectId) ?? 1) - 1;
+      if (left <= 0) outstandingCalls.delete(projectId);
+      else outstandingCalls.set(projectId, left);
+    }
   }
 
   // ---------------------------------------------------------------------------------------------- reconciliation
@@ -1135,7 +1182,7 @@ export function createSupervisor(deps: SupervisorDeps) {
 
     /** Publishes `digest`: starts a candidate, health-gates it, moves the pointer, swaps routes, drains the old one. */
     publish(args: { readonly projectId: string; readonly digest: string; readonly expectedCurrentDigest: string | null }): Promise<RolloutOutcome> {
-      return rolloutExclusive(args.projectId, async () => {
+      return rolloutCall(args.projectId, async () => {
         const current = deps.releases.current(args.projectId);
         if (current?.digest === args.digest && this.productionHealthy(args.projectId)) {
           return { ok: true, changed: false, release: current, rolloutId: undefined } as RolloutOutcome;
@@ -1146,7 +1193,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     },
 
     rollback(args: { readonly projectId: string; readonly toDigest: string; readonly expectedCurrentDigest: string | null }): Promise<RolloutOutcome> {
-      return rolloutExclusive(args.projectId, async () => {
+      return rolloutCall(args.projectId, async () => {
         const current = deps.releases.current(args.projectId);
         if (current?.digest === args.toDigest && this.productionHealthy(args.projectId)) {
           return { ok: true, changed: false, release: current, rolloutId: undefined } as RolloutOutcome;
@@ -1158,7 +1205,7 @@ export function createSupervisor(deps: SupervisorDeps) {
 
     /** Rolls production to the newest environment revision (no-op when it already runs it). */
     applyEnv(args: { readonly projectId: string }): Promise<RolloutOutcome> {
-      return rolloutExclusive(args.projectId, async () => {
+      return rolloutCall(args.projectId, async () => {
         const current = deps.releases.current(args.projectId);
         if (current === undefined) return noProduction();
         const desc = await descriptorOf(args.projectId, current.digest);

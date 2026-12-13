@@ -96,6 +96,12 @@ export function capacityError(refusal: AdmissionRefusal, extra: Record<string, u
   });
 }
 
+export const tooManyPreviews = (retryAfterSeconds: number) =>
+  new ApiError(429, "too_many_previews", "too many previews were started for this project recently; retry later", {
+    details: { retryAfterSeconds },
+    headers: retryAfter(retryAfterSeconds),
+  });
+
 export const runtimeUnavailable = () =>
   new ApiError(503, "runtime_unavailable", "dynamic hosting is not available on this server", { headers: retryAfter(30) });
 

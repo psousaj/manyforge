@@ -105,6 +105,8 @@ export type PreviewStartOutcome =
   | { readonly ok: true; readonly state: "starting" | "already" | "static"; readonly instanceId: string | undefined }
   | { readonly ok: false; readonly reason: "runtime_capacity"; readonly refusal: AdmissionRefusal }
   | { readonly ok: false; readonly reason: "env_incomplete"; readonly missing: readonly string[] }
+  /** Too many preview starts for this project in the window; try again after `retryAfterSeconds`. */
+  | { readonly ok: false; readonly reason: "rate_limited"; readonly retryAfterSeconds: number }
   | { readonly ok: false; readonly reason: "unknown_runtime" | "artifact_not_found" | "unknown" };
 
 export type RolloutFailure =
