@@ -41,6 +41,7 @@
       "name": "@manyforge/boxlite-runtime",
       "dependencies": {
         "@boxlite-ai/boxlite": "0.16.4",
+        "@manyforge/artifacts": "workspace:*",
         "@manyforge/sandbox": "workspace:*",
       },
     },

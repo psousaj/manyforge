@@ -1,5 +1,13 @@
 export { BoxliteSandboxRuntime } from "./runtime";
-export type { BoxliteRuntimeLimits, BoxliteRuntimeOptions } from "./runtime";
+export type { BoxliteRuntimeLimits, BoxliteRuntimeOptions, DeliverArtifactOptions, DeliveredArtifact } from "./runtime";
+export { ArtifactDeliveryError, writeDeterministicTar } from "./tar";
+export type {
+  ArtifactDeliveryErrorCode,
+  StagedTar,
+  TarContent,
+  TarFileInput,
+  TarLimits,
+} from "./tar";
 export { BoxliteFailure, mapBoxliteError, sanitizeDiagnostic } from "./errors";
 export {
   DENY_ALL_EGRESS_ALLOWLIST,

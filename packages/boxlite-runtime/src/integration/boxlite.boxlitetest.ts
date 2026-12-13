@@ -4,7 +4,7 @@
  * 1 vCPU each, 1 GiB disk each. Nothing here is mocked.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
@@ -13,7 +13,8 @@ import { findBoxProcesses } from "../procfs";
 import type { ReconcileReport } from "../reconcile";
 import { discoverBoxliteCgroupDirs } from "../reconcile";
 import { BoxliteSandboxRuntime } from "../runtime";
-import { IMAGE, assertKvm, hostAddresses, listeners, openRuntime, paths, text } from "./support";
+import type { TarFileInput } from "../tar";
+import { IMAGE, assertKvm, hostAddresses, listeners, openRuntime, paths, serveExits, serveHooks, serveOutput, text, workDir } from "./support";
 
 const TIMEOUT = 240_000;
 const exec = { timeoutMs: 60_000, maxOutputBytes: 64 * 1024 };
@@ -154,7 +155,7 @@ describe("startup reconciliation after the controller is SIGKILLed", () => {
       const planted = Bun.spawn([process.execPath, join(import.meta.dir, "foreign.ts")], { env: { ...process.env }, stdout: "pipe", stderr: "inherit" });
       expect((await new Response(planted.stdout).text()).trim()).toBe("planted");
       await planted.exited;
-      const runtime = await openRuntime({ isOwnerLive: (owner) => owner.deploymentId !== "dep_gone" });
+      const runtime = await openRuntime({ isOwnerLive: (owner) => owner.deploymentId !== "dep_gone", ...serveHooks });
       current = runtime;
       expect(runtime.reconciliation.removedUnownedBoxes.length).toBe(1); // foreign-box
       expect(runtime.reconciliation.removedGoneBoxes).toEqual([]);
@@ -504,3 +505,267 @@ describe("serving a workload", () => {
   );
 });
 
+const DELIVERY_LIMITS = { maxEntries: 5000, maxTotalBytes: 64 * 1024 * 1024, maxPathBytes: 512 };
+
+/** Lists the files under `roots` (as host paths) that contain any of the byte patterns; throws if grep itself failed. */
+function filesContaining(patterns: readonly string[], roots: readonly string[]): string[] {
+  const { scratch } = paths();
+  const patternFile = join(scratch, `patterns-${Math.random().toString(16).slice(2)}`);
+  writeFileSync(patternFile, `${patterns.join("\n")}\n`, { mode: 0o600 });
+  try {
+    // -a: binary files count, -D skip: no sockets/devices, -F: fixed strings, no symlink following (-r).
+    const run = Bun.spawnSync(["grep", "-r", "-a", "-l", "-F", "-D", "skip", "-f", patternFile, ...roots], { stdout: "pipe", stderr: "pipe" });
+    if (run.exitCode === 1) return [];
+    if (run.exitCode !== 0) throw new Error(`grep failed (${run.exitCode}): ${run.stderr.toString().slice(0, 500)}`);
+    return run.stdout.toString().split("\n").filter((line) => line.length > 0);
+  } finally {
+    rmSync(patternFile, { force: true });
+  }
+}
+
+describe("artifact delivery and workload output", () => {
+  test(
+    "a 2,000-file artifact is delivered with a pinned tar and unpacks byte for byte with the right owner and modes",
+    async () => {
+      const { scratch } = paths();
+      const source = join(scratch, "site-2000");
+      rmSync(source, { recursive: true, force: true });
+      mkdirSync(source, { recursive: true });
+      const expected = new Map<string, string>();
+      const files: TarFileInput[] = [];
+      const longDir = `${"very-long-directory-name-".repeat(5)}end`; // 125 bytes: PAX in the tar
+      for (let i = 0; i < 2000; i += 1) {
+        const relative =
+          i < 40
+            ? `${longDir}/section-${i % 4}/page-${i}.html`
+            : i === 40
+              ? "ünïcödé/café.txt"
+              : `site/d${i % 23}/s${i % 7}/file-${i}.txt`;
+        const content = Buffer.from(`file ${i}\n`.repeat(1 + (i % 50)));
+        const hostPath = join(source, `${i}.bin`);
+        writeFileSync(hostPath, content);
+        const sha256 = createHash("sha256").update(content).digest("hex");
+        expected.set(relative, sha256);
+        files.push({ path: relative, size: content.length, sha256, open: () => Bun.file(hostPath).stream() });
+      }
+
+      const runtime = shared();
+      const before = serveOutput.length;
+      await withSandbox(runtime, spec(), async (id) => {
+        const started = Date.now();
+        const delivered = await runtime.deliverArtifact(id, files, { limits: DELIVERY_LIMITS });
+        const elapsed = Date.now() - started;
+        console.log(
+          `delivery files=${delivered.files} dirs=${delivered.directories} tarBytes=${delivered.tarBytes} sha256=${delivered.tarSha256.slice(0, 16)} elapsedMs=${elapsed}`,
+        );
+        expect(delivered).toMatchObject({ files: 2000, targetDir: "/app", guestTarballRemoved: true });
+        expect(delivered.tarBytes).toBeGreaterThan(2000 * 512);
+
+        const listing = await runtime.exec(id, ["sh", "-c", "cd /app && find . -type f -exec sha256sum {} +"], { timeoutMs: 120_000, maxOutputBytes: 1024 * 1024 });
+        expect(listing.outputTruncated).toBe(false);
+        expect(listing.exitCode).toBe(0);
+        const actual = new Map<string, string>();
+        for (const line of text(listing.stdout).split("\n")) {
+          const match = /^([0-9a-f]{64})  \.\/(.+)$/.exec(line);
+          if (match) actual.set(match[2] as string, match[1] as string);
+        }
+        expect(actual.size).toBe(2000);
+        let wrong = 0;
+        for (const [path, sha256] of expected) if (actual.get(path) !== sha256) wrong += 1;
+        expect(wrong).toBe(0);
+
+        const facts = await sh(
+          runtime,
+          id,
+          [
+            "cd /app",
+            "echo files=$(find . -type f | wc -l)",
+            "echo badfilemode=$(find . -type f ! -perm 644 | wc -l)",
+            "echo baddirmode=$(find . -type d ! -perm 755 | wc -l)",
+            "echo notroot=$(find . ! -user root | wc -l)",
+            "echo special=$(find . ! -type f ! -type d | wc -l)",
+            "echo tarballs=$(ls /var/tmp/manyforge-artifact-* 2>/dev/null | wc -l)",
+          ].join("; "),
+        );
+        expect(facts.out.split("\n")).toEqual(["files=2000", "badfilemode=0", "baddirmode=0", "notroot=0", "special=0", "tarballs=0"]);
+
+        // A list that lies about a digest never reaches the guest.
+        const lying = { ...files[0]!, sha256: "0".repeat(64) };
+        const failure = await runtime.deliverArtifact(id, [lying], { limits: DELIVERY_LIMITS, targetDir: "/never" }).catch((error: unknown) => error);
+        expect((failure as { code?: string }).code).toBe("content_mismatch");
+        expect((await sh(runtime, id, "test -e /never && echo exists || echo absent")).out).toBe("absent");
+      });
+      expect(readdirSync(join(paths().state, "staging"))).toEqual([]);
+      expect(serveOutput.length).toBe(before);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "serve output reaches the hook while the workload runs, and its crash fires the exit hook",
+    async () => {
+      const { scratch } = paths();
+      const dir = join(scratch, "hook-app");
+      mkdirSync(dir, { recursive: true });
+      const serverSource = [
+        "Bun.serve({",
+        "  hostname: '0.0.0.0',",
+        "  port: Number(process.env.PORT),",
+        "  fetch(request) {",
+        "    const path = new URL(request.url).pathname;",
+        "    if (path === '/log') { console.error('chunk-2-stderr'); console.log('chunk-3-stdout'); }",
+        "    if (path === '/crash') { console.log('crashing now'); setTimeout(() => process.exit(9), 100); }",
+        "    return new Response('ok');",
+        "  },",
+        "});",
+        "console.log('chunk-1-stdout');",
+      ].join("\n");
+      const serverPath = join(dir, "server.ts");
+      writeFileSync(serverPath, serverSource);
+      const bytes = Buffer.from(serverSource);
+      const runtime = shared();
+      await withSandbox(runtime, spec({ ports: [3000] }), async (id) => {
+        await runtime.deliverArtifact(
+          id,
+          [{ path: "server.ts", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), open: () => Bun.file(serverPath).stream() }],
+          { limits: DELIVERY_LIMITS },
+        );
+        const endpoint = await runtime.serve(id, { argv: ["bun", "--no-install", "/app/server.ts"], port: 3000, readyTimeoutMs: 60_000, env: { PORT: "3000" }, cwd: "/app" });
+        const mine = (): typeof serveOutput => serveOutput.filter((event) => event.sandboxId === id);
+        const waitFor = async (condition: () => boolean, what: string): Promise<void> => {
+          const deadline = Date.now() + 30_000;
+          while (!condition()) {
+            if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}: ${JSON.stringify(mine())}`);
+            await Bun.sleep(20);
+          }
+        };
+
+        // 1. Output printed at start-up arrives without any further action.
+        await waitFor(() => mine().some((event) => event.text.includes("chunk-1-stdout")), "start-up output");
+        const startupAt = mine().find((event) => event.text.includes("chunk-1-stdout"))!.at;
+        expect(mine().find((event) => event.text.includes("chunk-1-stdout"))).toMatchObject({ stream: "stdout", port: 3000 });
+
+        // 2. Output produced later arrives later, on the right stream, while the process keeps running.
+        await Bun.sleep(1500);
+        const requestedAt = Date.now();
+        expect(await (await fetch(`http://${endpoint.host}:${endpoint.port}/log`, { signal: AbortSignal.timeout(5000) })).text()).toBe("ok");
+        await waitFor(() => mine().some((event) => event.text.includes("chunk-3-stdout")) && mine().some((event) => event.text.includes("chunk-2-stderr")), "request-time output");
+        expect(mine().find((event) => event.text.includes("chunk-2-stderr"))).toMatchObject({ stream: "stderr" });
+        expect(mine().find((event) => event.text.includes("chunk-3-stdout"))!.at).toBeGreaterThanOrEqual(requestedAt - 5);
+        expect(requestedAt - startupAt).toBeGreaterThanOrEqual(1400);
+        expect(serveExits.filter((event) => event.sandboxId === id)).toEqual([]);
+
+        // 3. A crash: exit code 9 reaches the hook once, after the last output.
+        await fetch(`http://${endpoint.host}:${endpoint.port}/crash`, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+        await waitFor(() => serveExits.some((event) => event.sandboxId === id), "the exit hook");
+        await Bun.sleep(500);
+        const exits = serveExits.filter((event) => event.sandboxId === id);
+        expect(exits).toHaveLength(1);
+        expect(exits[0]).toMatchObject({ port: 3000, exitCode: 9 });
+        const crashing = mine().find((event) => event.text.includes("crashing now"))!;
+        expect(crashing.at).toBeLessThanOrEqual(exits[0]!.at);
+        expect(runtime.serveLogs(id, 3000)?.stdout).toContain("crashing now"); // the adapter's own ring still holds it
+        console.log(`hook chunks: ${JSON.stringify(mine().map((event) => [event.stream, event.text]))}`);
+        console.log(`exit hook: code=${exits[0]!.exitCode} msAfterCrashOutput=${exits[0]!.at - crashing.at}`);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a canary secret passed in env is in no file under the BoxLite home or state directory, nor in the controller's output",
+    async () => {
+      const { scratch } = paths();
+      const root = workDir();
+      const home = join(root, "canary-home");
+      const state = join(root, "canary-state");
+      for (const dir of [home, state]) rmSync(dir, { recursive: true, force: true });
+      mkdirSync(home, { recursive: true });
+      const canary = `MFCANARY-${randomBytes(18).toString("hex")}`;
+      const control = `MFCONTROL-${randomBytes(18).toString("hex")}`; // written to the guest disk on purpose
+      const encodings = [canary, Buffer.from(canary).toString("base64"), Buffer.from(canary).toString("hex"), Buffer.from(canary).toString("base64url")];
+
+      // Positive control: the scanner does find a planted value (raw, in a binary-looking file).
+      const plantedDir = join(scratch, "canary-control");
+      mkdirSync(plantedDir, { recursive: true });
+      writeFileSync(join(plantedDir, "blob.bin"), Buffer.concat([Buffer.alloc(4096, 1), Buffer.from(canary), Buffer.alloc(4096, 2)]));
+      expect(filesContaining(encodings, [plantedDir])).toEqual([join(plantedDir, "blob.bin")]);
+      rmSync(plantedDir, { recursive: true, force: true });
+
+      const child = Bun.spawn([process.execPath, join(import.meta.dir, "canary.ts")], {
+        env: { ...process.env, MANYFORGE_CANARY_HOME: home, MANYFORGE_CANARY_STATE: state, MANYFORGE_CANARY_SCRATCH: scratch },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      let stdout = "";
+      let stderr = "";
+      const pump = async (stream: ReadableStream<Uint8Array>, into: (text: string) => void): Promise<void> => {
+        for await (const chunk of stream) into(new TextDecoder().decode(chunk));
+      };
+      const pumps = [pump(child.stdout, (t) => (stdout += t)), pump(child.stderr, (t) => (stderr += t))];
+      try {
+        child.stdin.write(`${canary}\n${control}\n`);
+        child.stdin.flush();
+        const deadline = Date.now() + 200_000;
+        while (!stdout.includes('"ready"')) {
+          if (child.exitCode !== null || Date.now() > deadline) throw new Error(`canary controller did not become ready: ${stdout.slice(0, 500)} ${stderr.slice(0, 500)}`);
+          await Bun.sleep(100);
+        }
+        const ready = JSON.parse(stdout.split("\n").find((line) => line.includes('"ready"')) as string) as { endpoint: { host: string; port: number }; execLength: string };
+        // Positive control: the guest really received the secret (exec and serve both saw all of its bytes).
+        expect(ready.execLength).toBe(String(canary.length));
+        const served = (await (await fetch(`http://${ready.endpoint.host}:${ready.endpoint.port}/`, { signal: AbortSignal.timeout(5000) })).json()) as { length: number };
+        expect(served.length).toBe(canary.length);
+
+        // Positive control: the scan sees what the guest wrote to its disk, so a clean result for the canary
+        // is not a blind spot of the scanner (the control is a different value, written through exec argv).
+        const controlFiles = filesContaining([control], [home]);
+        console.log(`canary scan control: files holding the guest-written control value=${controlFiles.length}`);
+        expect(controlFiles.length).toBeGreaterThanOrEqual(1);
+
+        // While the VM is alive: files, and the command lines and environments of the BoxLite processes.
+        const live = filesContaining(encodings, [home, state]);
+        const processes = findBoxProcesses(home);
+        expect(processes.length).toBeGreaterThanOrEqual(1);
+        const inProcessState: string[] = [];
+        for (const processInfo of processes) {
+          for (const name of ["cmdline", "environ"]) {
+            try {
+              const content = readFileSync(`/proc/${processInfo.pid}/${name}`);
+              if (encodings.some((needle) => content.includes(needle))) inProcessState.push(`${processInfo.pid}/${name}`);
+            } catch {
+              // exited meanwhile
+            }
+          }
+        }
+        console.log(`canary scan live: filesWithCanary=${live.length} processFilesWithCanary=${inProcessState.length} boxProcesses=${processes.length}`);
+        expect(live).toEqual([]);
+        expect(inProcessState).toEqual([]);
+
+        child.stdin.write("finish\n");
+        child.stdin.flush();
+        const finishBy = Date.now() + 120_000;
+        while (!stdout.includes('"done"')) {
+          if (child.exitCode !== null && !stdout.includes('"done"')) break;
+          if (Date.now() > finishBy) throw new Error("canary controller did not finish");
+          await Bun.sleep(100);
+        }
+        await child.exited;
+        await Promise.all(pumps);
+      } finally {
+        child.kill("SIGKILL");
+      }
+      expect(stdout).toContain('"done":true');
+      expect(stdout).toContain("canary length"); // the workload's output reached the controller's hook, without the value
+      expect(encodings.filter((needle) => stdout.includes(needle) || stderr.includes(needle))).toEqual([]);
+      const after = filesContaining(encodings, [home, state]);
+      console.log(`canary scan after destroy: filesWithCanary=${after.length}; controller output bytes stdout=${stdout.length} stderr=${stderr.length}`);
+      expect(after).toEqual([]);
+      expect(findBoxProcesses(home)).toEqual([]);
+      rmSync(home, { recursive: true, force: true });
+      rmSync(state, { recursive: true, force: true });
+    },
+    TIMEOUT,
+  );
+});

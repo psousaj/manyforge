@@ -396,6 +396,18 @@ describe("exec", () => {
     await rejectsWith(runtime.exec(id, ["x"], { ...execOptions, signal: already.signal }), "cancelled");
   });
 
+  test("an abort that lands while the process is being started still cancels it", async () => {
+    const h = make();
+    const { id, runtime } = await running(h);
+    const controller = new AbortController();
+    // The signal fires inside box.exec, after the adapter's own "already aborted" check and before its listener.
+    h.fake.execHandler = () => {
+      controller.abort();
+      return { hang: true };
+    };
+    await rejectsWith(runtime.exec(id, ["sleep", "300"], { ...execOptions, signal: controller.signal }), "cancelled");
+  });
+
   test("rejects malformed requests and never starts a stopped sandbox implicitly", async () => {
     const h = make();
     const { id, runtime } = await running(h);

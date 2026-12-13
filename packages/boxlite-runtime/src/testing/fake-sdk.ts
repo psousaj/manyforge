@@ -32,6 +32,10 @@ export type ExecScript = {
   /** Never finishes on its own; only `kill()` ends it (exit code -9). */
   readonly hang?: boolean;
   readonly throws?: Error;
+  /** `wait()` rejects, like an SDK that lost the VM. */
+  readonly waitThrows?: Error;
+  /** The streams never close (a grandchild holding the pipe): `next()` stays pending after the chunks. */
+  readonly stuckStreams?: boolean;
 };
 
 export type FakeBox = {
@@ -152,6 +156,7 @@ export class FakeBoxlite {
       return {
         async next() {
           if (queue.length > 0) return queue.shift() as string;
+          if (script.stuckStreams) await new Promise<never>(() => undefined);
           if (script.hang) await gate;
           return null;
         },
@@ -161,6 +166,7 @@ export class FakeBoxlite {
       stdout: async () => stream(script.stdout),
       stderr: async () => stream(script.stderr),
       wait: async () => {
+        if (script.waitThrows) throw script.waitThrows;
         if (script.hang) await gate;
         return { exitCode: killed ? -9 : (script.exitCode ?? 0) };
       },

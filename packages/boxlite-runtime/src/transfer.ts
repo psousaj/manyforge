@@ -30,7 +30,7 @@ export type StagedFile = {
   dispose(): Promise<void>;
 };
 
-async function createStagingDirectory(stagingRoot: string): Promise<string> {
+export async function createStagingDirectory(stagingRoot: string): Promise<string> {
   await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
   const directory = join(stagingRoot, randomBytes(12).toString("hex"));
   await fs.mkdir(directory, { mode: 0o700 });

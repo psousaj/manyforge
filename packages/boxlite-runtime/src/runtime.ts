@@ -24,7 +24,7 @@ import {
   type SpecIssue,
 } from "@manyforge/sandbox";
 import { allocatedBytes } from "./disk";
-import { mapBoxliteError } from "./errors";
+import { mapBoxliteError, sanitizeDiagnostic } from "./errors";
 import { acquireRuntimeLock, type RuntimeLock } from "./lock";
 import { KeyedMutex } from "./mutex";
 import {
@@ -63,6 +63,7 @@ import {
   type BoxliteSdk,
 } from "./sdk";
 import { SandboxStateStore, type SandboxRecord } from "./state";
+import { ArtifactDeliveryError, writeDeterministicTar, type TarFileInput, type TarLimits } from "./tar";
 import {
   destinationName,
   invalidRequest,
@@ -112,6 +113,24 @@ export type BoxliteRuntimeOptions = {
   /** Sanitized SDK diagnostics for operators. Never shown to tenants. */
   readonly onDiagnostic?: (diagnostic: string, boxliteCode: string | undefined) => void;
   /**
+   * Live output of every process started by `serve`, as the SDK delivers it. Chunk boundaries are arbitrary:
+   * a chunk may hold part of a line, several lines, and (if the SDK splits there) part of a multi-byte
+   * character, so a consumer that wants lines must buffer. `text` is tenant-controlled and must be treated as
+   * untrusted (it can contain secrets and terminal control sequences). Called synchronously from the drain
+   * loop, so it must be fast and must not block; a returned promise is not awaited. The adapter keeps its own
+   * 64 KiB ring (`serveLogs`) regardless of this hook. A hook that throws (or rejects) never affects the
+   * adapter: the failure goes to `onDiagnostic`, at most once per hook and serve per process.
+   */
+  readonly onServeOutput?: (sandboxId: SandboxId, port: number, stream: "stdout" | "stderr", text: string) => void | Promise<void>;
+  /**
+   * Called once when a process started by `serve` has ended, however it ended: it crashed (also while `serve`
+   * was still waiting for the port, in which case `serve` fails with `workload_exited` too), was stopped with
+   * its sandbox (exit code 137, 128 + SIGKILL) or the SDK could not report a status (`null`, the VM went away).
+   * It fires after the process's remaining output has been delivered to `onServeOutput`, waiting at most
+   * 2 seconds for the streams to close. Same isolation and non-blocking rules as `onServeOutput`.
+   */
+  readonly onServeExit?: (sandboxId: SandboxId, port: number, exitCode: number | null) => void | Promise<void>;
+  /**
    * Main process of every box; it must stay alive and exist in the image. Defaults to `["sleep", "infinity"]`.
    * Sandboxed work always runs through `exec`/`serve`, never through the image's own entrypoint.
    */
@@ -122,6 +141,33 @@ export type BoxliteRuntimeOptions = {
   readonly procRoot?: string;
   readonly cgroupDirs?: readonly string[];
   readonly socketDirs?: readonly string[];
+};
+
+export type DeliverArtifactOptions = {
+  /** Bounds on the file list (see `TarLimits`); the caller owns the budget. */
+  readonly limits: TarLimits;
+  /** Absolute guest directory to unpack into (created if missing). Defaults to `/app`. */
+  readonly targetDir?: string;
+  /**
+   * Absolute guest directory that holds the tarball while it is unpacked. Defaults to `/var/tmp`: BoxLite's
+   * file transfer cannot reach `/tmp` (a tmpfs mount in the guest; KVM-verified, `copyIn` fails with
+   * `unsupported`), while `/var/tmp`, `/root`, `/workspace` and `/opt` were all accepted.
+   */
+  readonly guestStagingDir?: string;
+  /** Bound for each guest command (`mkdir`, `tar`). Defaults to 60 000. */
+  readonly extractTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+};
+
+export type DeliveredArtifact = {
+  readonly files: number;
+  /** Implied directories written to the tar. */
+  readonly directories: number;
+  readonly tarBytes: number;
+  readonly tarSha256: string;
+  readonly targetDir: string;
+  /** False when the tarball could not be removed from the guest (reported through `onDiagnostic`). */
+  readonly guestTarballRemoved: boolean;
 };
 
 const CAPABILITIES: SandboxCapabilities = {
@@ -151,6 +197,13 @@ const STOP_VERIFY_MS = 5_000;
 const LOG_RING_BYTES = 64 * 1024;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const LOOPBACK = "127.0.0.1" as const;
+/** How long `onServeExit` waits for a finished process's streams to close before firing anyway. */
+const EXIT_DRAIN_GRACE_MS = 2000;
+const DEFAULT_ARTIFACT_DIR = "/app";
+const DEFAULT_GUEST_STAGING_DIR = "/var/tmp";
+const DEFAULT_EXTRACT_TIMEOUT_MS = 60_000;
+const CLEANUP_TIMEOUT_MS = 15_000;
+const MAX_DELIVERY_OUTPUT_BYTES = 16 * 1024;
 
 type ServeEntry = {
   readonly key: string;
@@ -159,6 +212,8 @@ type ServeEntry = {
   readonly stderr: Ring;
   exitCode: number | undefined;
   endpoint: PrivateEndpoint | undefined;
+  /** Hook failures already reported for this process; a broken hook is reported once, not once per chunk. */
+  readonly reportedHookFailures: Set<string>;
 };
 
 class Ring {
@@ -442,6 +497,8 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     const timer = setTimeout(() => interrupt("timeout"), options.timeoutMs);
     const onAbort = (): void => interrupt("cancelled");
     signal?.addEventListener("abort", onAbort, { once: true });
+    // An abort that landed while the process was being started raised its event before the listener existed.
+    if (signal?.aborted) onAbort();
     let hardStop: ReturnType<typeof setTimeout> | undefined;
     try {
       const finished = (async () => {
@@ -571,18 +628,10 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
       stderr: new Ring(),
       exitCode: undefined,
       endpoint: undefined,
+      reportedHookFailures: new Set(),
     };
     forSandbox.set(request.port, entry);
-    // The streams must be drained for the guest process to make progress; output is kept in a bounded ring.
-    void drainInto(execution, entry);
-    void execution.wait().then(
-      (result) => {
-        entry.exitCode = normalizeExitCode(result.exitCode);
-      },
-      () => {
-        entry.exitCode = -1;
-      },
-    );
+    this.superviseServe(id, request.port, entry);
 
     const deadline = Date.now() + request.readyTimeoutMs;
     for (;;) {
@@ -607,6 +656,125 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
   serveLogs(id: SandboxId, port: number): { readonly stdout: string; readonly stderr: string } | undefined {
     const entry = this.servers.get(id)?.get(port);
     return entry ? { stdout: entry.stdout.toString(), stderr: entry.stderr.toString() } : undefined;
+  }
+
+  /**
+   * Delivers a verified file list into a running sandbox: writes a deterministic tar to private staging
+   * (`writeDeterministicTar`, re-checking every file's size and digest against the list), copies it in with
+   * `expectedSha256` set to the tar's own digest, unpacks it in the guest with
+   * `tar -xf <tar> -C <targetDir> --no-same-owner --no-same-permissions` (bounded by `extractTimeoutMs`)
+   * and removes the tarball from the guest. The host staging copy is always removed.
+   *
+   * Nothing is unpacked on the host and the guest only ever sees a tar this adapter built from validated paths,
+   * but extraction is additive: files already present under `targetDir` are overwritten or kept, so use a
+   * sandbox (or directory) dedicated to one artifact. Fails with `ArtifactDeliveryError` for anything about
+   * the delivery (`cause` holds the underlying `SandboxError`), and with a `SandboxError` when the sandbox
+   * itself is unknown or not running.
+   */
+  async deliverArtifact(
+    id: SandboxId,
+    files: readonly TarFileInput[],
+    options: DeliverArtifactOptions,
+  ): Promise<DeliveredArtifact> {
+    this.assertOpen();
+    const targetDir = options.targetDir ?? DEFAULT_ARTIFACT_DIR;
+    const guestStagingDir = options.guestStagingDir ?? DEFAULT_GUEST_STAGING_DIR;
+    if (!isSafeAbsolutePath(targetDir) || !isSafeAbsolutePath(guestStagingDir)) throw new ArtifactDeliveryError("invalid_target");
+    const extractTimeoutMs = options.extractTimeoutMs ?? DEFAULT_EXTRACT_TIMEOUT_MS;
+    if (!positiveInt(extractTimeoutMs)) throw new ArtifactDeliveryError("invalid_input");
+    const record = this.requireRecord(id);
+    await this.requireRunningBox(record);
+    const signal = options.signal;
+    const cancelled = (): void => {
+      if (signal?.aborted) throw new ArtifactDeliveryError("cancelled");
+    };
+
+    const staged = await writeDeterministicTar({
+      stagingRoot: join(this.options.stateDir, "staging"),
+      files,
+      limits: options.limits,
+      ...(signal ? { signal } : {}),
+    });
+    const guestTar = `${guestStagingDir}/manyforge-artifact-${randomBytes(8).toString("hex")}.tar`;
+    const outputBytes = Math.min(MAX_DELIVERY_OUTPUT_BYTES, this.options.limits.maxExecOutputBytes);
+    let copyAttempted = false;
+    let tarballRemoved = false;
+    try {
+      cancelled();
+      copyAttempted = true;
+      try {
+        await this.copyIn(id, {
+          hostPath: staged.path,
+          sandboxPath: guestTar,
+          maxBytes: staged.bytes,
+          expectedSha256: staged.sha256,
+        });
+      } catch (error) {
+        const tooLarge =
+          error instanceof SandboxError && error.detail.code === "invalid_request" && error.detail.reason === "size_limit";
+        throw new ArtifactDeliveryError(tooLarge ? "too_large" : "copy_failed", { cause: error });
+      }
+      cancelled();
+      const prepare = await this.runDelivery(id, ["mkdir", "-p", targetDir], extractTimeoutMs, outputBytes, signal);
+      const extract =
+        prepare.exitCode === 0
+          ? await this.runDelivery(
+              id,
+              ["tar", "-xf", guestTar, "-C", targetDir, "--no-same-owner", "--no-same-permissions"],
+              extractTimeoutMs,
+              outputBytes,
+              signal,
+            )
+          : prepare;
+      if (extract.exitCode !== 0) {
+        this.reportDiagnostic(
+          `artifact extraction exited with ${extract.exitCode}: ${sanitizeDiagnostic(new TextDecoder().decode(extract.stderr))}`,
+        );
+        throw new ArtifactDeliveryError("extract_failed");
+      }
+    } finally {
+      if (copyAttempted) {
+        tarballRemoved = await this.removeGuestTarball(id, guestTar, outputBytes);
+      }
+      await staged.dispose().catch(() => undefined);
+    }
+    return {
+      files: staged.files,
+      directories: staged.directories,
+      tarBytes: staged.bytes,
+      tarSha256: staged.sha256,
+      targetDir,
+      guestTarballRemoved: tarballRemoved,
+    };
+  }
+
+  private async runDelivery(
+    id: SandboxId,
+    argv: readonly [string, ...string[]],
+    timeoutMs: number,
+    maxOutputBytes: number,
+    signal: AbortSignal | undefined,
+  ): Promise<ExecResult> {
+    try {
+      return await this.exec(id, argv, { timeoutMs, maxOutputBytes, ...(signal ? { signal } : {}) });
+    } catch (error) {
+      const code = error instanceof SandboxError ? error.code : undefined;
+      if (code === "timeout") throw new ArtifactDeliveryError("extract_timeout", { cause: error });
+      if (code === "cancelled") throw new ArtifactDeliveryError("cancelled", { cause: error });
+      throw new ArtifactDeliveryError("extract_failed", { cause: error });
+    }
+  }
+
+  /** Best effort: the guest tarball holds only the tenant's own files, so a failed removal is reported, not fatal. */
+  private async removeGuestTarball(id: SandboxId, guestTar: string, maxOutputBytes: number): Promise<boolean> {
+    try {
+      const result = await this.exec(id, ["rm", "-f", guestTar], { timeoutMs: CLEANUP_TIMEOUT_MS, maxOutputBytes });
+      if (result.exitCode === 0) return true;
+    } catch {
+      // reported below
+    }
+    this.reportDiagnostic("artifact tarball could not be removed from the guest");
+    return false;
   }
 
   async inspect(id: SandboxId): Promise<SandboxInfo> {
@@ -689,6 +857,56 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
 
   private map(error: unknown): SandboxError {
     return mapBoxliteError(error, this.sdk, this.options.onDiagnostic);
+  }
+
+  /** Operator diagnostics must never break the adapter, whatever the sink does. */
+  private reportDiagnostic(diagnostic: string): void {
+    try {
+      this.options.onDiagnostic?.(diagnostic, undefined);
+    } catch {
+      // the operator's own sink failed; there is nowhere left to report it
+    }
+  }
+
+  /**
+   * Drains a served process into its ring and the `onServeOutput` hook, records its exit and then (after the
+   * streams closed, or after a short grace if they never do) fires `onServeExit`. Never rejects.
+   */
+  private superviseServe(id: SandboxId, port: number, entry: ServeEntry): void {
+    // The streams must be drained for the guest process to make progress; output is kept in a bounded ring.
+    const drained = drainInto(entry.execution, (stream, text) => {
+      (stream === "stdout" ? entry.stdout : entry.stderr).push(text);
+      this.runHook(entry, "onServeOutput", () => this.options.onServeOutput?.(id, port, stream, text));
+    });
+    void entry.execution
+      .wait()
+      .then(
+        (result) => normalizeExitCode(result.exitCode),
+        () => null,
+      )
+      .then(async (exitCode) => {
+        entry.exitCode = exitCode ?? -1;
+        await settleWithin(drained, EXIT_DRAIN_GRACE_MS);
+        this.runHook(entry, "onServeExit", () => this.options.onServeExit?.(id, port, exitCode));
+      });
+  }
+
+  /** Runs an operator hook so that neither a throw nor a rejection can reach the adapter. */
+  private runHook(entry: ServeEntry, name: string, call: () => void | Promise<void> | undefined): void {
+    const failed = (error: unknown): void => {
+      if (entry.reportedHookFailures.has(name)) return;
+      entry.reportedHookFailures.add(name);
+      const reason = error instanceof Error ? `${error.name}: ${error.message}` : "non-error value thrown";
+      this.reportDiagnostic(`${name} hook failed: ${sanitizeDiagnostic(reason)}`);
+    };
+    try {
+      const result = call();
+      if (result !== undefined && typeof (result as Promise<void>).then === "function") {
+        (result as Promise<void>).then(undefined, failed);
+      }
+    } catch (error) {
+      failed(error);
+    }
   }
 
   private assertOpen(): void {
@@ -1088,15 +1306,31 @@ async function drain(stream: BoxliteExecStream, push: (text: string) => void): P
   }
 }
 
-async function drainInto(execution: BoxliteExecution, entry: ServeEntry): Promise<void> {
+async function drainInto(
+  execution: BoxliteExecution,
+  onChunk: (stream: "stdout" | "stderr", text: string) => void,
+): Promise<void> {
   try {
     const [stdout, stderr] = await Promise.all([execution.stdout(), execution.stderr()]);
     await Promise.all([
-      drain(stdout, (text) => entry.stdout.push(text)),
-      drain(stderr, (text) => entry.stderr.push(text)),
+      drain(stdout, (text) => onChunk("stdout", text)),
+      drain(stderr, (text) => onChunk("stderr", text)),
     ]);
   } catch {
     // the process or the VM went away; the exit code is recorded by wait()
+  }
+}
+
+/** Resolves when `promise` settles or after `ms`, whichever is first; never rejects and leaves no timer behind. */
+async function settleWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([promise.then(() => undefined, () => undefined), limit]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

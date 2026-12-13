@@ -71,6 +71,21 @@ export function hostAddresses(): { readonly publicIp: string; readonly dockerGat
   return { publicIp, dockerGateway: process.env.MANYFORGE_BOXLITE_TEST_DOCKER_GATEWAY ?? dockerGateway };
 }
 
+export type ServeOutputEvent = { readonly sandboxId: string; readonly port: number; readonly stream: "stdout" | "stderr"; readonly text: string; readonly at: number };
+export type ServeExitEvent = { readonly sandboxId: string; readonly port: number; readonly exitCode: number | null; readonly at: number };
+
+/** Everything the adapter's serve hooks delivered to this process, with arrival times (ms since epoch). */
+export const serveOutput: ServeOutputEvent[] = [];
+export const serveExits: ServeExitEvent[] = [];
+export const serveHooks = {
+  onServeOutput: (sandboxId: string, port: number, stream: "stdout" | "stderr", text: string): void => {
+    serveOutput.push({ sandboxId, port, stream, text, at: Date.now() });
+  },
+  onServeExit: (sandboxId: string, port: number, exitCode: number | null): void => {
+    serveExits.push({ sandboxId, port, exitCode, at: Date.now() });
+  },
+};
+
 export function openRuntime(overrides: Partial<BoxliteRuntimeOptions> = {}): Promise<BoxliteSandboxRuntime> {
   const { home, state } = paths();
   // Inside a container the host's public address is not visible on any interface: pass it explicitly.
