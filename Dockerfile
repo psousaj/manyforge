@@ -24,6 +24,8 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # executable. `healthcheck` exists because the runtime image has no shell, curl or wget, and the server
 # has no health endpoint: it succeeds when the listener answers any HTTP request (even a 404 for an
 # unknown Host) with a non-5xx status, and fails on a refused connection, a timeout or a 5xx.
+# `hash-password` reads the operator password from stdin without echo (use `docker run -it`) and prints
+# the argon2id string for MANYFORGE_OPERATOR_PASSWORD_HASH; it starts no server.
 RUN cat > /app/container-entry.ts <<'EOF'
 if (Bun.argv[2] === "healthcheck") {
   const configured = process.env.MANYFORGE_LISTEN_ADDRESS ?? "";
@@ -39,6 +41,8 @@ if (Bun.argv[2] === "healthcheck") {
   } catch {
     process.exit(1);
   }
+} else if (Bun.argv[2] === "hash-password") {
+  await import("./packages/server/src/hash-password-main.ts");
 } else {
   await import("./packages/server/src/main.ts");
 }

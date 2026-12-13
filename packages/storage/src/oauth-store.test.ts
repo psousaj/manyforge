@@ -925,3 +925,35 @@ describe("OAuthStore and the existing token store coexist", () => {
     expect(tokens.authenticate(s.accessToken)).toBeUndefined();
   });
 });
+
+describe("OAuthStore.revokeByToken and recentAudit", () => {
+  test("revokes the whole grant from either token, only for the grant's own client", () => {
+    const a = session();
+    const other = client();
+    expect(store.revokeByToken(a.accessToken, other.clientId)).toBe(false);
+    expect(store.revokeByToken("mfk_" + "A".repeat(43), a.clientId)).toBe(false);
+    expect(store.revokeByToken("mfat_" + "A".repeat(43), a.clientId)).toBe(false);
+    expect(store.authenticateAccess(a.accessToken, RESOURCE)).toBeDefined();
+    expect(store.revokeByToken(a.refreshToken, a.clientId, { ipBucket: "192.0.2.0/24" })).toBe(true);
+    expect(store.authenticateAccess(a.accessToken, RESOURCE)).toBeUndefined();
+    expect(one("SELECT revoke_reason FROM oauth_grants WHERE id = ?", a.grantId)).toEqual({ revoke_reason: "client" });
+    expect(store.revokeByToken(a.refreshToken, a.clientId)).toBe(false);
+    const b = session();
+    expect(store.revokeByToken(b.accessToken, b.clientId)).toBe(true);
+    expect(store.rotateRefresh(b.refreshToken, b.clientId, RESOURCE)).toEqual({ ok: false, error: "grant_inactive" });
+  });
+
+  test("recentAudit returns the requested events since a time, oldest first", () => {
+    store.audit({ event: "login_failed" });
+    now += 1000;
+    store.audit({ event: "lockout" });
+    store.audit({ event: "consent_granted" });
+    now += 1000;
+    store.audit({ event: "login_failed" });
+    expect(store.recentAudit(T0 + 1000, ["login_failed", "consent_granted"])).toEqual([
+      { at: T0 + 1000, event: "consent_granted" },
+      { at: T0 + 2000, event: "login_failed" },
+    ]);
+    expect(store.recentAudit(T0, [])).toEqual([]);
+  });
+});

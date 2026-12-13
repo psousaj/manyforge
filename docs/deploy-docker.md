@@ -29,7 +29,7 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_BASE_DOMAIN` | **you set** (flat) | no | Flat layout only (required there, refused otherwise). The one shared base domain: sites `prj-<uuid>.<this>`, previews `pv-<32 hex>.<this>`. |
 | `MANYFORGE_PREVIEW_SECRET` | **you set** | no | At least 32 bytes as hex. Keep it secret and keep it stable (see below). |
 
-Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_TRUSTED_PROXIES`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment.
+Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment. `MANYFORGE_TRUSTED_PROXIES` (the addresses your TLS-terminating proxy connects from) and, to enable the remote MCP authorization server, `MANYFORGE_OPERATOR_PASSWORD_HASH` and `MANYFORGE_MCP_ALLOWED_ORIGINS` are described in [MCP](mcp.md#remote-mcp-the-authorization-server); create the hash with `docker run -it --rm <image> hash-password`.
 
 ### Generating `MANYFORGE_PREVIEW_SECRET`
 

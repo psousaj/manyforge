@@ -152,6 +152,7 @@ describe.skipIf(CADDY === undefined)("Caddy in front of ManyForge (real Caddy, i
         previewSecret: new Uint8Array(32).fill(5),
         listenAddress: "127.0.0.1",
         listenPort: listen,
+        trustedProxies: [],
         tls,
       };
       const printed: string[] = [];

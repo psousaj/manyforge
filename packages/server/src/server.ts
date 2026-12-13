@@ -42,6 +42,7 @@ import {
 } from "@manyforge/gateway";
 import {
   DeploymentStore,
+  OAuthStore,
   openStorage,
   ProjectAuthStore,
   ProjectDataStore,
@@ -57,7 +58,8 @@ import {
   createCertificateDecider,
   type CertificateDecision,
 } from "./certificate-ask";
-import type { ServerConfig } from "./config";
+import type { McpConfig, ServerConfig } from "./config";
+import { createOAuthServer, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
 export { DEFAULT_ARTIFACT_LIMITS };
@@ -85,12 +87,21 @@ export type CreateServerOptions = TuningOptions & {
   readonly authAdmin?: AuthAdmin;
   /** IP literals of reverse proxies whose `X-Forwarded-For` may be believed (see docs/auth.md). */
   readonly trustedProxies?: readonly string[];
+  /**
+   * The remote MCP authorization server. Without it every OAuth and well-known path answers 404, like
+   * any unknown path on the management host.
+   */
+  readonly mcp?: McpConfig;
+  /** Limits and the password verifier of the authorization server; for tests and tuning. */
+  readonly oauthTuning?: Partial<Pick<OAuthServerDeps, "limits" | "verifyPassword">>;
 };
 
 export type Server = {
   /** `peer` is Bun's `server` (for the connection's address); it is only used for auth client IPs. */
   readonly fetch: (request: Request, peer?: PeerInfo) => Promise<Response>;
   readonly tokens: TokenStore;
+  /** OAuth clients, grants and tokens of the remote MCP endpoint (used by the authorization server). */
+  readonly oauth: OAuthStore;
   /** Largest request body any route accepts; use as the transport-level cap. */
   readonly maxRequestBodyBytes: number;
   /**
@@ -112,6 +123,7 @@ export function createServer(options: CreateServerOptions): Server {
   const tokens = new TokenStore(storage.db, { clock });
   const previews = new PreviewStore(storage.db, { clock });
   const releases = new ReleaseStore(storage.db, { clock });
+  const oauth = new OAuthStore(storage.db, { clock });
 
   const trustedProxies = new Set<string>();
   for (const proxy of options.trustedProxies ?? []) {
@@ -167,12 +179,29 @@ export function createServer(options: CreateServerOptions): Server {
   });
 
   const managementHost = config.managementHost.toLowerCase();
+  const onInternalError = options.onInternalError ?? ((error: unknown) => console.error("internal error:", error));
+  // ISSUER and RESOURCE come from configuration only, never from a request header.
+  const oauthServer: OAuthServer | undefined =
+    options.mcp === undefined
+      ? undefined
+      : createOAuthServer({
+          issuer: `https://${managementHost}`,
+          resource: `https://${managementHost}/mcp`,
+          store: oauth,
+          projects,
+          operatorPasswordHash: options.mcp.operatorPasswordHash,
+          trustedProxies,
+          now: clock,
+          onInternalError,
+          ...options.oauthTuning,
+        });
 
   async function route(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const authority = /^https?:\/\/([^/?#]*)/.exec(request.url)?.[1]?.toLowerCase();
     if (authority === undefined) return empty(404);
     if (authority === managementHost || (authority.startsWith(`${managementHost}:`) && /^[0-9]{1,5}$/.test(authority.slice(managementHost.length + 1)))) {
-      return app.handle(request);
+      const oauthResponse = await oauthServer?.handle(request, peer);
+      return oauthResponse ?? app.handle(request);
     }
     if (parsePreviewHost(authority, config.previewBaseDomain, layout) !== undefined) return previewGateway.fetch(request, peer);
     if (parseSiteHost(authority, config.siteBaseDomain) !== undefined) return productionGateway.fetch(request, peer);
@@ -181,6 +210,7 @@ export function createServer(options: CreateServerOptions): Server {
 
   return {
     tokens,
+    oauth,
     maxRequestBodyBytes: maxUploadBodyBytes(limits),
     decideCertificate: createCertificateDecider({
       managementHost: config.managementHost,
@@ -194,7 +224,7 @@ export function createServer(options: CreateServerOptions): Server {
       try {
         return await route(request, peer);
       } catch (error) {
-        (options.onInternalError ?? ((e) => console.error("internal error:", e)))(error);
+        onInternalError(error);
         return empty(500);
       }
     },
@@ -373,10 +403,15 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       storage,
       artifacts,
       limits,
-      ...(authRuntime !== undefined
-        ? { auth: authRuntime.manager, authAdmin: authRuntime.admin, trustedProxies: config.auth?.trustedProxies ?? [] }
-        : {}),
+      trustedProxies: config.trustedProxies,
+      ...(authRuntime !== undefined ? { auth: authRuntime.manager, authAdmin: authRuntime.admin } : {}),
+      ...(config.mcp !== undefined ? { mcp: config.mcp } : {}),
     });
+    if (config.mcp !== undefined && config.trustedProxies.length === 0) {
+      console.error(
+        "manyforge-mcp: MANYFORGE_TRUSTED_PROXIES is not set; OAuth rate limits use the connecting address, which is a proxy's behind one (required before exposure)",
+      );
+    }
     listener = Bun.serve({
       hostname: config.listenAddress,
       port: config.listenPort,

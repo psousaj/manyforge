@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { and, count, desc, eq, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import type { StorageDb } from "./database";
 import {
   oauthAudit,
@@ -487,6 +487,44 @@ export class OAuthStore {
       scope,
       expiresAt: Math.min(row.tokenExpiresAt, row.grantExpiresAt),
     };
+  }
+
+  /**
+   * Audit rows at or after `since` with one of `events`, oldest first. Lets a caller rebuild
+   * in-memory throttle state after a restart.
+   */
+  recentAudit(since: number, events: readonly OAuthAuditEvent[]): { readonly at: number; readonly event: OAuthAuditEvent }[] {
+    if (!Number.isSafeInteger(since) || events.length === 0) return [];
+    return this.#db
+      .select({ at: oauthAudit.at, event: oauthAudit.event })
+      .from(oauthAudit)
+      .where(and(gte(oauthAudit.at, since), inArray(oauthAudit.event, [...events])))
+      .orderBy(asc(oauthAudit.id))
+      .all();
+  }
+
+  /**
+   * RFC 7009: revokes the grant behind an access or refresh token, but only when `clientId` is the
+   * client the grant was issued to (reason `client`). Returns true when a live grant was revoked;
+   * unknown tokens, other clients' tokens and already-revoked grants all return false, and the
+   * caller must not let that difference show.
+   */
+  revokeByToken(secret: string, clientId: string, context: OAuthContext = {}): boolean {
+    if (typeof secret !== "string" || !(ACCESS_SHAPE.test(secret) || REFRESH_SHAPE.test(secret))) return false;
+    const now = this.#now();
+    return this.#db.transaction(
+      (tx) => {
+        const row = tx
+          .select({ grantId: oauthGrants.id, grantClientId: oauthGrants.clientId })
+          .from(oauthTokens)
+          .innerJoin(oauthGrants, eq(oauthGrants.id, oauthTokens.grantId))
+          .where(eq(oauthTokens.tokenHash, hashToken(secret)))
+          .get();
+        if (row === undefined || row.grantClientId !== clientId) return false;
+        return this.#revokeGrantIn(tx, row.grantId, row.grantClientId, "client", now, context);
+      },
+      { behavior: "immediate" },
+    );
   }
 
   /**

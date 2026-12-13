@@ -3,11 +3,14 @@ export {
   ConfigError,
   DEFAULT_LISTEN_ADDRESS,
   loadConfig,
+  MCP_ENV_NAMES,
   STATIC_MODE,
   TLS_ENV_NAMES,
+  type McpConfig,
   type ServerConfig,
   type TlsConfig,
 } from "./config";
+export { hashOperatorPassword, isAcceptableOperatorPasswordHash } from "./operator-password";
 export { generateCaddyfile, HSTS_VALUE, tlsWarnings } from "./caddyfile";
 export {
   ASK_LISTEN_ADDRESS,

@@ -10,6 +10,7 @@ import {
   normalizeBaseDomain,
   type HostLayout,
 } from "@manyforge/gateway";
+import { isAcceptableOperatorPasswordHash } from "./operator-password";
 
 /** The only active mode this build implements (ADR 0007). Activation is an explicit opt-in. */
 export const STATIC_MODE = "static-artifact-only";
@@ -52,6 +53,19 @@ export const TLS_ENV_NAMES = [
   "MANYFORGE_TLS_CADDY_STORAGE",
 ] as const;
 
+/**
+ * The remote MCP authorization server (`MANYFORGE_OPERATOR_PASSWORD_HASH`). Absent means every OAuth,
+ * well-known and `/mcp` path answers 404.
+ */
+export type McpConfig = {
+  /** argon2id PHC string of the operator password. Non-enumerable: logging the config cannot leak it. */
+  readonly operatorPasswordHash: string;
+  /** Exact `Origin` values (besides requests with none) the `/mcp` endpoint accepts; empty by default. */
+  readonly allowedOrigins: readonly string[];
+};
+
+export const MCP_ENV_NAMES = ["MANYFORGE_OPERATOR_PASSWORD_HASH", "MANYFORGE_MCP_ALLOWED_ORIGINS"] as const;
+
 export type ServerConfig = {
   readonly mode: ServerMode;
   /** Absolute, existing, operator-private directory holding the database and the artifact store. */
@@ -75,6 +89,13 @@ export type ServerConfig = {
   readonly listenPort: number;
   /** ManyForge Auth settings; absent when auth is not configured (its paths then answer 404). */
   readonly auth?: AuthConfig;
+  /**
+   * `MANYFORGE_TRUSTED_PROXIES`: IP literals of reverse proxies whose `X-Forwarded-For` may be believed.
+   * Independent of auth (the OAuth throttles use it too); `auth.trustedProxies` holds the same list.
+   */
+  readonly trustedProxies: readonly string[];
+  /** Remote MCP authorization server; absent when `MANYFORGE_OPERATOR_PASSWORD_HASH` is not set. */
+  readonly mcp?: McpConfig;
   /**
    * ManyForge Data is on (`MANYFORGE_DATA_ENABLED=1`). Present only together with `auth`, because data
    * identity comes from auth, and it raises the PostgreSQL connection requirement.
@@ -110,6 +131,8 @@ const KNOWN = new Set([
   ...DATA_ENV_NAMES,
   // Owned and validated here (`readTls`).
   ...TLS_ENV_NAMES,
+  // Owned and validated here (`readMcp`).
+  ...MCP_ENV_NAMES,
 ]);
 
 const ACME_EMAIL = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
@@ -178,6 +201,69 @@ function readTls(
     ...(acmeEmail !== undefined ? { acmeEmail } : {}),
     ...(caddyStorage !== undefined ? { caddyStorage } : {}),
   };
+}
+
+
+const MAX_PROXIES = 64;
+const MAX_ALLOWED_ORIGINS = 16;
+
+/** Same rule and message as the auth config, so the two never disagree and duplicate problems collapse. */
+function readTrustedProxies(env: Readonly<Record<string, string | undefined>>, problems: string[]): readonly string[] {
+  const text = env.MANYFORGE_TRUSTED_PROXIES;
+  if (text === undefined) return Object.freeze([]);
+  const items = text.split(",").map((item) => item.trim());
+  if (items.some((item) => item === "" || isIP(item) === 0) || items.length > MAX_PROXIES) {
+    const message = `MANYFORGE_TRUSTED_PROXIES must be a comma-separated list of 1-${MAX_PROXIES} IPv4 or IPv6 literals`;
+    if (!problems.includes(message)) problems.push(message);
+    return Object.freeze([]);
+  }
+  return Object.freeze([...new Set(items)]);
+}
+
+function isLoopbackOriginHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "[::1]" || /^127(?:\.[0-9]{1,3}){3}$/.test(hostname);
+}
+
+/** Parses the remote MCP settings. Values are never echoed in problems. */
+function readMcp(env: Readonly<Record<string, string | undefined>>, problems: string[]): McpConfig | undefined {
+  const hash = env.MANYFORGE_OPERATOR_PASSWORD_HASH;
+  const originsText = env.MANYFORGE_MCP_ALLOWED_ORIGINS;
+  const hashSet = hash !== undefined && hash !== "";
+  const originsSet = originsText !== undefined && originsText !== "";
+  if (hash === "") problems.push("MANYFORGE_OPERATOR_PASSWORD_HASH must not be empty (leave it unset to disable remote MCP)");
+  let valid = hashSet;
+  if (hashSet && !isAcceptableOperatorPasswordHash(hash)) {
+    valid = false;
+    problems.push(
+      "MANYFORGE_OPERATOR_PASSWORD_HASH must be an argon2id PHC string ($argon2id$v=19$m=<memory KiB>,t=<iterations>,p=<lanes>$<salt>$<hash>) with m >= 19456 and t >= 2; create one with `hash-password`",
+    );
+  }
+  const origins: string[] = [];
+  if (originsSet) {
+    if (!hashSet) problems.push("MANYFORGE_MCP_ALLOWED_ORIGINS requires MANYFORGE_OPERATOR_PASSWORD_HASH");
+    const items = originsText.split(",").map((item) => item.trim());
+    let bad = items.length > MAX_ALLOWED_ORIGINS;
+    for (const item of items) {
+      let origin: URL | undefined;
+      try {
+        origin = new URL(item);
+      } catch {
+        origin = undefined;
+      }
+      const secure = origin?.protocol === "https:" || (origin?.protocol === "http:" && isLoopbackOriginHost(origin.hostname));
+      if (origin === undefined || !secure || origin.origin !== item) bad = true;
+      else if (!origins.includes(item)) origins.push(item);
+    }
+    if (bad) {
+      problems.push(
+        `MANYFORGE_MCP_ALLOWED_ORIGINS must be a comma-separated list of 1-${MAX_ALLOWED_ORIGINS} exact origins (https://host[:port], or http:// for loopback; no path)`,
+      );
+    }
+  }
+  if (!valid || !hashSet) return undefined;
+  const config = { allowedOrigins: Object.freeze(origins) } as { allowedOrigins: readonly string[] };
+  Object.defineProperty(config, "operatorPasswordHash", { value: hash, enumerable: false });
+  return Object.freeze(config) as McpConfig;
 }
 
 /**
@@ -313,6 +399,9 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     }
   }
 
+  const trustedProxies = readTrustedProxies(env, problems);
+  const mcp = readMcp(env, problems);
+
   const data = readDataEnabled(env);
   for (const problem of data.problems) problems.push(problem);
   if (data.enabled && auth === undefined) {
@@ -332,15 +421,17 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     if (listenPort !== undefined && tls.askPort === listenPort) {
       problems.push("MANYFORGE_TLS_ASK_PORT must differ from MANYFORGE_LISTEN_PORT");
     }
-    if (
-      loopback &&
-      auth !== undefined &&
-      !auth.trustedProxies.some((proxy) => canonicalIp(proxy) === listenAddress)
-    ) {
+    const caddyTrusted = trustedProxies.some((proxy) => canonicalIp(proxy) === listenAddress);
+    if (loopback && auth !== undefined && !caddyTrusted) {
       // Caddy connects from this exact address; without trusting it, every rate limit would key on
       // it instead of the real client.
       problems.push(
         "MANYFORGE_TRUSTED_PROXIES must include the MANYFORGE_LISTEN_ADDRESS (the address Caddy connects from) when TLS and ManyForge Auth are configured",
+      );
+    }
+    if (loopback && auth === undefined && mcp !== undefined && !caddyTrusted) {
+      problems.push(
+        "MANYFORGE_TRUSTED_PROXIES must include the MANYFORGE_LISTEN_ADDRESS (the address Caddy connects from) when TLS and the remote MCP operator password are configured",
       );
     }
   }
@@ -368,6 +459,8 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     listenAddress,
     listenPort,
     ...(auth !== undefined ? { auth } : {}),
+    trustedProxies,
+    ...(mcp !== undefined ? { mcp } : {}),
     ...(data.enabled ? { dataEnabled: true as const } : {}),
     ...(tls !== undefined ? { tls } : {}),
   };

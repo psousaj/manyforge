@@ -6,8 +6,8 @@ import { projectSiteLabel, type HostLayout } from "@manyforge/gateway";
 import { createAuthCrypto, type ProvisionError, type ProvisionResult } from "@manyforge/auth-service";
 import { ProjectAuthStore, openStorage, type Storage } from "@manyforge/storage";
 import type { AuthAdmin } from "./app";
-import type { ServerMode } from "./config";
-import { createServer, type Server, type TuningOptions } from "./server";
+import type { McpConfig, ServerMode } from "./config";
+import { createServer, type CreateServerOptions, type Server, type TuningOptions } from "./server";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE } from "./upload-format";
 
 export { DEFAULT_AUTH_PROVISION_TIMEOUT_MS } from "./app";
@@ -20,6 +20,23 @@ export const FLAT_BASE = "forge-flat.example";
 export const FLAT_MGMT = `forge.${FLAT_BASE}`;
 export const SECRET = new Uint8Array(32).fill(9);
 export const NOW = 1_800_000_000_000;
+
+/** The operator password the OAuth tests use. */
+export const OPERATOR_PASSWORD = "correct horse battery staple";
+let operatorHash: Promise<string> | undefined;
+/**
+ * An argon2id hash of `OPERATOR_PASSWORD` at the lowest accepted cost (m=19456, t=2), computed once.
+ * Real deployments get theirs from `hash-password`.
+ */
+export function operatorPasswordHash(): Promise<string> {
+  operatorHash ??= Bun.password.hash(OPERATOR_PASSWORD, { algorithm: "argon2id", memoryCost: 19_456, timeCost: 2 });
+  return operatorHash;
+}
+export async function testMcpConfig(allowedOrigins: readonly string[] = []): Promise<McpConfig> {
+  const config = { allowedOrigins } as { allowedOrigins: readonly string[] };
+  Object.defineProperty(config, "operatorPasswordHash", { value: await operatorPasswordHash(), enumerable: false });
+  return config as McpConfig;
+}
 
 export const enc = new TextEncoder();
 
@@ -164,6 +181,10 @@ export async function setup(
     readonly mode?: ServerMode;
     /** `flat`: one shared base domain (`FLAT_BASE`), management at `FLAT_MGMT`. Default: nested. */
     readonly layout?: HostLayout;
+    /** Turns the remote MCP authorization server on. */
+    readonly mcp?: McpConfig;
+    readonly oauthTuning?: NonNullable<CreateServerOptions["oauthTuning"]>;
+    readonly trustedProxies?: readonly string[];
   } = {},
 ): Promise<Env> {
   const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", ...serverTuning } = tuning;

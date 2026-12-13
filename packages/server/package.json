@@ -8,7 +8,8 @@
   },
   "scripts": {
     "start": "bun run src/main.ts",
-    "caddyfile": "bun run src/caddyfile-main.ts"
+    "caddyfile": "bun run src/caddyfile-main.ts",
+    "hash-password": "bun run src/hash-password-main.ts"
   },
   "dependencies": {
     "@manyforge/artifacts": "workspace:*",
@@ -16,12 +17,15 @@
     "@manyforge/data-service": "workspace:*",
     "@manyforge/gateway": "workspace:*",
     "@manyforge/storage": "workspace:*",
-    "elysia": "1.4.32"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "elysia": "1.4.32",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/pg": "8.23.1",
     "better-auth": "1.7.30",
     "kysely": "0.29.9",
+    "oauth4webapi": "3.8.9",
     "pg": "8.23.1"
   }
 }
