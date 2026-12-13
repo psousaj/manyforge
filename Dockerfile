@@ -1,8 +1,13 @@
 # syntax=docker/dockerfile:1.7
 #
-# ManyForge in MANYFORGE_MODE=static-artifact-only (ADR 0007), packaged as an OCI image.
-# See docs/deploy-docker.md. Docker packages ManyForge here; it is not a tenant runtime: the image needs
-# no Docker socket, no privileges, no capabilities and no /dev/kvm.
+# ManyForge packaged as an OCI image. See docs/deploy-docker.md.
+#
+# MANYFORGE_MODE=static-artifact-only (ADR 0007, the default): the process needs no Docker socket, no
+# privileges, no capabilities and no /dev/kvm, and never loads BoxLite.
+# MANYFORGE_MODE=artifact-hosting (ADR 0012): dynamic artifacts run in BoxLite microVMs started by this
+# process (jailer off, MANYFORGE_RUNTIME_JAILER=off). That needs /dev/kvm and the host's kvm group in the
+# container (group_add), a data volume that is not noexec, and the hardened flags of docker-compose.coolify.yml.
+# Docker only packages ManyForge here; it is not the tenant runtime: no Docker socket, no privileged mode.
 #
 # Build:  docker build -t manyforge .
 # Both base images are pinned by digest (multi-arch index digests). Bump them together and re-run the
@@ -27,9 +32,18 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # `hash-password` reads the operator password from stdin without echo (use `docker run -it`) and prints
 # the argon2id string for MANYFORGE_OPERATOR_PASSWORD_HASH; it starts no server. `unlock` clears the OAuth
 # login lockout (`docker exec <container> /usr/local/bin/manyforge unlock`); it needs MANYFORGE_DATA_ROOT.
+# `runtime prepare` creates, starts and destroys one box per runtime catalog image so the first preview does not
+# pay for the image pull (artifact-hosting settings; run it where no manyforge holds the data volume).
+# The BoxLite native addon is embedded in the executable (`with { type: "file" }`) and NAPI_RS_NATIVE_LIBRARY_PATH
+# points at it BEFORE any SDK import; the SDK itself is only imported (dynamic literal import, so it is bundled) by
+# artifact-hosting mode, so static mode initialises nothing of BoxLite. linux-x64 only (the addon of this build).
 # `migrate-blobs [--dry-run]` copies the local artifact store to the S3-compatible bucket (ADR 0011); it reads
 # the server's own MANYFORGE_S3_* environment, never deletes anything and is idempotent.
 RUN cat > /app/container-entry.ts <<'EOF'
+import boxliteAddon from "./packages/boxlite-runtime/node_modules/@boxlite-ai/boxlite-linux-x64-gnu/boxlite.linux-x64-gnu.node" with { type: "file" };
+// Only a path is set here; nothing is loaded until the hosting runtime imports the SDK.
+process.env.NAPI_RS_NATIVE_LIBRARY_PATH = boxliteAddon;
+
 if (Bun.argv[2] === "healthcheck") {
   const configured = process.env.MANYFORGE_LISTEN_ADDRESS ?? "";
   const wildcard = configured === "" || configured === "0.0.0.0" || configured === "::";
@@ -48,13 +62,16 @@ if (Bun.argv[2] === "healthcheck") {
   await import("./packages/server/src/hash-password-main.ts");
 } else if (Bun.argv[2] === "unlock") {
   await import("./packages/server/src/unlock-main.ts");
+} else if (Bun.argv[2] === "runtime" && Bun.argv[3] === "prepare") {
+  await import("./packages/server/src/runtime-prepare-main.ts");
 } else if (Bun.argv[2] === "migrate-blobs") {
   await import("./packages/server/src/migrate-blobs-main.ts");
 } else {
   await import("./packages/server/src/main.ts");
 }
 EOF
-RUN bun build --compile --minify ./container-entry.ts --outfile /out/manyforge \
+# --external playwright-core: the SDK barrel has an optional import of it that cannot be resolved (M0, docs/runtime-interface.md).
+RUN bun build --compile --minify --external playwright-core ./container-entry.ts --outfile /out/manyforge \
  && mkdir -p /out/data
 
 # ---- runtime -------------------------------------------------------------------------------------
@@ -69,7 +86,14 @@ COPY --from=build --chown=65532:65532 --chmod=0700 /out/data /data
 ENV MANYFORGE_MODE=static-artifact-only \
     MANYFORGE_DATA_ROOT=/data \
     MANYFORGE_LISTEN_ADDRESS=0.0.0.0 \
-    MANYFORGE_LISTEN_PORT=8080
+    MANYFORGE_LISTEN_PORT=8080 \
+    HOME=/data/home \
+    XDG_DATA_HOME=/data/home/.local/share \
+    TMPDIR=/data/tmp
+# HOME, XDG_DATA_HOME and TMPDIR live on the data volume (BoxLite extracts ~64 MB of native assets under
+# XDG_DATA_HOME; the root filesystem is read-only). artifact-hosting creates them at startup with mode 0700 and
+# its preflight refuses to start on a noexec mount; static mode never touches them. /tmp stays a small tmpfs
+# (BoxLite's /tmp/bl-<uid> socket directories).
 # Everything else (hostnames, MANYFORGE_PREVIEW_SECRET) is deployment configuration and has no default:
 # the server refuses to start without it.
 

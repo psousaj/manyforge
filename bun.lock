@@ -45,6 +45,9 @@
         "@manyforge/artifacts": "workspace:*",
         "@manyforge/sandbox": "workspace:*",
       },
+      "optionalDependencies": {
+        "@boxlite-ai/boxlite-linux-x64-gnu": "0.16.4",
+      },
     },
     "packages/data-service": {
       "name": "@manyforge/data-service",
