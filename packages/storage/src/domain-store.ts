@@ -346,6 +346,16 @@ export class DomainStore {
     );
   }
 
+  /** The provider no longer has the row's hostname: forget its id so the next step creates it again. Live `verifying` or `active` rows only. */
+  clearProviderHostname(id: string): boolean {
+    const now = this.#now();
+    return (
+      this.#sqlite
+        .query("UPDATE project_domains SET provider_hostname_id = NULL, provider_status = NULL, ssl_status = NULL, updated_at = ? WHERE id = ? AND state IN ('verifying', 'active')")
+        .run(now, id).changes === 1
+    );
+  }
+
   /**
    * Records the outcome of a check of a live row and schedules the next one. `unhealthySince` is `null` to clear it, a number to
    * set it, and left alone when omitted. False when the row is not live any more.

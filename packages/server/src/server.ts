@@ -45,6 +45,7 @@ import {
 import {
   ArtifactRuntimeStore,
   DeploymentStore,
+  DomainStore,
   ENV_HKDF_INFO,
   OAuthStore,
   openStorage,
@@ -74,6 +75,14 @@ import { createMcpEndpoint, type McpEndpoint } from "./mcp-endpoint";
 import { UploadStaging, prepareStagingRoot, type UploadStagingOptions } from "./mcp-uploads";
 import { createRemoteUploadTools } from "@manyforge/mcp-tools";
 import { ApiError, errorResponse } from "./errors";
+import { CaddyProvider } from "./domains/caddy-provider";
+import { CloudflareSaasProvider } from "./domains/cloudflare";
+import { DnsTxtVerifier } from "./domains/txt-verifier";
+import { DomainReconciler } from "./domains/reconciler";
+import { DomainService } from "./domains/service";
+import { ProviderError, type DomainProvider } from "./domains/provider";
+import type { TxtVerifier } from "./domains/txt-verifier";
+import { systemClock, type Clock } from "@manyforge/hosting";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
 export { DEFAULT_ARTIFACT_LIMITS };
@@ -130,6 +139,28 @@ export type CreateServerOptions = TuningOptions & {
   readonly uploadTuning?: Partial<Omit<UploadStagingOptions, "root" | "limits" | "now">>;
   /** Limits and the password verifier of the authorization server; for tests and tuning. */
   readonly oauthTuning?: Partial<Pick<OAuthServerDeps, "limits" | "verifyPassword">>;
+  /**
+   * Customer-owned domains (issue #15, ADR 0013). Without it the `/domains` routes answer `503 domains_unavailable` and no
+   * custom host is ever served. `startServer` builds it from `MANYFORGE_DOMAIN_PROVIDER` and the settings next to it.
+   */
+  readonly domains?: DomainsSetup;
+};
+
+export type DomainsSetup = {
+  readonly provider: DomainProvider;
+  readonly verifier: TxtVerifier;
+  /** What the customer's CNAME points to. */
+  readonly cnameTarget: string;
+  /** The Cloudflare zone's name, when known: refused as a customer domain. */
+  readonly zoneName?: string;
+  readonly maxPerProject?: number;
+  readonly maxTotal?: number;
+  /** Drives the reconciler; defaults to real timers. */
+  readonly clock?: Clock;
+  /** Hostnames at the provider that no row accounts for (reported at startup, never deleted). */
+  readonly onOrphans?: (orphans: readonly { readonly id: string; readonly hostname: string }[]) => void;
+  /** Provider failures (fixed messages, no credentials); defaults to a line on stderr. */
+  readonly onProviderError?: (error: ProviderError) => void;
 };
 
 export type Server = {
@@ -151,6 +182,8 @@ export type Server = {
    * project's site host and a live preview's host (Caddy's on-demand `ask`, see `certificate-ask.ts`).
    */
   readonly decideCertificate: (name: string) => CertificateDecision;
+  /** Custom domains: the service behind the routes and the reconciler `startServer` runs; absent when the feature is off. */
+  readonly domains?: { readonly service: DomainService; readonly reconciler: DomainReconciler };
 };
 
 const empty = (status: number) =>
@@ -186,6 +219,45 @@ export function createServer(options: CreateServerOptions): Server {
           router: options.hosting.supervisor,
           runtimes,
           ...(options.hosting.maxRequestBytes !== undefined ? { maxRequestBytes: options.hosting.maxRequestBytes } : {}),
+        });
+
+  const onInternalError = options.onInternalError ?? ((error: unknown) => console.error("internal error:", error));
+  const domainService =
+    options.domains === undefined
+      ? undefined
+      : new DomainService({
+          store: new DomainStore(storage.db, { clock }),
+          provider: options.domains.provider,
+          verifier: options.domains.verifier,
+          clock,
+          cnameTarget: options.domains.cnameTarget,
+          reserved: [
+            config.siteBaseDomain,
+            config.previewBaseDomain,
+            config.managementHost,
+            options.domains.cnameTarget,
+            ...(options.domains.zoneName !== undefined ? [options.domains.zoneName] : []),
+          ].map((name) => name.toLowerCase()),
+          ...(options.domains.maxPerProject !== undefined ? { maxPerProject: options.domains.maxPerProject } : {}),
+          ...(options.domains.maxTotal !== undefined ? { maxTotal: options.domains.maxTotal } : {}),
+          // The project's auth instance is built for the site origin; when the primary host changes it must be rebuilt.
+          onPrimaryChange: (projectId) => void options.authAdmin?.retire?.(projectId).catch(() => undefined),
+          onError: (error) => {
+            if (error instanceof ProviderError) (options.domains?.onProviderError ?? ((e: ProviderError) => console.error(`manyforge-domains: ${e.message}`)))(error);
+            else onInternalError(error);
+          },
+        });
+  const domainReconciler =
+    options.domains === undefined || domainService === undefined
+      ? undefined
+      : new DomainReconciler({
+          service: domainService,
+          clock: options.domains.clock ?? systemClock,
+          onError: (error) => onInternalError(error),
+          onOrphans: (orphans) => {
+            if (options.domains?.onOrphans !== undefined) options.domains.onOrphans(orphans);
+            else console.error(`manyforge-domains: ${orphans.length} hostname(s) at the provider are not accounted for by any domain (not deleted): ${orphans.map((o) => o.hostname).join(", ")}`);
+          },
         });
 
   // Constructing the gateways applies the domain-separation guards (throws on any overlap).
@@ -234,6 +306,7 @@ export function createServer(options: CreateServerOptions): Server {
     runtimes,
     ...(options.hosting !== undefined ? { hosting: options.hosting } : {}),
     ...(env !== undefined ? { env } : {}),
+    ...(domainService !== undefined ? { domains: domainService } : {}),
     oauth,
     unlockLogin: () => (oauthServer === undefined ? oauth.audit({ event: "unlock" }) : oauthServer.unlock()),
     limits,
@@ -250,7 +323,6 @@ export function createServer(options: CreateServerOptions): Server {
     options.observePeer ??
     ((address: string) =>
       console.error(`manyforge: the first request came from peer address ${address}; if that is a reverse proxy, list it in MANYFORGE_TRUSTED_PROXIES`));
-  const onInternalError = options.onInternalError ?? ((error: unknown) => console.error("internal error:", error));
   // ISSUER and RESOURCE come from configuration only, never from a request header.
   const oauthServer: OAuthServer | undefined =
     options.mcp === undefined
@@ -325,6 +397,7 @@ export function createServer(options: CreateServerOptions): Server {
     internalCredentials: internal,
     sweepUploads: async () => staging?.sweep(),
     shutdownUploads: async () => staging?.shutdown(),
+    ...(domainService !== undefined && domainReconciler !== undefined ? { domains: { service: domainService, reconciler: domainReconciler } } : {}),
     maxRequestBodyBytes: maxUploadBodyBytes(limits),
     decideCertificate: createCertificateDecider({
       managementHost: config.managementHost,
@@ -542,6 +615,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   let authRuntime: AuthRuntime | undefined;
   let dataRuntime: DataRuntime | undefined;
   let uploadSweeper: ReturnType<typeof setInterval> | undefined;
+  let domainReconciler: DomainReconciler | undefined;
   let shutdownUploads: (() => Promise<void>) | undefined;
   try {
     const { store: artifacts } = await openConfiguredArtifactStore(config, storeRoot, limits);
@@ -554,6 +628,18 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     }
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage);
     if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
+    const domains: DomainsSetup | undefined =
+      config.domains === undefined
+        ? undefined
+        : {
+            provider:
+              config.domains.provider === "cloudflare" && config.domains.cloudflare !== undefined
+                ? new CloudflareSaasProvider({ zoneId: config.domains.cloudflare.zoneId, apiToken: config.domains.cloudflare.apiToken })
+                : new CaddyProvider(),
+            verifier: new DnsTxtVerifier(),
+            cnameTarget: config.domains.cnameTarget,
+            ...(config.domains.cloudflare?.zoneName !== undefined ? { zoneName: config.domains.cloudflare.zoneName } : {}),
+          };
     const stagingRoot = config.mcp === undefined ? undefined : join(config.dataRoot, "mcp-staging");
     // Staged uploads never survive a restart: anything left from a previous run is deleted first.
     if (stagingRoot !== undefined) await prepareStagingRoot(stagingRoot);
@@ -569,7 +655,9 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       ...(hostingRuntime !== undefined ? { hosting: hostingRuntime.backend } : {}),
       ...(config.mcp !== undefined ? { mcp: config.mcp } : {}),
       ...(stagingRoot !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
+      ...(domains !== undefined ? { domains } : {}),
     });
+    domainReconciler = server.domains?.reconciler;
     if (config.mcp !== undefined) {
       uploadSweeper = setInterval(() => void server.sweepUploads().catch(() => console.error("manyforge-mcp: sweeping staged uploads failed")), 60_000);
       uploadSweeper.unref();
@@ -600,6 +688,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     }
     authRuntime?.reconcileInBackground();
     dataRuntime?.reconcileInBackground();
+    // Lists the provider's hostnames once (reporting orphans), then checks due domains every minute.
+    domainReconciler?.start();
     // Production and previews are recreated from SQLite in the background; until an instance is ready the gateways answer 503.
     if (hostingRuntime !== undefined) void hostingRuntime.reconcile();
     const adminToken = server.tokens.createAdminTokenIfNone();
@@ -624,6 +714,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     clearInterval(uploadSweeper);
     await askListener?.stop(true);
     await listener?.stop(true);
+    await domainReconciler?.stop().catch(() => undefined);
     await shutdownUploads?.().catch(() => undefined);
     await dataRuntime?.close();
     await authRuntime?.close();
@@ -636,6 +727,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   const runtime = authRuntime;
   const data = dataRuntime;
   const hosting = hostingRuntime;
+  const reconciler = domainReconciler;
   return {
     hostname: bound.hostname ?? config.listenAddress,
     port: bound.port ?? config.listenPort,
@@ -643,6 +735,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       clearInterval(uploadSweeper);
       await ask?.stop(true);
       await bound.stop(true);
+      await reconciler?.stop().catch(() => undefined);
       await shutdownUploads?.().catch(() => undefined);
       await data?.close();
       await runtime?.close();

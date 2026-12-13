@@ -90,6 +90,7 @@ import {
   UploadTimeoutError,
 } from "./upload";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE, UPLOAD_HEADER_BYTES } from "./upload-format";
+import type { DomainService } from "./domains/service";
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ROLLOUT_ID = /^rol_[A-Za-z0-9_-]{1,36}$/;
@@ -141,6 +142,8 @@ export type ManagementDeps = {
   readonly hosting?: HostingBackend | undefined;
   /** Per-project environment values (ADR 0012). The `/env` routes answer `503 env_unavailable` without it. */
   readonly env?: Pick<ProjectEnvStore, "view" | "update"> | undefined;
+  /** Customer-owned domains (issue #15). The `/domains` routes answer `503 domains_unavailable` without it. */
+  readonly domains?: Pick<DomainService, "add" | "verify" | "update" | "remove" | "list" | "get" | "primaryOrigin"> | undefined;
   /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
   readonly unlockLogin: () => void;
   /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
@@ -475,6 +478,19 @@ export function createManagementApp(deps: ManagementDeps) {
     }
   }
 
+  function domainsAdmin(): NonNullable<ManagementDeps["domains"]> {
+    if (deps.domains === undefined) {
+      throw new ApiError(503, "domains_unavailable", "custom domains are not configured on this server");
+    }
+    return deps.domains;
+  }
+
+  /** A hostname taken from the path: anything that cannot be a stored name is the usual 404, without being looked up. */
+  function domainParam(value: string): string {
+    if (value.length > 253 || !/^[A-Za-z0-9.-]+$/.test(value)) throw new ApiError(404, "domain_not_found", "no such domain in this project");
+    return value;
+  }
+
   function envStore(): NonNullable<ManagementDeps["env"]> {
     if (deps.env === undefined) {
       throw new ApiError(503, "env_unavailable", "environment values are not configured on this server");
@@ -543,7 +559,8 @@ export function createManagementApp(deps: ManagementDeps) {
     if (deps.auth === undefined) {
       throw new ApiError(503, "auth_unavailable", "ManyForge Auth is not configured on this server");
     }
-    return { admin: deps.auth, siteOrigin: `https://${label}.${deps.siteBaseDomain}` };
+    // The site's origin is its active primary custom domain when it has one (the host Better Auth is configured for), else the project host.
+    return { admin: deps.auth, siteOrigin: deps.domains?.primaryOrigin(projectId) ?? `https://${label}.${deps.siteBaseDomain}` };
   }
 
   /** The public view of a project's auth: never a secret, only ids and fixed codes. */
@@ -1308,6 +1325,79 @@ export function createManagementApp(deps: ManagementDeps) {
         const { admin } = authAdminFor(params.id);
         // Idempotent: removing a provider that is not configured is still a 204 (and changes nothing).
         admin.store.removeProvider(params.id, providerParam(params.provider));
+        return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/:id/domains",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const domains = domainsAdmin();
+        const body = await readJsonObject(request, ["hostname", "mode", "primary"]);
+        if (typeof body.hostname !== "string") throw new ApiError(400, "invalid_request", "hostname must be a string");
+        if (body.mode !== undefined && body.mode !== "serve" && body.mode !== "redirect") {
+          throw new ApiError(400, "invalid_request", 'mode must be "serve" or "redirect"');
+        }
+        if (body.primary !== undefined && typeof body.primary !== "boolean") throw new ApiError(400, "invalid_request", "primary must be a boolean");
+        if (body.mode === "serve" && body.primary === false) throw new ApiError(400, "invalid_request", "a domain that does not serve cannot be the primary");
+        if (body.mode === "redirect" && body.primary === true) throw new ApiError(400, "invalid_request", "the primary domain serves; it cannot be a redirect");
+        // `mode` is the same intent as `primary`: only the primary serves, every other domain redirects to it.
+        const primary = body.primary ?? (body.mode === "serve" ? true : body.mode === "redirect" ? false : undefined);
+        const added = domains.add(params.id, { hostname: body.hostname, ...(primary !== undefined ? { primary } : {}) });
+        return json(added.created ? 201 : 200, added.view);
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/domains",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        return json(200, { domains: domainsAdmin().list(params.id) });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/domains/:hostname",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const domains = domainsAdmin();
+        return json(200, domains.get(params.id, domainParam(params.hostname)));
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/:id/domains/:hostname/verify",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const domains = domainsAdmin();
+        return json(200, await domains.verify(params.id, domainParam(params.hostname)));
+      },
+      { parse: "none" },
+    )
+
+    .patch(
+      "/v1/projects/:id/domains/:hostname",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const domains = domainsAdmin();
+        const hostname = domainParam(params.hostname);
+        const body = await readJsonObject(request, ["mode", "primary"]);
+        return json(200, domains.update(params.id, hostname, body));
+      },
+      { parse: "none" },
+    )
+
+    .delete(
+      "/v1/projects/:id/domains/:hostname",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const domains = domainsAdmin();
+        await domains.remove(params.id, domainParam(params.hostname));
         return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       },
       { parse: "none" },

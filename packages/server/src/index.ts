@@ -1,4 +1,8 @@
 export { ApiError } from "./errors";
+export { DOMAIN_ENV_NAMES, type DomainsConfig } from "./config";
+export { DomainService, type DomainRoute } from "./domains/service";
+export { DomainReconciler } from "./domains/reconciler";
+export { ProviderError, type DomainProvider } from "./domains/provider";
 export {
   ARTIFACT_HOSTING_MODE,
   ConfigError,
@@ -33,6 +37,7 @@ export {
   DEFAULT_ARTIFACT_LIMITS,
   startServer,
   type CreateServerOptions,
+  type DomainsSetup,
   type RunningServer,
   type Server,
   type StartOptions,

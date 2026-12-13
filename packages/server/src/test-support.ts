@@ -34,6 +34,7 @@ import type { HostingBackend } from "./hosting-api";
 import type { AuthAdmin } from "./app";
 import type { McpConfig, ServerMode } from "./config";
 import { prepareStagingRoot } from "./mcp-uploads";
+import { FakeDomainProvider, FakeTxtVerifier } from "./domains/testing";
 import { createServer, type CreateServerOptions, type Server, type TuningOptions } from "./server";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE } from "./upload-format";
 
@@ -262,6 +263,8 @@ export type EnvOf<A extends AnyArtifactStore> = {
   readonly storeRoot: string;
   /** `<workDir>/mcp-staging`, where remote uploads are staged. */
   readonly stagingRoot: string;
+  /** Present when `setup` was given `domains`: the fakes behind the custom-domain feature. */
+  readonly domains?: { readonly provider: FakeDomainProvider; readonly verifier: FakeTxtVerifier };
   readonly internalErrors: unknown[];
   readonly clock: { now: number };
   readonly adminToken: string;
@@ -284,7 +287,11 @@ type SetupTuning = TuningOptions & {
     readonly uploadTuning?: NonNullable<CreateServerOptions["uploadTuning"]>;
     /** Runs dynamic artifacts on the real supervisor over a fake sandbox runtime (turns `envBox` on too). */
     readonly hosting?: FakeHostingOptions;
+    /** Turns custom domains on, over a fake provider and a fake TXT lookup (see `env.domains`). */
+    readonly domains?: { readonly provider?: FakeDomainProvider; readonly cnameTarget?: string; readonly zoneName?: string; readonly maxPerProject?: number; readonly maxTotal?: number };
 };
+
+export const CNAME_TARGET = `sites.${SITE_BASE}`;
 
 export const setup = (tuning: SetupTuning = {}): Promise<Env> =>
   buildEnv(tuning, (storeRoot, limits) => openArtifactStore({ root: storeRoot, limits }));
@@ -332,7 +339,7 @@ async function buildEnv<A extends AnyArtifactStore>(
   tuning: SetupTuning,
   makeStore: (storeRoot: string, limits: ArtifactLimits) => Promise<A>,
 ): Promise<EnvOf<A>> {
-  const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, ...serverTuning } = tuning;
+  const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, domains: domainsOptions, ...serverTuning } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
   const storeRoot = join(workDir, "store");
@@ -355,6 +362,8 @@ async function buildEnv<A extends AnyArtifactStore>(
       : fakeHosting({ storage, artifacts, envBox, workDir, clock: () => clock.now, options: hostingOptions });
   const stagingRoot = join(workDir, "mcp-staging");
   if (serverTuning.mcp !== undefined) await prepareStagingRoot(stagingRoot);
+  const domainFakes =
+    domainsOptions === undefined ? undefined : { provider: domainsOptions.provider ?? new FakeDomainProvider(), verifier: new FakeTxtVerifier() };
   const server = createServer({
     config:
       layout === "flat"
@@ -377,6 +386,19 @@ async function buildEnv<A extends AnyArtifactStore>(
     ...serverTuning,
     ...(envBox !== undefined ? { envBox } : {}),
     ...(hosting !== undefined ? { hosting: hosting.backend } : {}),
+    ...(domainFakes !== undefined && domainsOptions !== undefined
+      ? {
+          domains: {
+            provider: domainFakes.provider,
+            verifier: domainFakes.verifier,
+            cnameTarget: domainsOptions.cnameTarget ?? CNAME_TARGET,
+            ...(domainsOptions.zoneName !== undefined ? { zoneName: domainsOptions.zoneName } : {}),
+            ...(domainsOptions.maxPerProject !== undefined ? { maxPerProject: domainsOptions.maxPerProject } : {}),
+            ...(domainsOptions.maxTotal !== undefined ? { maxTotal: domainsOptions.maxTotal } : {}),
+            onProviderError: () => undefined,
+          },
+        }
+      : {}),
     limits,
   });
   const adminToken = server.tokens.createAdminTokenIfNone() as string;
@@ -389,6 +411,7 @@ async function buildEnv<A extends AnyArtifactStore>(
     workDir,
     storeRoot,
     stagingRoot,
+    ...(domainFakes !== undefined ? { domains: domainFakes } : {}),
     internalErrors,
     clock,
     adminToken,
