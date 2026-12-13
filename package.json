@@ -10,6 +10,7 @@
     "test:caddy": "MANYFORGE_CADDY_BIN=\"$(scripts/fetch-caddy.sh)\" bun test ./packages/server/src/tls-caddy.caddytest.ts",
     "test:boxlite": "bun test --timeout 300000 ./packages/boxlite-runtime/src/integration/boxlite.boxlitetest.ts",
     "test:hosting": "bun test --timeout 900000 ./packages/hosting/src/integration/hosting.boxlitetest.ts",
+    "test:gateway": "bun test --timeout 900000 ./packages/hosting/src/integration/gateway.boxlitetest.ts",
     "test:s3": "bun run scripts/run-s3-tests.ts"
   },
   "devDependencies": {

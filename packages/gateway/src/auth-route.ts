@@ -33,7 +33,11 @@ export type AuthRoutes = {
 };
 
 /** The part of Bun's `Server` that tells us who is connected. */
-export type PeerInfo = { requestIP(request: Request): { readonly address: string } | null | undefined };
+export type PeerInfo = {
+  requestIP(request: Request): { readonly address: string } | null | undefined;
+  /** Bun's per-request idle timeout; the proxy raises it for proxied requests. */
+  timeout?(request: Request, seconds: number): void;
+};
 
 export type AuthPathKind = "none" | "auth" | "invalid";
 

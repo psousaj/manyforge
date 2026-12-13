@@ -54,3 +54,30 @@ Everything but time, memory, swap, disk and home size is identical (`experiments
 ## Not covered by the real-KVM run
 
 Covered only by the unit tests (fake runtime and clock): the liveness restart after three failed checks, the crash loop and the fresh VM, the backoff schedule beyond the first step (1 s was observed; 2, 4, 8, 16, 32, 60 s were not), preview lifetime and eviction, the 6 days 23 hours recycle, capacity floors, drain with outstanding leases, reconciliation of interrupted and switched rollouts and of several previews, log retention. Not run at all: egress `public_internet`, the Compose container profile (the controller ran natively, not in the hardened container), the compiled executable, more than two VMs, a soak, an artifact in object storage, websockets. The persisted crash log (mode 0600, redacted) was seen on disk in an earlier run but is asserted only in the unit tests.
+
+## Gateway proxy on real KVM (issue #14 block 5)
+
+`bun run test:gateway` (`packages/hosting/src/integration/gateway.boxlitetest.ts`, run by `experiments/m0/ovh/run-hosting-suite.sh gateway` under the same watchdog and `setpriv` rules as above). The real production and preview gateways sit behind one real `Bun.serve` (so Bun's own `server` object, with `requestIP` and the per-request `timeout`, is what they see) in front of the real supervisor, BoxLite microVMs (at most two of 256 MiB), SQLite and the filesystem store. Requests come from a separate `fetch` with a `Host` header. The suite's own 40-line proxy is no longer involved. Run 2026-12-13 19:49–19:51 UTC: **5 of 5 passed in 70.7 s** (a first run failed 3 tests for harness reasons, both fixed in the suite: the sandbox was looked up from `list()`, whose entries carry no endpoints, and a test sent a `Content-Length` its client rewrote).
+
+| What | Observed |
+| --- | --- |
+| Elysia preview through token, cookie, gateway | cold start to first 200 7,439 ms; 503 with `Retry-After: 5` until ready |
+| POST, PUT, PATCH, DELETE with bodies, OPTIONS, HEAD | all reach the app with their bodies (HEAD: 200, 0 bytes) |
+| Headers the app saw | `Host` and `X-Forwarded-Host` the public host, `X-Forwarded-Proto: https`, `X-Forwarded-For` the connection's peer; spoofed `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`, `X-ManyForge-*` and a header named in `Connection` absent; `Authorization` kept; the preview cookie absent while `theme=dark` stayed |
+| `Upgrade: websocket` | 501 `websocket_unsupported`, the app is not asked |
+| Tenant `Set-Cookie` | `app=1` passes; `__Host-mf_preview` and `__Secure-mf_auth.session` dropped |
+| SSE (3 events, 400 ms apart) | first chunk after 0 ms, whole stream 1,206 ms: streamed, not buffered |
+| Reserved paths `/.manyforge/*`, `/api/auth*` on a site | 404, never the app |
+| Request body cap (10 MiB) | an 11 MiB body: 413; a streamed 12 MiB body: 413; a 1 MiB body: 200 and echoed whole |
+| Publish v2 under load via the gateway | rollout 1,945 ms, **139 requests, 0 failed**, markers `v1` then `v2` only |
+| Astro (noExternal recipe) preview and publish | rendered; `POST /api/echo` and `PUT` reach the app; publish 2,084 ms |
+
+**Isolation, from inside the guests** (`nc -w 3` from the guest; the host listener on `0.0.0.0` counts connections as ground truth; 17 targets each: the ManyForge listener stand-in, the proxy's port, 22, 80 and the other VM's published port, each on the host's public IP `15.235.63.92`, the guest's default gateway `192.168.127.1` and `127.0.0.1` (the guest itself), plus `169.254.169.254:80` and one positive control):
+
+- production guest and preview guest, egress `none`: 16 BLOCKED, the positive control `127.0.0.1:3000` (the guest's own app) OPEN, **0 connections on the host listener**;
+- a preview guest of a `public_internet` project (a new VM, the guest has a NIC and a default gateway): 16 BLOCKED including the bridge gateway, the public IP, the listener, the other VM's port and the metadata address; `1.1.1.1:443` OPEN as the positive control; 0 connections.
+- A `none` guest that publishes a port still has a NIC (`eth0` with an address) and a gateway `192.168.127.1`; the policy blocks traffic, it does not remove the interface (consistent with M0). Docker's bridge (`docker0`) did not exist on the host at the time, so it was not a target.
+
+Host: the watchdog's lowest `MemAvailable` was 1,711 MiB and lowest free disk 5 GB (floors 600 MiB, 3 GB). Before/after snapshots are identical apart from memory and home size; `/srv` is empty again, no `/tmp/bl-*`, no BoxLite process, the production container untouched (0 restarts).
+
+Limits: the TRACE and CONNECT refusals, the per-instance and global concurrency bounds, the 504/502 timeouts and the lease accounting are covered by the unit suite only; the KVM suite does not drive 64 concurrent requests.

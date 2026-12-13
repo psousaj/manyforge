@@ -2,7 +2,7 @@
 
 The supervisor ([ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md), issue #14 block 4) runs dynamic artifacts in BoxLite microVMs, gates them on HTTP health, restarts them, rolls production forward without moving the release pointer until a candidate is healthy, and rebuilds everything from SQLite after a controller restart. It is the package `packages/hosting` (`@manyforge/hosting`) over the sandbox adapter (`packages/boxlite-runtime`, [runtime interface](runtime-interface.md)), the artifact store, and three SQLite stores in `packages/storage` (migrations 0012 to 0014, which must live in the storage package's single ordered migration list).
 
-**Status.** Implemented and tested with a fake runtime and a fake clock (unit tests, a property test of the rollout invariants) and on real KVM on the OVH validation host ([evidence](validation/hosting-ovh-kvm.md)). **Not wired into the server:** `MANYFORGE_MODE=artifact-hosting` still refuses to start (block 7), the gateway does not proxy to instances (block 5), and there is no REST or MCP surface for it (block 6). Customer exposure remains unapproved ([ADR 0007](adr/0007-static-artifact-only-mode.md)).
+**Status.** Implemented and tested with a fake runtime and a fake clock (unit tests, a property test of the rollout invariants) and on real KVM on the OVH validation host ([evidence](validation/hosting-ovh-kvm.md)). **Not wired into the server:** `MANYFORGE_MODE=artifact-hosting` still refuses to start (block 7), there is no REST or MCP surface for it (block 6). Customer exposure remains unapproved ([ADR 0007](adr/0007-static-artifact-only-mode.md)).
 
 ## The typed API
 
@@ -92,6 +92,18 @@ Each instance has a **256 KiB ring** fed from the adapter's `onServeOutput` and 
 ## Data model
 
 Migration 0012 `runtime_instances` (+ `runtime_instance_events`, append-only), 0013 `runtime_rollouts` (+ `runtime_rollout_events`, a partial unique index for one unfinished rollout per project, forward-only status triggers, and the env-revision pin triggers), 0014 `project_runtime(egress)`. Rows are never deleted; identity is immutable; a terminal status is final; events and failure reasons are fixed codes or numbers, never tenant text. Instance states: `provisioning`, `ready`, `restarting`, `draining`, and the terminal `failed`, `lost`, `destroyed`. Rollout states: `starting`, `candidate_ready`, `switched`, `completed`, `failed` (a `switched` rollout can no longer fail: the pointer has moved).
+
+## Gateway proxy
+
+`packages/gateway/src/proxy.ts`. Both gateways ask `artifact_runtimes` (the row is immutable, so a positive answer is cached per digest) and send a dynamic artifact to the supervisor's `routeFor` instead of the file store; a static artifact is served exactly as before.
+
+- **The upstream never comes from the request.** The project or preview id comes from the validated host label; the endpoint comes only from `routeFor`, and only a loopback endpoint is dialled. A route whose `liveDigest` differs from the pointer read on this request (or from the preview's own digest) is `503`, `no-store`, `Retry-After: 5`. The route's lease is held for the whole response stream and released once, on end, error, cut-off or client cancel.
+- **Methods and upgrade.** GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS; CONNECT, TRACE and anything else are 405. A static site and a static preview still take GET and HEAD only. A request with `Upgrade` is `501 websocket_unsupported` before the app is asked.
+- **Bodies and time.** Request and response bodies stream (no buffering, `redirect: manual`, no decompression). The request body is capped at 10 MiB (`MANYFORGE_RUNTIME_MAX_REQUEST_BYTES` is read by the server wiring in block 7): a declared length over it is 413 before routing, a streamed body is cut off at it. Connect 5 s (502), response headers 60 s (504), total 300 s; Bun's per-request idle timeout is raised to 120 s for proxied requests only.
+- **Headers.** Hop-by-hop headers and those named in `Connection` are dropped both ways; `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP` and `X-ManyForge-*` from the client are replaced by `Host` and `X-Forwarded-Host` (the public authority), `X-Forwarded-Proto: https` and one `X-Forwarded-For` (the trusted client IP). The preview access cookie is removed from `Cookie`; `Authorization` is kept. A tenant `Set-Cookie` named `__Host-mf_preview` or `__Secure-mf_auth.*` is dropped, and in the flat layout so is any with a `Domain` attribute. Previews get `X-Robots-Tag: noindex`.
+- **Bounds.** 64 requests in flight per instance and 512 in total, then 503 with `Retry-After`.
+- **Answers.** A paused preview: 503 with a short HTML page (and `restart_preview` through the API, block 6). A failed or crash-looping production: 503 without `Retry-After`. Starting, restarting or unavailable: 503 with it. Unknown: the usual empty 404. `/api/auth*` and `/.manyforge/*` stay reserved.
+- A preview takes a non-GET method only with a valid access cookie; the token exchange stays GET.
 
 ## Decisions and limits
 

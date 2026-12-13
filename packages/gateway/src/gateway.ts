@@ -31,6 +31,7 @@ import {
   type HostLayout,
 } from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
+import type { DynamicHosting } from "./proxy";
 import { bare, createDescriptorCache, loadOr503, serveArtifactPath, type ServePolicy } from "./serve";
 
 export { CACHE_MAX_ARTIFACTS, CACHE_MAX_ENTRIES } from "./serve";
@@ -67,6 +68,11 @@ export type PreviewGatewayOptions = {
   readonly auth?: AuthRoutes;
   /** Canonical IP literals of reverse proxies whose `X-Forwarded-For` may be believed. */
   readonly trustedProxies?: ReadonlySet<string>;
+  /**
+   * Dynamic hosting (ADR 0012): a preview of a dynamic artifact is proxied to its instance. Access control is
+   * unchanged (token, then the host-only cookie). Without it every artifact is served as static files.
+   */
+  readonly dynamic?: DynamicHosting;
 };
 
 export type PreviewGateway = {
@@ -134,7 +140,26 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
         trustedProxies,
       });
     }
-    if (request.method !== "GET" && request.method !== "HEAD") return bare(405, { Allow: "GET, HEAD" });
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      // Only a dynamic preview takes other methods, and only with a valid cookie (the token exchange is GET only).
+      if (options.dynamic !== undefined && cookieAuthorizes(request, previewId, now())) {
+        const resolved = previews.resolve(previewId);
+        if (resolved !== undefined && options.dynamic.isDynamic(resolved.projectId, resolved.digest)) {
+          return options.dynamic.handle({
+            request,
+            target,
+            surface: "preview",
+            projectId: resolved.projectId,
+            previewId,
+            expectedDigest: resolved.digest,
+            layout,
+            peer,
+            trustedProxies,
+          });
+        }
+      }
+      return bare(405, { Allow: "GET, HEAD" });
+    }
 
     const nowMs = now();
     const queryParts = target.rawQuery === undefined ? [] : target.rawQuery.split("&");
@@ -167,6 +192,19 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
       });
     }
 
+    if (options.dynamic?.isDynamic(preview.projectId, preview.digest) === true) {
+      return options.dynamic.handle({
+        request,
+        target,
+        surface: "preview",
+        projectId: preview.projectId,
+        previewId,
+        expectedDigest: preview.digest,
+        layout,
+        peer,
+        trustedProxies,
+      });
+    }
     const loaded = await loadOr503(load, preview.projectId, preview.digest);
     if (loaded instanceof Response) return loaded;
     if (!loaded) return bare(404);

@@ -26,6 +26,7 @@ import type { ReleaseStore } from "@manyforge/storage";
 import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
 import { assertFlatLayout, assertSiteDomainSeparate, normalizeBaseDomain, parseSiteHost, type HostLayout } from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
+import type { DynamicHosting } from "./proxy";
 import { bare, createDescriptorCache, loadOr503, serveArtifactPath, type ServePolicy } from "./serve";
 
 export type ProductionGatewayOptions = {
@@ -61,6 +62,12 @@ export type ProductionGatewayOptions = {
   readonly auth?: AuthRoutes;
   /** Canonical IP literals of reverse proxies whose `X-Forwarded-For` may be believed. */
   readonly trustedProxies?: ReadonlySet<string>;
+  /**
+   * Dynamic hosting (ADR 0012): when the live release is a dynamic artifact the request is proxied to its
+   * instance (all the allowed methods) instead of served from the store. Without it every artifact is served
+   * as static files, exactly as before.
+   */
+  readonly dynamic?: DynamicHosting;
 };
 
 export type ProductionGateway = {
@@ -103,9 +110,21 @@ export function createProductionGateway(options: ProductionGatewayOptions): Prod
       if (options.auth === undefined) return bare(404);
       return forwardAuth({ auth: options.auth, projectId, request, target, surface: "site", peer, trustedProxies });
     }
-    if (request.method !== "GET" && request.method !== "HEAD") return bare(405, { Allow: "GET, HEAD" });
-
     const release = releases.current(projectId); // read per request, never cached
+    // A dynamic release takes every method the proxy allows; a static one (or none) keeps GET and HEAD only.
+    if (release !== undefined && options.dynamic?.isDynamic(projectId, release.digest) === true) {
+      return options.dynamic.handle({
+        request,
+        target,
+        surface: "site",
+        projectId,
+        expectedDigest: release.digest,
+        layout: options.layout ?? "nested",
+        peer,
+        trustedProxies,
+      });
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") return bare(405, { Allow: "GET, HEAD" });
     if (!release) return bare(404);
     const path = parseServePath(target.rawPath);
     if (!path) return bare(400);

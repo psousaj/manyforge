@@ -25,3 +25,17 @@ export {
   type HostLayout,
 } from "./host";
 export { createProductionGateway, type ProductionGateway, type ProductionGatewayOptions } from "./production";
+export {
+  ALLOWED_METHODS,
+  createDynamicHosting,
+  DEFAULT_MAX_REQUEST_BYTES,
+  MAX_INFLIGHT_PER_INSTANCE,
+  MAX_INFLIGHT_TOTAL,
+  PROXY_SERVER_TIMEOUT_SECONDS,
+  type DynamicHosting,
+  type DynamicHostingOptions,
+  type DynamicRouter,
+  type DynamicRuntimes,
+  type ProxyInput,
+  type RouteLike,
+} from "./proxy";

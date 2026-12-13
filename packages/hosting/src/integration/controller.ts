@@ -6,11 +6,13 @@
  *   bun controller.ts <work dir>     (HOME and XDG_DATA_HOME must point inside the work dir)
  */
 import { createHash } from "node:crypto";
+import { networkInterfaces } from "node:os";
 import { chmod, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { BoxliteSandboxRuntime } from "@manyforge/boxlite-runtime";
 import { DEFAULT_ARTIFACT_LIMITS, guardRuntimeDescriptor, openArtifactStore, parseArtifactManifest, type ArtifactLimits } from "@manyforge/artifacts";
+import { createDynamicHosting, createPreviewAccessToken, createPreviewGateway, createProductionGateway, previewHostname } from "@manyforge/gateway";
 import { createSecretBox } from "@manyforge/secrets";
 import {
   ArtifactRuntimeStore,
@@ -116,6 +118,89 @@ const proxy = Bun.serve({
   },
 });
 
+// ---- the real gateways (block 5) in front of the real supervisor, driven through `fetch` exactly as `Bun.serve` would call it
+const GATEWAY_SECRET = new Uint8Array(32).fill(11);
+const SITE_BASE = "sites.kvm.test";
+const PREVIEW_BASE = "previews.kvm.test";
+const dynamic = createDynamicHosting({ router: supervisor, runtimes });
+const siteGateway = createProductionGateway({ siteBaseDomain: SITE_BASE, releases, artifacts: store, dynamic });
+const previewGateway = createPreviewGateway({ baseDomain: PREVIEW_BASE, secret: GATEWAY_SECRET, previews, artifacts: store, dynamic });
+// A real listener, so Bun's own `server` object (requestIP, per-request timeout) is what the gateways see.
+const gatewayServer = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  idleTimeout: 30,
+  fetch: (request, server) => {
+    const host = new URL(request.url).hostname;
+    if (host.endsWith(`.${SITE_BASE}`)) return siteGateway.fetch(request, server);
+    return previewGateway.fetch(request, server);
+  },
+});
+const mintToken = (a: { previewId: string; expiresAt: number }) => ({
+  token: createPreviewAccessToken({ secret: GATEWAY_SECRET, previewId: a.previewId, expiresAt: Math.min(a.expiresAt, Date.now() + 600_000) }),
+  previewHost: previewHostname(a.previewId, PREVIEW_BASE),
+});
+
+// A stand-in for the ManyForge listener (and a canary for any other host service): every connection is counted.
+let listenerConnections = 0;
+const listener = Bun.listen({ hostname: "0.0.0.0", port: 0, socket: { open: () => void listenerConnections++, data() {} } });
+
+function hostAddresses() {
+  const all: string[] = [];
+  let dockerGateway: string | undefined;
+  for (const [name, list] of Object.entries(networkInterfaces())) {
+    for (const entry of list ?? []) {
+      if (entry.family !== "IPv4") continue;
+      all.push(entry.address);
+      if (name === "docker0") dockerGateway = entry.address;
+    }
+  }
+  const isPrivate = (ip: string) => /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(ip);
+  return { publicIp: all.find((ip) => !isPrivate(ip)), dockerGateway, all };
+}
+
+async function guestShell(sandboxId: string, script: string) {
+  const result = await runtime.exec(sandboxId, ["sh", "-c", script], { timeoutMs: 90_000, maxOutputBytes: 64 * 1024 });
+  return { code: result.exitCode, out: new TextDecoder().decode(result.stdout).trim(), err: new TextDecoder().decode(result.stderr).trim().slice(0, 300) };
+}
+
+/** From inside the guest that serves `target`, try to reach the places a tenant must never reach. */
+async function guestProbe(a: { target: unknown; otherPorts?: number[]; extra?: Array<[string, number]> }) {
+  const route = supervisor.routeFor(a.target as never);
+  if (!route.ok) throw new Error(`no route: ${route.reason}`);
+  const port = route.endpoint.port;
+  route.release();
+  let sandbox: { id: string } | undefined;
+  for (const info of await runtime.list()) {
+    const inspected = await runtime.inspect(info.id);
+    if (inspected.endpoints?.some((endpoint) => endpoint.port === port)) sandbox = inspected;
+  }
+  if (sandbox === undefined) throw new Error("no sandbox owns that endpoint");
+  const { publicIp, dockerGateway } = hostAddresses();
+  const bridgeGateway = (await guestShell(sandbox.id, "ip route 2>/dev/null | awk '/^default/ {print $3; exit}'")).out; // the bridge gateway, empty when the guest has no NIC
+  const targets: Array<[string, number]> = [];
+  const listenerPort = listener.port as number;
+  const proxyPort = proxy.port as number;
+  const hostPorts = [listenerPort, proxyPort, 22, 80, ...(a.otherPorts ?? [])];
+  for (const hostPort of hostPorts) {
+    if (publicIp !== undefined) targets.push([publicIp, hostPort]);
+    if (dockerGateway !== undefined) targets.push([dockerGateway, hostPort]);
+    if (bridgeGateway !== "") targets.push([bridgeGateway, hostPort]);
+    targets.push(["127.0.0.1", hostPort]); // loopback inside the guest is the guest itself
+  }
+  targets.push(["169.254.169.254", 80], ...(a.extra ?? []));
+  const script = targets.map(([host, p]) => `if nc -w 3 ${host} ${p} </dev/null >/dev/null 2>&1; then echo "OPEN ${host}:${p}"; else echo "BLOCKED ${host}:${p}"; fi`).join("; ");
+  listenerConnections = 0;
+  const probe = await guestShell(sandbox.id, script);
+  const verdicts: Record<string, string> = {};
+  for (const line of probe.out.split("\n")) {
+    const [verdict, name] = line.split(" ");
+    if (verdict !== undefined && name !== undefined) verdicts[name] = verdict;
+  }
+  const hasNic = (await guestShell(sandbox.id, "ip -4 addr show eth0 2>&1 | grep -c inet || true")).out;
+  return { sandboxId: sandbox.id, guestPort: port, bridgeGateway, hasNic, publicIp, dockerGateway, listenerPort, proxyPort, verdicts, listenerConnections, shellCode: probe.code, shellErr: probe.err, appPort: null as number | null };
+}
+
 // ---- commands
 type Command = { id: number; cmd: string } & Record<string, unknown>;
 
@@ -161,7 +246,10 @@ function vmRssMiB(): number {
 }
 
 const handlers: Record<string, (args: Record<string, unknown>) => Promise<unknown> | unknown> = {
-  hello: () => ({ proxyPort: proxy.port, pid: process.pid }),
+  mintToken: (a) => mintToken(a as never),
+  setEgress: (a) => projectRuntime.setEgress(a.projectId as string, a.egress as never),
+  guestProbe: (a) => guestProbe(a as never),
+  hello: () => ({ proxyPort: proxy.port, gatewayPort: gatewayServer.port, siteHostSuffix: SITE_BASE, pid: process.pid }),
   project: () => {
     const id = `prj_${crypto.randomUUID()}`;
     storage.sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${id}', '${new Date().toISOString()}')`);
@@ -207,6 +295,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<unknow
     await supervisor.close();
     await runtime.close();
     proxy.stop(true);
+    listener.stop(true);
+    gatewayServer.stop(true);
     setTimeout(() => process.exit(0), 50);
     return {};
   },
@@ -216,7 +306,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<unknow
 const reconcileStarted = Date.now();
 const report = await supervisor.reconcile();
 emit({ event: "reconciled", ms: Date.now() - reconcileStarted, totalMs: Date.now() - t0, report });
-emit({ event: "ready", proxyPort: proxy.port, pid: process.pid });
+emit({ event: "ready", proxyPort: proxy.port, gatewayPort: gatewayServer.port, pid: process.pid });
 
 const lines = createInterface({ input: process.stdin });
 for await (const line of lines) {
