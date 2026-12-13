@@ -1,4 +1,5 @@
 import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,7 +14,8 @@ import {
 import { startFakeS3, type FakeS3 } from "@manyforge/artifacts/test-support";
 import { projectSiteLabel, type HostLayout } from "@manyforge/gateway";
 import { createAuthCrypto, type ProvisionError, type ProvisionResult } from "@manyforge/auth-service";
-import { ProjectAuthStore, openStorage, type Storage } from "@manyforge/storage";
+import { createSecretBox, type SecretBox } from "@manyforge/secrets";
+import { ENV_HKDF_INFO, ProjectAuthStore, openStorage, type Storage } from "@manyforge/storage";
 import type { AuthAdmin } from "./app";
 import type { McpConfig, ServerMode } from "./config";
 import { prepareStagingRoot } from "./mcp-uploads";
@@ -49,6 +51,11 @@ export async function testMcpConfig(allowedOrigins: readonly string[] = [], allo
 }
 
 export const enc = new TextEncoder();
+
+/** A fresh `mf-env-v1` box over a random master key: what `MANYFORGE_SECRETS_KEY` becomes in a real start. */
+export function testEnvBox(): SecretBox {
+  return createSecretBox({ masterKey: randomBytes(32), info: ENV_HKDF_INFO });
+}
 
 /**
  * The management API's view of ManyForge Auth with a real store (SQLite) and real encryption but a
@@ -191,6 +198,8 @@ export type Env = EnvOf<ArtifactStore>;
 type SetupTuning = TuningOptions & {
     readonly authAdmin?: (storage: Storage) => FakeAuth;
     readonly mode?: ServerMode;
+    /** Turns per-project environment values on (the box a real start builds from `MANYFORGE_SECRETS_KEY`). */
+    readonly envBox?: SecretBox;
     /** `flat`: one shared base domain (`FLAT_BASE`), management at `FLAT_MGMT`. Default: nested. */
     readonly layout?: HostLayout;
     /** Turns the remote MCP authorization server on. */

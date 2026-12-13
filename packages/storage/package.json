@@ -6,7 +6,9 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@manyforge/artifacts": "workspace:*",
     "@manyforge/domain": "workspace:*",
+    "@manyforge/secrets": "workspace:*",
     "drizzle-orm": "0.45.4"
   }
 }

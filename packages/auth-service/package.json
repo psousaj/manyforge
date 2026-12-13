@@ -6,6 +6,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@manyforge/secrets": "workspace:*",
     "@manyforge/storage": "workspace:*",
     "better-auth": "1.7.30",
     "kysely": "0.29.9",

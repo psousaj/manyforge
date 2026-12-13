@@ -84,7 +84,8 @@ describe("surfaces", () => {
     const { names, agent } = await connect("local");
     expect(names).toEqual([
       "create_preview", "create_project", "delete_preview", "deploy_preview", "get_auth_config", "get_releases",
-      "publish", "remove_auth_provider", "rollback", "set_auth_enabled", "set_auth_provider", "upload_artifact",
+      "list_env", "publish", "remove_auth_provider", "rollback", "set_auth_enabled", "set_auth_provider", "update_env",
+      "upload_artifact",
     ]);
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
     expect(Object.keys((create.inputSchema as { properties: object }).properties)).toEqual(["include_project_token"]);
@@ -94,7 +95,7 @@ describe("surfaces", () => {
     const { names, agent, use } = await connect("remote");
     expect(names).toEqual([
       "create_preview", "create_project", "delete_preview", "get_auth_config", "get_guide", "get_releases",
-      "publish", "remove_auth_provider", "rollback", "set_auth_enabled", "set_auth_provider",
+      "list_env", "publish", "remove_auth_provider", "rollback", "set_auth_enabled", "set_auth_provider", "update_env",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");

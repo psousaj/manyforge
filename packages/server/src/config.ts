@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { isAbsolute, resolve } from "node:path";
+import { MIN_KEY_BYTES, parseHexKey } from "@manyforge/secrets";
 import { DEFAULT_ARTIFACT_LIMITS, DEFAULT_BLOB_CACHE_BYTES } from "@manyforge/artifacts";
 import { AUTH_ENV_NAMES, AuthConfigError, loadAuthConfig, type AuthConfig } from "@manyforge/auth-service";
 import { DATA_ENV_NAMES, readDataEnabled } from "@manyforge/data-service";
@@ -119,6 +120,29 @@ class S3BlobStoreSettings implements S3BlobStoreConfig {
   }
 }
 
+/**
+ * `MANYFORGE_SECRETS_KEY` (ADR 0012): the master key of per-project environment values, hex, at least 32 bytes.
+ * Like the S3 credentials it lives in a private field behind a prototype getter, so `JSON.stringify`, `Object.keys`,
+ * spreading and Bun's `inspect` of the configuration cannot show it.
+ */
+export type SecretsKeyConfig = {
+  /** The raw key bytes (a copy each time). */
+  readonly masterKey: Uint8Array;
+};
+
+class SecretsKeySettings implements SecretsKeyConfig {
+  readonly #masterKey: Uint8Array;
+  constructor(masterKey: Uint8Array) {
+    this.#masterKey = new Uint8Array(masterKey);
+    Object.freeze(this);
+  }
+  get masterKey(): Uint8Array {
+    return new Uint8Array(this.#masterKey);
+  }
+}
+
+export const SECRETS_ENV_NAMES = ["MANYFORGE_SECRETS_KEY"] as const;
+
 export const BLOB_ENV_NAMES = [
   "MANYFORGE_BLOB_STORE",
   "MANYFORGE_S3_ENDPOINT",
@@ -172,6 +196,8 @@ export type ServerConfig = {
   readonly tls?: TlsConfig;
   /** Artifact blobs in S3-compatible object storage; absent means the filesystem store (the default). */
   readonly blobStore?: S3BlobStoreConfig;
+  /** Master key of per-project environment values; present exactly in `artifact-hosting` mode (ADR 0012). */
+  readonly secretsKey?: SecretsKeyConfig;
 };
 
 export class ConfigError extends Error {
@@ -204,6 +230,8 @@ const KNOWN = new Set([
   ...MCP_ENV_NAMES,
   // Owned and validated here (`readBlobStore`).
   ...BLOB_ENV_NAMES,
+  // Owned and validated here (`readSecretsKey`).
+  ...SECRETS_ENV_NAMES,
 ]);
 
 const ACME_EMAIL = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
@@ -354,6 +382,36 @@ const S3_SECRET = /^[\x21-\x7e]{8,256}$/;
  * Parses the artifact blob store settings. Values are never echoed in problems, and a secret is
  * never validated by quoting it back.
  */
+/**
+ * Required in `artifact-hosting` mode, where tenant workloads receive environment values; refused in every other
+ * mode, where nothing would use it and a key that does nothing is a key someone forgets to rotate. Messages name
+ * the variable, never its value.
+ */
+function readSecretsKey(
+  env: Readonly<Record<string, string | undefined>>,
+  mode: string | undefined,
+  problems: string[],
+): SecretsKeyConfig | undefined {
+  const value = env.MANYFORGE_SECRETS_KEY;
+  const present = value !== undefined && value !== "";
+  if (mode !== ARTIFACT_HOSTING_MODE) {
+    if (present && (mode === STATIC_MODE || mode === DISABLED_MODE)) {
+      problems.push(`MANYFORGE_SECRETS_KEY is only used with MANYFORGE_MODE=${ARTIFACT_HOSTING_MODE}; remove it`);
+    }
+    return undefined;
+  }
+  if (!present) {
+    problems.push(`MANYFORGE_SECRETS_KEY is required with MANYFORGE_MODE=${ARTIFACT_HOSTING_MODE}`);
+    return undefined;
+  }
+  const key = parseHexKey(value);
+  if (key === undefined) {
+    problems.push(`MANYFORGE_SECRETS_KEY must be hex-encoded, at least ${MIN_KEY_BYTES} bytes (${MIN_KEY_BYTES * 2} hex characters)`);
+    return undefined;
+  }
+  return new SecretsKeySettings(key);
+}
+
 function readBlobStore(env: Readonly<Record<string, string | undefined>>, problems: string[]): S3BlobStoreConfig | undefined {
   const isSet = (name: string) => env[name] !== undefined && env[name] !== "";
   const kindText = isSet("MANYFORGE_BLOB_STORE") ? env.MANYFORGE_BLOB_STORE : "fs";
@@ -607,6 +665,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
   }
 
   const blobStore = readBlobStore(env, problems);
+  const secretsKey = readSecretsKey(env, mode, problems);
 
   const tls = readTls(env, problems);
   if (tls !== undefined) {
@@ -662,5 +721,6 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     ...(data.enabled ? { dataEnabled: true as const } : {}),
     ...(tls !== undefined ? { tls } : {}),
     ...(blobStore !== undefined ? { blobStore } : {}),
+    ...(secretsKey !== undefined ? { secretsKey } : {}),
   };
 }

@@ -73,9 +73,9 @@ describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
   };
   const checksum = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
-  test("0009 follows 0008 (0010 is appended after it) and 0000-0008 are byte-for-byte unchanged", () => {
-    expect(MIGRATIONS.map((m) => m.id).slice(7)).toEqual(["0007_project_data_hold", "0008_mcp_oauth", "0009_oauth_hardening", "0010_artifact_runtimes"]);
-    expect(MIGRATIONS.length).toBe(11);
+  test("0009 follows 0008 (0010 and 0011 are appended after it) and 0000-0008 are byte-for-byte unchanged", () => {
+    expect(MIGRATIONS.map((m) => m.id).slice(7)).toEqual(["0007_project_data_hold", "0008_mcp_oauth", "0009_oauth_hardening", "0010_artifact_runtimes", "0011_project_env"]);
+    expect(MIGRATIONS.length).toBe(12);
     for (const m of MIGRATIONS.slice(0, 9)) expect(checksum(m.sql)).toBe(CHECKSUMS_0000_0008[m.id] as string);
   });
 
@@ -183,7 +183,7 @@ describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
       expect(sqlite.query("SELECT rowid AS rid, * FROM api_tokens").all()).toEqual(before.tokens);
       const migrations = sqlite.query("SELECT id, checksum FROM schema_migrations ORDER BY id").all();
       expect(migrations.slice(0, 8)).toEqual(before.migrations);
-      expect(migrations.length).toBe(11);
+      expect(migrations.length).toBe(12);
       const triggers = sqlite.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as { name: string; sql: string }[];
       for (const t of before.triggers as { name: string; sql: string }[]) expect(triggers).toContainEqual(t);
       expect(triggers.filter((t) => t.name.startsWith("oauth_")).length).toBeGreaterThanOrEqual(15);

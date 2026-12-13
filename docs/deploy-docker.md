@@ -32,6 +32,7 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_OPERATOR_PASSWORD_HASH` | optional, **marks remote MCP on** | no | argon2id PHC string of the operator password; see [Remote MCP](#remote-mcp-and-the-online-docs). **Mark it "Literal" in Coolify.** |
 | `MANYFORGE_MCP_ALLOWED_ORIGINS` | no | no | Browser `Origin` values allowed at `/mcp`; leave empty unless a browser-based MCP client needs it. |
 | `MANYFORGE_MCP_ALLOW_STATIC_TOKENS` | no | no | Exactly `1` lets `/mcp` accept the long-lived `mfk_` API tokens. Leave unset. |
+| `MANYFORGE_SECRETS_KEY` | **you set** with `MANYFORGE_MODE=artifact-hosting`; refused otherwise | no | Hex, at least 32 bytes. Master key of per-project environment values. **Mark it "Literal" in Coolify and back it up separately** (see [below](#manyforge_secrets_key-and-its-backup)). |
 | `MANYFORGE_BLOB_STORE` | no | no (`fs`) | `fs` (default) keeps artifacts on the volume; `s3` stores them in an S3-compatible bucket (Cloudflare R2). See [Artifact storage in Cloudflare R2](#artifact-storage-in-cloudflare-r2-opt-in). |
 | `MANYFORGE_S3_ENDPOINT` | **you set** with `s3` | no | `https://<account id>.r2.cloudflarestorage.com` (an origin only). |
 | `MANYFORGE_S3_BUCKET` | **you set** with `s3` | no | e.g. `manyforge-artifacts`. |
@@ -40,6 +41,17 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_BLOB_CACHE_BYTES` | no | no (1 GiB) | Upper bound of the local verified blob cache, in bytes; at least 67108864 (64 MiB). |
 
 Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment. The remote MCP variables are described in [MCP](mcp.md#remote-mcp-the-authorization-server) and [below](#remote-mcp-and-the-online-docs).
+
+### `MANYFORGE_SECRETS_KEY` and its backup
+
+`MANYFORGE_SECRETS_KEY` is the master key of the **per-project environment values** (the secrets your customers' dynamic sites read; [REST API](api.md#environment-values)). It is needed only with `MANYFORGE_MODE=artifact-hosting` (required there) and is refused in every other mode. Generate it once, from a source you trust, for example `openssl rand -hex 32`, and keep it stable.
+
+> **If the key is lost, the environment values are lost.** The values are stored only as ciphertext in `manyforge.db`, sealed under a key derived from this one (HKDF-SHA256, info `mf-env-v1`). There is no recovery, no copy of the key in the database or the volume and no way to read them back: the API never returns a value. After a loss the names are still listed but every update of a scope that already has values fails with `503 env_unavailable`, because those values cannot be opened to carry them into a new revision. **There is no reset operation yet**: starting over means an operator removing the affected rows from `manyforge.db` by hand (the tables' triggers refuse deletes, so they must be dropped for that maintenance), after which the customer supplies every secret again. Treat the key as irreplaceable.
+
+- **Back the key up separately** from the `/data` volume and from every database backup, in a password manager or secret store that is not the same system as the backup. A backup of `manyforge.db` that sits next to the key defeats the encryption; a backup without the key cannot be decrypted.
+- **Do not change the key of a running installation.** Rotation is not implemented (only key version 1 exists): a different key makes every stored value unreadable. The auth key (`MANYFORGE_AUTH_KEY`, same warning in [data](data.md)) is a separate key with its own info string; losing one does not lose the other.
+- Restoring `/data` on another host needs the same `MANYFORGE_SECRETS_KEY` in that host's environment.
+- The key never appears in a log line or a startup error: configuration errors name the variable, never its value.
 
 ### Generating `MANYFORGE_PREVIEW_SECRET`
 
@@ -225,7 +237,7 @@ docker run --rm -v <new-volume>:/data -v "$PWD":/backup:ro ubuntu:24.04 \
   tar xzpf /backup/manyforge-data.tgz -C /data
 ```
 
-On a restored volume the admin token is not reprinted, and the preview secret comes from the environment, not the volume. The backup contains token hashes, not tokens; protect it like any credential store. Encryption of backups, scheduling and retention are yours to add. This was tried once on one host (stop, tar, restore into a new volume, start, published site served); it is not a tested disaster-recovery procedure, and no live (no-stop) backup procedure exists yet.
+On a restored volume the admin token is not reprinted, and the preview secret and `MANYFORGE_SECRETS_KEY` come from the environment, not the volume (without the same `MANYFORGE_SECRETS_KEY` the restored environment values cannot be read). The backup contains token hashes, not tokens; protect it like any credential store. Encryption of backups, scheduling and retention are yours to add. This was tried once on one host (stop, tar, restore into a new volume, start, published site served); it is not a tested disaster-recovery procedure, and no live (no-stop) backup procedure exists yet.
 
 Run exactly **one** container on a volume: SQLite and the artifact store are single-node by design. Avoid platform features that start a second container on the same volume while the first still runs (for example rolling updates); this overlap was not validated.
 

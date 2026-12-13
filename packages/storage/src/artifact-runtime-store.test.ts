@@ -25,9 +25,10 @@ function open() {
 }
 
 describe("migration 0010_artifact_runtimes", () => {
-  test("is the last migration, appended after 0009, and the table has the planned columns", () => {
-    expect(MIGRATIONS.at(-1)?.id).toBe("0010_artifact_runtimes");
-    expect(MIGRATIONS.at(-2)?.id).toBe("0009_oauth_hardening");
+  test("is appended right after 0009 (later migrations follow it), and the table has the planned columns", () => {
+    const index = MIGRATIONS.findIndex((m) => m.id === "0010_artifact_runtimes");
+    expect(index).toBe(10);
+    expect(MIGRATIONS[index - 1]?.id).toBe("0009_oauth_hardening");
     const storage = open();
     const columns = storage.sqlite
       .query<{ name: string }, []>("SELECT name FROM pragma_table_info('artifact_runtimes') ORDER BY cid")

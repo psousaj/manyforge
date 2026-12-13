@@ -81,6 +81,8 @@ Todas as ferramentas devolvem `structuredContent`. Um erro volta com `isError: t
 | `publish` | `project_id`, `digest`, `expected_current_digest` (um digest ou `null`) | Torna o digest aprovado o site no ar. |
 | `rollback` | `project_id`, `to_digest`, `expected_current_digest` | **Destrutiva para o site no ar**: volta para um digest já publicado antes. |
 | `delete_preview` | `project_id`, `preview_id` | **Destrutiva**: apaga a prévia e retira a aprovação daquele digest. |
+| `list_env` | `project_id` | Lista os **nomes** das variáveis de ambiente do projeto em cada escopo (`preview` e `production`), com a revisão e a hora da última (somente leitura). Nunca devolve valores, tamanhos ou impressões digitais. |
+| `update_env` | `project_id`, `scope` (`preview`, `production` ou `both`), `set?` (nome e valor), `unset?`, `expected_revision?` | **Destrutiva**: grava uma nova revisão por escopo afetado e substitui valores que não podem ser lidos de volta. Os valores são segredos e passam pelo contexto do agente: use credenciais de teste no `preview` e nunca repita um valor em conversas ou logs. `expected_revision` recusa uma mudança concorrente (`env_revision_conflict`). A nova revisão é guardada, mas ainda não é aplicada a nenhum site no ar. |
 | `get_auth_config` | `project_id` | Lê a configuração de login do projeto (somente leitura; nunca devolve segredos). |
 | `set_auth_enabled` | `project_id`, `enabled` | Liga (ou desliga) o login do site do projeto. Desligar é destrutivo: o login para de funcionar. |
 | `set_auth_provider` | `project_id`, `provider` (`google` ou `github`), `client_id`, `client_secret`, `enabled?` | Configura o login social. Substitui as credenciais anteriores; o segredo passa pelo contexto do agente. |

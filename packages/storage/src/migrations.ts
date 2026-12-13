@@ -890,6 +890,140 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0011_project_env",
+    // Appended (0000-0010 are untouched). Per-project environment values for dynamic hosting (ADR 0012), kept
+    // per scope (preview, production). Each revision is a complete snapshot of the scope's variables, and a
+    // revision is never changed: revision numbers of a (project, scope) are exactly 1, 2, 3, ... in order, and
+    // values can only be added to the newest revision. Values are stored only as AES-256-GCM envelopes
+    // ('mfe1.<key version>.<...>') whose AAD binds project, scope, name, revision and key version; the database
+    // never sees a plaintext value. Old revisions can be deleted only through project_env_prune_gate: the store
+    // arms the gate for one (project, scope) and a first revision to keep inside the transaction that deletes,
+    // then disarms it; even armed, the newest revision can never be deleted. (Rollouts will later protect the
+    // revisions they reference; until then only the newest is protected.)
+    sql: `
+CREATE TABLE project_env_revisions (
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  scope TEXT NOT NULL CHECK (scope IN ('preview', 'production')),
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  PRIMARY KEY (project_id, scope, revision)
+) STRICT;
+
+CREATE TABLE project_env_values (
+  project_id TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('preview', 'production')),
+  revision INTEGER NOT NULL,
+  name TEXT NOT NULL CHECK (
+    length(name) BETWEEN 1 AND 128
+    AND name NOT GLOB '*[^A-Z0-9_]*'
+    AND substr(name, 1, 1) NOT GLOB '[0-9]'
+    AND name NOT IN ('PORT', 'HOST', 'NODE_ENV')
+    AND name NOT GLOB 'MANYFORGE_*'
+  ),
+  -- A 32 KiB value is about 43.8 KB as an envelope; the ceiling only stops absurd rows.
+  value_enc TEXT NOT NULL CHECK (substr(value_enc, 1, 5) = 'mfe1.' AND length(value_enc) <= 45000),
+  key_version INTEGER NOT NULL CHECK (key_version >= 1),
+  PRIMARY KEY (project_id, scope, revision, name),
+  FOREIGN KEY (project_id, scope, revision) REFERENCES project_env_revisions (project_id, scope, revision) ON DELETE RESTRICT
+) STRICT;
+
+CREATE TABLE project_env_prune_gate (
+  id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+  project_id TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('', 'preview', 'production')),
+  keep_from INTEGER NOT NULL CHECK (keep_from >= 0)
+) STRICT;
+
+INSERT INTO project_env_prune_gate (id, project_id, scope, keep_from) VALUES (1, '', '', 0);
+
+CREATE TRIGGER project_env_prune_gate_no_insert
+BEFORE INSERT ON project_env_prune_gate
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_prune_gate has exactly one row');
+END;
+
+CREATE TRIGGER project_env_prune_gate_no_delete
+BEFORE DELETE ON project_env_prune_gate
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_prune_gate has exactly one row');
+END;
+
+CREATE TRIGGER project_env_revisions_next_only
+BEFORE INSERT ON project_env_revisions
+WHEN NEW.revision <> COALESCE(
+  (SELECT max(revision) FROM project_env_revisions WHERE project_id = NEW.project_id AND scope = NEW.scope), 0
+) + 1
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_revisions: a revision must be the next revision of its scope');
+END;
+
+CREATE TRIGGER project_env_revisions_no_update
+BEFORE UPDATE ON project_env_revisions
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_revisions is append-only');
+END;
+
+CREATE TRIGGER project_env_revisions_guard_delete
+BEFORE DELETE ON project_env_revisions
+WHEN OLD.revision >= (SELECT max(revision) FROM project_env_revisions WHERE project_id = OLD.project_id AND scope = OLD.scope)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_revisions: the newest revision is never deleted');
+END;
+
+CREATE TRIGGER project_env_revisions_gate_delete
+BEFORE DELETE ON project_env_revisions
+WHEN NOT EXISTS (
+  SELECT 1 FROM project_env_prune_gate
+  WHERE id = 1 AND project_id = OLD.project_id AND scope = OLD.scope AND OLD.revision < keep_from
+)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_revisions: deletion only through the prune gate');
+END;
+
+CREATE TRIGGER project_env_values_newest_only
+BEFORE INSERT ON project_env_values
+WHEN NEW.revision <> COALESCE(
+  (SELECT max(revision) FROM project_env_revisions WHERE project_id = NEW.project_id AND scope = NEW.scope), 0
+)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values: values are added only to the newest revision');
+END;
+
+CREATE TRIGGER project_env_values_max_names
+BEFORE INSERT ON project_env_values
+WHEN (
+  SELECT count(*) FROM project_env_values
+  WHERE project_id = NEW.project_id AND scope = NEW.scope AND revision = NEW.revision
+) >= 64
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values: at most 64 variables per revision');
+END;
+
+CREATE TRIGGER project_env_values_no_update
+BEFORE UPDATE ON project_env_values
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values is append-only');
+END;
+
+CREATE TRIGGER project_env_values_guard_delete
+BEFORE DELETE ON project_env_values
+WHEN OLD.revision >= (SELECT max(revision) FROM project_env_revisions WHERE project_id = OLD.project_id AND scope = OLD.scope)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values: the newest revision is never deleted');
+END;
+
+CREATE TRIGGER project_env_values_gate_delete
+BEFORE DELETE ON project_env_values
+WHEN NOT EXISTS (
+  SELECT 1 FROM project_env_prune_gate
+  WHERE id = 1 AND project_id = OLD.project_id AND scope = OLD.scope AND OLD.revision < keep_from
+)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values: deletion only through the prune gate');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

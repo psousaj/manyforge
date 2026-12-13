@@ -41,8 +41,13 @@ import {
   AUTH_PROVIDERS,
   MAX_HISTORY_LIMIT,
   MAX_PREVIEW_TTL_MS,
+  EnvError,
+  ENV_SCOPES,
   type ArtifactRuntimeStore,
   type AuthProvider,
+  type EnvScope,
+  type EnvView,
+  type ProjectEnvStore,
   type DeploymentStore,
   type OAuthStore,
   type ProjectAuthStore,
@@ -72,6 +77,8 @@ import { ARTIFACT_UPLOAD_CONTENT_TYPE, UPLOAD_HEADER_BYTES } from "./upload-form
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const JSON_BODY_LIMIT = 16 * 1024;
+/** 64 values of up to 32 KiB each, plus JSON overhead and some escaping. Only the env route reads this much JSON. */
+const ENV_BODY_LIMIT = 2_500_000;
 const JSON_BODY_TIMEOUT_MS = 10_000;
 /** Printable ASCII without spaces: what real OAuth client ids and secrets are made of. */
 const OAUTH_CLIENT_ID = /^[\x21-\x7e]{1,256}$/;
@@ -108,6 +115,8 @@ export type ManagementDeps = {
   readonly artifacts: Pick<AnyArtifactStore, "commit" | "lookup">;
   /** The validated runtime descriptors of dynamic artifacts (ADR 0012), recorded when an artifact is accepted. */
   readonly runtimes: Pick<ArtifactRuntimeStore, "record">;
+  /** Per-project environment values (ADR 0012). The `/env` routes answer `503 env_unavailable` without it. */
+  readonly env?: Pick<ProjectEnvStore, "view" | "update"> | undefined;
   /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
   readonly unlockLogin: () => void;
   /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
@@ -151,6 +160,7 @@ function parseBearer(request: Request): string | undefined {
 async function readJsonObject(
   request: Request,
   allowed: readonly string[],
+  limitBytes: number = JSON_BODY_LIMIT,
 ): Promise<Record<string, unknown>> {
   if (mediaType(request) !== "application/json") {
     throw new ApiError(415, "unsupported_media_type", "Content-Type must be application/json");
@@ -158,7 +168,7 @@ async function readJsonObject(
   const declared = request.headers.get("content-length");
   if (declared !== null) {
     if (!/^[0-9]{1,16}$/.test(declared)) throw new ApiError(400, "invalid_request", "Content-Length is invalid");
-    if (Number(declared) > JSON_BODY_LIMIT) throw new ApiError(413, "payload_too_large", "request body is too large");
+    if (Number(declared) > limitBytes) throw new ApiError(413, "payload_too_large", "request body is too large");
   }
   if (!request.body) throw new ApiError(400, "invalid_request", "a JSON object body is required");
   const limit = deadline(JSON_BODY_TIMEOUT_MS);
@@ -167,10 +177,10 @@ async function readJsonObject(
   let total = 0;
   try {
     for (;;) {
-      const chunk = await reader.next(JSON_BODY_LIMIT + 1 - total);
+      const chunk = await reader.next(limitBytes + 1 - total);
       if (!chunk) break;
       total += chunk.byteLength;
-      if (total > JSON_BODY_LIMIT) throw new ApiError(413, "payload_too_large", "request body is too large");
+      if (total > limitBytes) throw new ApiError(413, "payload_too_large", "request body is too large");
       parts.push(chunk);
     }
   } catch (error) {
@@ -231,6 +241,68 @@ function releaseError(error: ReleaseChangeError): ApiError {
     case "digest_not_retained":
       return new ApiError(409, "digest_not_retained", "the digest is outside the rollback retention window");
   }
+}
+
+/** The scopes of a view as the API reports them: names, never a value, a length or a fingerprint. */
+function envScopes(view: EnvView) {
+  return ENV_SCOPES.map((scope) => ({
+    scope,
+    revision: view[scope].revision,
+    updatedAt: view[scope].updatedAt === null ? null : iso(view[scope].updatedAt),
+    names: [...view[scope].names],
+  }));
+}
+
+const isEnvScope = (value: unknown): value is EnvScope => ENV_SCOPES.some((scope) => scope === value);
+const isRevisionNumber = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const invalidEnvBody = (message: string) => new ApiError(400, "invalid_request", message);
+
+/** Parses and validates the PATCH body. Messages are fixed; nothing the client wrote is echoed. */
+function parseEnvChange(body: Record<string, unknown>): {
+  readonly requested: "preview" | "production" | "both";
+  readonly scopes: readonly EnvScope[];
+  readonly set: Record<string, string>;
+  readonly unset: string[];
+  readonly expectedRevision: Partial<Record<EnvScope, number>> | undefined;
+} {
+  const requested = body.scope;
+  if (requested !== "preview" && requested !== "production" && requested !== "both") {
+    throw invalidEnvBody("scope must be preview, production or both");
+  }
+  const scopes: readonly EnvScope[] = requested === "both" ? ENV_SCOPES : [requested];
+
+  const rawSet = body.set ?? {};
+  if (typeof rawSet !== "object" || rawSet === null || Array.isArray(rawSet)) throw invalidEnvBody("set must be an object of names to text values");
+  const set: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (const [name, value] of Object.entries(rawSet)) {
+    if (typeof value !== "string") throw invalidEnvBody("every value in set must be text");
+    set[name] = value;
+  }
+
+  const rawUnset = body.unset ?? [];
+  if (!Array.isArray(rawUnset) || rawUnset.some((name) => typeof name !== "string")) throw invalidEnvBody("unset must be a list of names");
+  const unset = rawUnset as string[];
+
+  let expectedRevision: Partial<Record<EnvScope, number>> | undefined;
+  if (body.expectedRevision !== undefined) {
+    const expected = body.expectedRevision;
+    if (requested === "both") {
+      if (typeof expected !== "object" || expected === null || Array.isArray(expected)) {
+        throw invalidEnvBody("for scope both, expectedRevision must be an object with preview and/or production");
+      }
+      expectedRevision = {};
+      for (const [scope, revision] of Object.entries(expected)) {
+        if (!isEnvScope(scope) || !isRevisionNumber(revision)) {
+          throw invalidEnvBody("expectedRevision must map preview and/or production to a revision number");
+        }
+        expectedRevision[scope] = revision;
+      }
+    } else {
+      if (!isRevisionNumber(expected)) throw invalidEnvBody("expectedRevision must be a revision number (0 for never set)");
+      expectedRevision = { [requested]: expected };
+    }
+  }
+  return { requested, scopes, set, unset, expectedRevision };
 }
 
 /** Fixed reason codes only: nothing from PostgreSQL or the request. */
@@ -346,6 +418,43 @@ export function createManagementApp(deps: ManagementDeps) {
   let uploadsTotal = 0;
   /** The latest enable run per project, so a disable can wait for a first enable that has no row yet. */
   const provisioning = new Map<string, Promise<unknown>>();
+
+  /** Maps the env store's typed failures to fixed API errors: no value and no name from the request. */
+  function envFailure(error: unknown): unknown {
+    if (!(error instanceof EnvError)) return error;
+    switch (error.code) {
+      case "revision_conflict":
+        return new ApiError(409, "env_revision_conflict", "the environment changed since the expected revision", {
+          details: { scope: error.details?.scope ?? "", current: error.details?.current ?? 0 },
+        });
+      case "too_many_variables":
+        return new ApiError(422, "env_limit_exceeded", "a scope holds at most 64 variables", {
+          details: { scope: error.details?.scope ?? "" },
+        });
+      case "invalid_name":
+      case "invalid_value":
+        return new ApiError(422, "invalid_env", "a variable name or value is not valid", {
+          details: { reason: error.details?.reason ?? "invalid" },
+        });
+      case "invalid_change":
+        return new ApiError(400, "invalid_request", error.message);
+      case "project_not_found":
+        return notFound();
+      case "revision_not_found":
+      case "unreadable":
+        // The stored values cannot be read with the configured key (lost or changed key, tampering): the
+        // operator must know, the client only sees that the environment is unavailable.
+        deps.onInternalError(error);
+        return new ApiError(503, "env_unavailable", "stored environment values cannot be read with the configured key");
+    }
+  }
+
+  function envStore(): NonNullable<ManagementDeps["env"]> {
+    if (deps.env === undefined) {
+      throw new ApiError(503, "env_unavailable", "environment values are not configured on this server");
+    }
+    return deps.env;
+  }
 
   function authenticate(request: Request): TokenScope {
     const secret = parseBearer(request);
@@ -718,6 +827,42 @@ export function createManagementApp(deps: ManagementDeps) {
             previousDigest: entry.previousDigest,
           })),
         });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/env",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const store = envStore();
+        try {
+          return json(200, { scopes: envScopes(store.view(params.id)) });
+        } catch (error) {
+          throw envFailure(error);
+        }
+      },
+      { parse: "none" },
+    )
+
+    .patch(
+      "/v1/projects/:id/env",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const store = envStore();
+        const body = await readJsonObject(request, ["scope", "set", "unset", "expectedRevision"], ENV_BODY_LIMIT);
+        const change = parseEnvChange(body);
+        try {
+          const view = store.update(params.id, {
+            scopes: change.scopes,
+            set: change.set,
+            unset: change.unset,
+            ...(change.expectedRevision !== undefined ? { expectedRevision: change.expectedRevision } : {}),
+          });
+          return json(200, { updated: [...change.scopes], scopes: envScopes(view) });
+        } catch (error) {
+          throw envFailure(error);
+        }
       },
       { parse: "none" },
     )

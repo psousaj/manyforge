@@ -44,11 +44,13 @@ import {
 import {
   ArtifactRuntimeStore,
   DeploymentStore,
+  ENV_HKDF_INFO,
   OAuthStore,
   openStorage,
   ProjectAuthStore,
   ProjectDataStore,
   PreviewStore,
+  ProjectEnvStore,
   ReleaseStore,
   TokenStore,
   type Storage,
@@ -60,6 +62,7 @@ import {
   createCertificateDecider,
   type CertificateDecision,
 } from "./certificate-ask";
+import { createSecretBox, type SecretBox } from "@manyforge/secrets";
 import { ARTIFACT_HOSTING_MODE, type McpConfig, type ServerConfig } from "./config";
 import { createOAuthServer, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
 import { createDocsSite } from "./docs-site";
@@ -93,6 +96,11 @@ export type CreateServerOptions = TuningOptions & {
   readonly auth?: AuthRoutes;
   /** The management API's side of ManyForge Auth (enable, providers). Without it those routes answer `503 auth_unavailable`. */
   readonly authAdmin?: AuthAdmin;
+  /**
+   * Seals per-project environment values (HKDF info `mf-env-v1`, ADR 0012); `startServer` builds it from
+   * `MANYFORGE_SECRETS_KEY`. Without it the `/env` routes answer `503 env_unavailable`.
+   */
+  readonly envBox?: SecretBox;
   /** IP literals of reverse proxies whose `X-Forwarded-For` may be believed (see docs/auth.md). */
   readonly trustedProxies?: readonly string[];
   /**
@@ -149,6 +157,7 @@ export function createServer(options: CreateServerOptions): Server {
   const releases = new ReleaseStore(storage.db, { clock });
   const oauth = new OAuthStore(storage.db, { clock });
   const runtimes = new ArtifactRuntimeStore(storage.db, { clock });
+  const env = options.envBox === undefined ? undefined : new ProjectEnvStore(storage.db, options.envBox, { clock });
 
   const trustedProxies = new Set<string>();
   for (const proxy of options.trustedProxies ?? []) {
@@ -203,6 +212,7 @@ export function createServer(options: CreateServerOptions): Server {
     releases,
     artifacts,
     runtimes,
+    ...(env !== undefined ? { env } : {}),
     oauth,
     unlockLogin: () => (oauthServer === undefined ? oauth.audit({ event: "unlock" }) : oauthServer.unlock()),
     limits,
@@ -520,6 +530,9 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       limits,
       trustedProxies: config.trustedProxies,
       ...(authRuntime !== undefined ? { auth: authRuntime.manager, authAdmin: authRuntime.admin } : {}),
+      ...(config.secretsKey !== undefined
+        ? { envBox: createSecretBox({ masterKey: config.secretsKey.masterKey, info: ENV_HKDF_INFO }) }
+        : {}),
       ...(config.mcp !== undefined ? { mcp: config.mcp } : {}),
       ...(stagingRoot !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     });

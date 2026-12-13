@@ -28,6 +28,7 @@
     "packages/auth-service": {
       "name": "@manyforge/auth-service",
       "dependencies": {
+        "@manyforge/secrets": "workspace:*",
         "@manyforge/storage": "workspace:*",
         "better-auth": "1.7.30",
         "kysely": "0.29.9",
@@ -100,6 +101,9 @@
         "@manyforge/server": "workspace:*",
       },
     },
+    "packages/secrets": {
+      "name": "@manyforge/secrets",
+    },
     "packages/server": {
       "name": "@manyforge/server",
       "dependencies": {
@@ -109,6 +113,7 @@
         "@manyforge/gateway": "workspace:*",
         "@manyforge/mcp-tools": "workspace:*",
         "@manyforge/sdk": "workspace:*",
+        "@manyforge/secrets": "workspace:*",
         "@manyforge/storage": "workspace:*",
         "@modelcontextprotocol/sdk": "1.32.2",
         "elysia": "1.4.32",
@@ -125,7 +130,9 @@
     "packages/storage": {
       "name": "@manyforge/storage",
       "dependencies": {
+        "@manyforge/artifacts": "workspace:*",
         "@manyforge/domain": "workspace:*",
+        "@manyforge/secrets": "workspace:*",
         "drizzle-orm": "0.45.4",
       },
     },
@@ -182,6 +189,8 @@
     "@manyforge/sandbox": ["@manyforge/sandbox@workspace:packages/sandbox"],
 
     "@manyforge/sdk": ["@manyforge/sdk@workspace:packages/sdk"],
+
+    "@manyforge/secrets": ["@manyforge/secrets@workspace:packages/secrets"],
 
     "@manyforge/server": ["@manyforge/server@workspace:packages/server"],
 

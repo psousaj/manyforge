@@ -52,6 +52,22 @@ const authConfigShape = {
   callbackUrls: z.object({ google: z.string(), github: z.string() }).describe("Redirect URI to register with each provider"),
 };
 
+const ENV_NAME = z
+  .string()
+  .regex(/^[A-Z_][A-Z0-9_]{0,127}$/, "malformed variable name")
+  .describe("Environment variable name: A-Z, 0-9 and _, not starting with a digit, at most 128 characters. PORT, HOST, NODE_ENV and anything starting MANYFORGE_ are reserved.");
+const ENV_SCOPE_NAME = z.enum(["preview", "production"]);
+const ENV_REVISION = z.number().int().min(0);
+/** What `list_env` and `update_env` return: names, revisions and times. Never a value, a length or a fingerprint. */
+const envScopesShape = z.array(
+  z.object({
+    scope: ENV_SCOPE_NAME,
+    revision: z.number().int().describe("0 when nothing was ever set in this scope"),
+    updatedAt: z.string().nullable().describe("When the newest revision was written; null if none"),
+    names: z.array(z.string()).describe("Variable names, sorted. Values are never returned."),
+  }),
+);
+
 type Shape = Record<string, z.ZodType>;
 type StrictInput = z.ZodObject<Shape, z.core.$strict>;
 export type ToolDefinition<I extends StrictInput = StrictInput, O extends Shape = Shape> = {
@@ -361,6 +377,43 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
         await client.deletePreview(project_id, preview_id);
         return { projectId: project_id, previewId: preview_id, deleted: true };
       },
+    }),
+    defineTool({
+      name: "list_env",
+      title: "List environment variables",
+      description:
+        "List the environment variable NAMES of a project for each scope (preview and production), with each scope's revision and the time of its newest revision. Values are write-only secrets and are never returned, nor are their lengths or fingerprints: you can see that a name is set, not what it is set to. Use the revision as expected_revision in update_env.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID }),
+      outputSchema: { projectId: z.string(), scopes: envScopesShape },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id }) => ({ projectId: project_id, ...(await client.getEnv(project_id)) }),
+    }),
+    defineTool({
+      name: "update_env",
+      title: "Update environment variables",
+      description:
+        "DESTRUCTIVE: sets and unsets environment variables of a project in the preview scope, the production scope or both; each affected scope gets one new revision (all or nothing), and a value that is replaced cannot be read back. SECRET HANDLING: the values are secrets that pass through this agent's context and the model provider. Use test credentials for preview (never the production ones), create credentials only for this project, and never repeat a value in chat, logs, files or any other tool. Values are stored encrypted, are write-only and are never returned by any tool or error: the output has names and revisions only. Pass expected_revision (from list_env or the previous update; 0 means never set; for scope both an object like {\"preview\": 1, \"production\": 3}) so a concurrent change is refused with env_revision_conflict instead of overwritten. This stores the new revision; it is not applied to a running site (there is no apply or rollout step yet), and a name in both set and unset is refused. At most 64 variables per scope, values up to 32 KiB.",
+      inputSchema: z.strictObject({
+        project_id: PROJECT_ID,
+        scope: z.enum(["preview", "production", "both"]).describe("Which scope to change; both writes the same change to each scope as a separate revision"),
+        set: z.record(ENV_NAME, z.string().max(32_768)).optional().describe("Name to value (secrets). Replaces the value if the name exists"),
+        unset: z.array(ENV_NAME).max(64).optional().describe("Names to remove; a name that is not set is ignored"),
+        expected_revision: z
+          .union([ENV_REVISION, z.strictObject({ preview: ENV_REVISION.optional(), production: ENV_REVISION.optional() })])
+          .optional()
+          .describe("Compare-and-set. A revision number for one scope (0 = never set); for scope both, an object naming the scopes to check"),
+      }),
+      outputSchema: { projectId: z.string(), updated: z.array(ENV_SCOPE_NAME).describe("The scopes that got a new revision"), scopes: envScopesShape },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      run: async ({ project_id, scope, set, unset, expected_revision }) => ({
+        projectId: project_id,
+        ...(await client.updateEnv(project_id, {
+          scope,
+          ...(set !== undefined ? { set } : {}),
+          ...(unset !== undefined ? { unset } : {}),
+          ...(expected_revision !== undefined ? { expectedRevision: expected_revision } : {}),
+        })),
+      }),
     }),
     defineTool({
       name: "get_auth_config",

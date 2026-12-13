@@ -55,6 +55,25 @@ export type UploadedArtifact = {
   totalBytes: number;
   runtime: ArtifactRuntimeSummary | null;
 };
+export type EnvScopeName = "preview" | "production";
+/** One scope's environment as the API reports it: names only, never a value, a length or a fingerprint. */
+export type EnvScopeInfo = { scope: EnvScopeName; revision: number; updatedAt: string | null; names: string[] };
+export type EnvListing = { scopes: EnvScopeInfo[] };
+/** `updated` lists the scopes this call created a new revision for. */
+export type EnvUpdated = EnvListing & { updated: EnvScopeName[] };
+export type EnvUpdate = {
+  /** `both` creates one new revision in each scope. */
+  scope: EnvScopeName | "both";
+  /** Name to value. Values are secrets: they are sent once, stored encrypted and never returned. */
+  set?: Record<string, string>;
+  unset?: string[];
+  /**
+   * Compare-and-set: the revision you last saw (0 = never set). A number for one scope; for `both` an object
+   * naming the scopes to check.
+   */
+  expectedRevision?: number | Partial<Record<EnvScopeName, number | undefined>>;
+};
+
 export type CreatedPreview = { previewId: string; digest: string; url: string; accessUrl: string; expiresAt: string };
 export type ReleaseChange = { digest: string; seq: number; changed: boolean; at: string; siteUrl: string | null };
 export type ReleaseHistoryEntry = {
@@ -173,6 +192,58 @@ const int = (o: Rec, k: string): number => (Number.isSafeInteger(o[k]) ? (o[k] a
 const bool = (o: Rec, k: string): boolean => (typeof o[k] === "boolean" ? (o[k] as boolean) : invalidResponse(k));
 const strings = (v: unknown, what: string): string[] =>
   Array.isArray(v) && v.every((item) => typeof item === "string") ? (v as string[]) : invalidResponse(what);
+
+const ENV_SCOPE_NAMES: readonly EnvScopeName[] = ["preview", "production"];
+
+function envScopeInfo(value: unknown): EnvScopeInfo {
+  const o = rec(value, "env scope");
+  const scope = str(o, "scope");
+  if (scope !== "preview" && scope !== "production") return invalidResponse("scope");
+  if (!Number.isSafeInteger(o.revision) || (o.revision as number) < 0) return invalidResponse("revision");
+  return { scope, revision: o.revision as number, updatedAt: nullableStr(o, "updatedAt"), names: strings(o.names, "names") };
+}
+
+function envListing(value: unknown): EnvListing {
+  const o = rec(value, "env");
+  if (!Array.isArray(o.scopes)) return invalidResponse("scopes");
+  return { scopes: o.scopes.map(envScopeInfo) };
+}
+
+/** Validates the update locally. Messages never include a name or a value the caller passed. */
+function envUpdateBody(update: EnvUpdate): Record<string, unknown> {
+  if (typeof update !== "object" || update === null) invalidArgument("update must be an object");
+  if (update.scope !== "preview" && update.scope !== "production" && update.scope !== "both") {
+    invalidArgument("scope must be preview, production or both");
+  }
+  const body: Record<string, unknown> = { scope: update.scope };
+  if (update.set !== undefined) {
+    if (typeof update.set !== "object" || update.set === null || Array.isArray(update.set)) invalidArgument("set must be an object of names to text values");
+    if (Object.values(update.set).some((value) => typeof value !== "string")) invalidArgument("every value in set must be text");
+    body.set = update.set;
+  }
+  if (update.unset !== undefined) {
+    if (!Array.isArray(update.unset) || update.unset.some((name) => typeof name !== "string")) invalidArgument("unset must be a list of names");
+    body.unset = update.unset;
+  }
+  if (Object.keys((body.set as object | undefined) ?? {}).length === 0 && ((body.unset as unknown[] | undefined) ?? []).length === 0) {
+    invalidArgument("set or unset must name at least one variable");
+  }
+  const expected = update.expectedRevision;
+  if (expected !== undefined) {
+    const valid = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+    if (update.scope === "both") {
+      const isObject = typeof expected === "object" && expected !== null && !Array.isArray(expected);
+      if (!isObject || Object.entries(expected).some(([scope, n]) => !(ENV_SCOPE_NAMES as readonly string[]).includes(scope) || (n !== undefined && !valid(n)))) {
+        invalidArgument("for scope both, expectedRevision must be an object mapping preview and/or production to a revision number");
+      }
+    } else if (!valid(expected)) {
+      invalidArgument("expectedRevision must be a revision number (0 for never set)");
+    }
+    // An absent scope and one set to `undefined` mean the same: not checked.
+    body.expectedRevision = typeof expected === "object" ? Object.fromEntries(Object.entries(expected).filter(([, n]) => n !== undefined)) : expected;
+  }
+  return body;
+}
 
 function runtimeSummary(value: unknown): ArtifactRuntimeSummary | null {
   if (value === undefined || value === null) return null;
@@ -351,6 +422,30 @@ export function createClient(options: ClientOptions) {
         "project",
       );
       return { id: str(o, "id"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl") };
+    },
+
+    /**
+     * The environment variable names of a project, per scope (`preview`, `production`): revision, time of the
+     * newest revision and names. Never a value, a length or a fingerprint.
+     */
+    async getEnv(projectId: string, opts?: RequestOptions): Promise<EnvListing> {
+      const segment = projectSegment(projectId);
+      return envListing((await json("GET", `/v1/projects/${segment}/env`, undefined, opts)).json);
+    },
+
+    /**
+     * Sets and unsets variables, creating one new revision in each affected scope (all or nothing). Values are
+     * secrets: they travel in the request body only, are stored encrypted, and are never returned or put in an
+     * error; do not log them. Use test credentials in `preview`. There is no apply step yet: a new revision is
+     * stored, not rolled out to a running workload.
+     */
+    async updateEnv(projectId: string, update: EnvUpdate, opts?: RequestOptions): Promise<EnvUpdated> {
+      const segment = projectSegment(projectId);
+      const body = envUpdateBody(update);
+      const o = rec((await json("PATCH", `/v1/projects/${segment}/env`, body, opts)).json, "env");
+      const updated = strings(o.updated, "updated");
+      if (!updated.every((scope): scope is EnvScopeName => (ENV_SCOPE_NAMES as readonly string[]).includes(scope))) return invalidResponse("updated");
+      return { ...envListing(o), updated: updated as EnvScopeName[] };
     },
 
     /** Operator only (an admin `mfk_` token). Clears the OAuth login lockout; the unlock is recorded in the audit log. */

@@ -76,6 +76,17 @@ You were given either full access or access to one project. A project you may no
 
 `get_auth_config` reads a project's sign-in configuration (read only). `set_auth_enabled` turns sign-in on or off for the project's site; enabling can take several seconds. `set_auth_provider` adds Google or GitHub sign-in (register the callback URL from `get_auth_config` with the provider first). `remove_auth_provider` removes a provider's credentials.
 
+## Environment variables
+
+Dynamic sites read configuration from environment variables, kept per project in two scopes, `preview` and `production`, that never share a value. `list_env` shows the **names** set in each scope with their revision and time, and never a value. `update_env` sets and unsets variables; each affected scope gets one new revision, and `expected_revision` (from `list_env` or your last update, `0` for never set; an object like `{"preview": 1}` for scope `both`) makes a concurrent change fail with `env_revision_conflict` instead of being overwritten.
+
+Values are secrets. Rules you must follow:
+
+- Use **test credentials for preview**. Production credentials go only into `production`, and only when the user gave them to you for this project. Never copy a production value into preview.
+- Never repeat a value in chat, in files, in logs or in any other tool call. The tools never return one, so you cannot read a value back; keep that in mind before replacing one.
+- Names are `A-Z`, `0-9` and `_`, not starting with a digit. `PORT`, `HOST`, `NODE_ENV` and names starting `MANYFORGE_` belong to the platform. At most 64 variables per scope, values up to 32 KiB.
+- Updating stores a new revision. It is not applied to a running site yet (there is no apply step), so do not tell the user the site now uses it.
+
 ## When something fails
 
 A failed call returns `isError` and JSON `{"error": {"kind", "code", "message", ...}}`. `kind` is `api` (the server refused; it has an HTTP `status`), `tool` (the upload tools refused) or `client` (a problem before the request was sent). Messages are fixed text and never contain secrets.
@@ -95,6 +106,10 @@ A failed call returns `isError` and JSON `{"error": {"kind", "code", "message", 
 | `invalid_manifest`, `artifact_invalid` (422) | A path or file is invalid. | Fix the path or content named in `details` and upload again. |
 | `runtime_descriptor_invalid` (422) | The artifact's `.manyforge/runtime.json` is not valid; `details.field` names the field and `details.reason` a fixed code. | Fix that field in the descriptor and upload again. Nothing was stored. |
 | `dynamic_hosting_disabled` (422) | The artifact contains `.manyforge/runtime.json` (a dynamic site) and this server only hosts static artifacts. | Tell the user. Upload a compiled static site instead. |
+| `env_revision_conflict` (409) | The environment changed since the revision you expected. `details` has the `scope` and its `current` revision. | Call `list_env`, tell the user what changed, and retry with the new revision only if they still want your change. |
+| `invalid_env` (422) | A name or value is not allowed. `details.reason` is `invalid-name`, `reserved-name` or `invalid-value`. | Fix the name or value (never print the value) and call `update_env` again. |
+| `env_limit_exceeded` (422) | A scope would hold more than 64 variables. | `unset` names that are no longer needed. |
+| `env_unavailable` (503) | Environment values are not configured on this server, or the stored ones cannot be read. | Tell the user. Do not retry. |
 | `too_many_uploads` (429) | Too many uploads are running. | Wait `retryAfterSeconds` (or a few seconds), then retry once. |
 | `static_mode_disabled` (503) | Publishing is paused by the operator. | Tell the user. Do not retry. |
 | `auth_not_enabled` (409) | Sign-in is not enabled for the project. | Call `set_auth_enabled` with `enabled: true` first. |

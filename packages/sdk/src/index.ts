@@ -20,6 +20,11 @@ export {
   type ReleaseList,
   type RequestOptions,
   type ArtifactRuntimeSummary,
+  type EnvListing,
+  type EnvScopeInfo,
+  type EnvScopeName,
+  type EnvUpdate,
+  type EnvUpdated,
   type UploadedArtifact,
 } from "./client";
 export { ManyForgeApiError, ManyForgeClientError, ManyForgeError, type ClientErrorCode } from "./errors";

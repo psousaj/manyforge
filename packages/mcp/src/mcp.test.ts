@@ -20,11 +20,13 @@ const TOOL_NAMES = [
   "deploy_preview",
   "get_auth_config",
   "get_releases",
+  "list_env",
   "publish",
   "remove_auth_provider",
   "rollback",
   "set_auth_enabled",
   "set_auth_provider",
+  "update_env",
   "upload_artifact",
 ];
 const SECRET_VALUE = "GOCSPX-mcp-secret-value-0123456789";

@@ -45,10 +45,45 @@ describe("loadConfig", () => {
   });
 
   test("accepts the artifact-hosting mode (ADR 0012) for parsing, and still rejects any other value", () => {
-    expect(loadConfig({ ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting" }).mode).toBe("artifact-hosting");
+    expect(loadConfig({ ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting", MANYFORGE_SECRETS_KEY: "ab".repeat(32) }).mode).toBe("artifact-hosting");
     const found = problems({ ...GOOD_ENV, MANYFORGE_MODE: "dynamic" });
     expect(found.join("\n")).toContain('"artifact-hosting"');
     expect(found.join("\n")).not.toContain("dynamic\n"); // the offending value is not echoed
+  });
+
+  test("MANYFORGE_SECRETS_KEY: required with artifact-hosting, refused in every other mode, hex of at least 32 bytes", () => {
+    const hosting = { ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting" };
+    const key = "ab".repeat(32);
+    expect(problems(hosting)).toContain("MANYFORGE_SECRETS_KEY is required with MANYFORGE_MODE=artifact-hosting");
+    expect(problems({ ...hosting, MANYFORGE_SECRETS_KEY: "" })).toContain("MANYFORGE_SECRETS_KEY is required with MANYFORGE_MODE=artifact-hosting");
+    const ok = loadConfig({ ...hosting, MANYFORGE_SECRETS_KEY: key });
+    expect(Buffer.from(ok.secretsKey?.masterKey ?? []).toString("hex")).toBe(key);
+    expect(loadConfig({ ...hosting, MANYFORGE_SECRETS_KEY: "AB".repeat(48) }).secretsKey?.masterKey.byteLength).toBe(48);
+    for (const mode of ["static-artifact-only", "disabled"]) {
+      expect(problems({ ...GOOD_ENV, MANYFORGE_MODE: mode, MANYFORGE_SECRETS_KEY: key })).toContain(
+        "MANYFORGE_SECRETS_KEY is only used with MANYFORGE_MODE=artifact-hosting; remove it",
+      );
+      expect(loadConfig({ ...GOOD_ENV, MANYFORGE_MODE: mode }).secretsKey).toBeUndefined();
+    }
+  });
+
+  test("MANYFORGE_SECRETS_KEY errors never echo the value, and the key is invisible in the config", () => {
+    const hosting = { ...GOOD_ENV, MANYFORGE_MODE: "artifact-hosting" };
+    for (const bad of ["not-hex-value-that-must-not-leak", "ab".repeat(31), `${"ab".repeat(32)}a`, "zz".repeat(32)]) {
+      const found = problems({ ...hosting, MANYFORGE_SECRETS_KEY: bad });
+      expect(found.join("\n")).toContain("MANYFORGE_SECRETS_KEY must be hex-encoded, at least 32 bytes");
+      expect(found.join("\n")).not.toContain(bad);
+    }
+    const wrongMode = problems({ ...GOOD_ENV, MANYFORGE_SECRETS_KEY: "leak-me-not-leak-me-not-leak-me-not-1234" });
+    expect(wrongMode.join("\n")).not.toContain("leak-me-not");
+    const key = "cd".repeat(32);
+    const config = loadConfig({ ...hosting, MANYFORGE_SECRETS_KEY: key });
+    expect(JSON.stringify(config)).not.toContain(key);
+    expect(Object.keys(config)).not.toContain("secretsKey_value");
+    expect(JSON.stringify(config.secretsKey)).toBe("{}");
+    expect(Bun.inspect(config)).not.toContain(key);
+    expect(Bun.inspect(config)).not.toContain(Buffer.from(key, "hex").toString("base64"));
+    expect({ ...config.secretsKey }).toEqual({});
   });
 
   test("every required setting has no default", () => {

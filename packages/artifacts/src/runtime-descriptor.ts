@@ -51,9 +51,17 @@ export const DEFAULT_RUNTIME_PORT = 3000;
 export const DEFAULT_HEALTH_TIMEOUT_SECONDS = 30;
 export const MAX_ENV_NAMES = 64;
 
-const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
+/** Environment variable names (descriptor `env` lists and per-project env values share these rules). */
+export const ENV_NAME_PATTERN = /^[A-Z_][A-Z0-9_]{0,127}$/;
 const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set(["PORT", "HOST", "NODE_ENV"]);
 const RESERVED_ENV_PREFIX = "MANYFORGE_";
+
+/** Why `name` cannot be an environment variable of a workload, or `undefined` when it can. */
+export function envNameProblem(name: unknown): "invalid-name" | "reserved-name" | undefined {
+  if (typeof name !== "string" || !ENV_NAME_PATTERN.test(name)) return "invalid-name";
+  if (RESERVED_ENV_NAMES.has(name) || name.startsWith(RESERVED_ENV_PREFIX)) return "reserved-name";
+  return undefined;
+}
 const ENTRY_EXTENSION = /\.(?:js|mjs|cjs)$/;
 const HEALTH_PATH_MAX_BYTES = 256;
 
@@ -146,11 +154,12 @@ function envNames(value: unknown, field: "env.required" | "env.optional", seen: 
   const names: string[] = [];
   value.forEach((name: unknown, index) => {
     const where = `${field}[${index}]`;
-    if (typeof name !== "string" || !ENV_NAME.test(name)) fail(where, "invalid-name");
-    if (RESERVED_ENV_NAMES.has(name) || name.startsWith(RESERVED_ENV_PREFIX)) fail(where, "reserved-name");
-    if (seen.has(name)) fail(where, "duplicate-name");
-    seen.add(name);
-    names.push(name);
+    const problem = envNameProblem(name);
+    if (problem !== undefined) fail(where, problem);
+    const valid = name as string; // `envNameProblem` accepted it, so it is a string
+    if (seen.has(valid)) fail(where, "duplicate-name");
+    seen.add(valid);
+    names.push(valid);
   });
   return names;
 }

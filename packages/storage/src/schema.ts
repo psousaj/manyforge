@@ -167,6 +167,37 @@ export const artifactRuntimes = sqliteTable(
   (t) => [primaryKey({ columns: [t.projectId, t.digest] })],
 );
 
+export const ENV_SCOPES = ["preview", "production"] as const;
+export type EnvScope = (typeof ENV_SCOPES)[number];
+
+/** One row per revision of a (project, scope) environment; revisions are 1, 2, 3, ... (migration 0011). */
+export const projectEnvRevisions = sqliteTable(
+  "project_env_revisions",
+  {
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
+    scope: text("scope", { enum: ENV_SCOPES }).notNull(),
+    revision: integer("revision").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.scope, t.revision] })],
+);
+
+/** The variables of a revision (a full snapshot). `valueEnc` is an `mfe1` envelope, never a plaintext. */
+export const projectEnvValues = sqliteTable(
+  "project_env_values",
+  {
+    projectId: text("project_id").notNull(),
+    scope: text("scope", { enum: ENV_SCOPES }).notNull(),
+    revision: integer("revision").notNull(),
+    name: text("name").notNull(),
+    valueEnc: text("value_enc").notNull(),
+    keyVersion: integer("key_version").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.scope, t.revision, t.name] })],
+);
+
 export const TOKEN_SCOPES = ["admin", "project"] as const;
 
 /** SHA-256 of a bearer secret -> scope. The plaintext secret is never stored. Times are epoch milliseconds. */
