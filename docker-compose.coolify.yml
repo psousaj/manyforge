@@ -38,7 +38,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=16m
-    mem_limit: 1100m
+    mem_limit: "${MANYFORGE_CONTAINER_MEMORY:-1400m}"
     # Closing the supervisor and the VMs takes a few seconds; do not SIGKILL before they are done.
     stop_grace_period: 40s
     environment:
