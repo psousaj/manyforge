@@ -147,7 +147,7 @@ describe("surfaces", () => {
     const { names, agent, use } = await connect("remote");
     expect(names).toEqual([
       "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_guide", "get_logs", "get_releases",
-      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "rollback",
+      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback",
       "rotate_database_password", "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
     ]);
     expect(names).not.toContain("upload_artifact");

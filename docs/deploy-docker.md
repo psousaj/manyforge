@@ -364,7 +364,7 @@ docker run --rm -v <new-volume>:/data -v "$PWD":/backup:ro ubuntu:24.04 \
 
 ### Migration downgrade/restore
 
-After migration `0017_project_app_databases` (and later migrations), do not downgrade the binary against the same SQLite volume: the older binary may not understand the newer schema. Restore the complete pre-upgrade backup (and matching PostgreSQL volume/bucket state where applicable) before running the older image, or roll forward with a corrected image. Do not manually delete migration rows or edit the schema to simulate a rollback.
+After migration `0018_project_app_databases` (and later migrations), do not downgrade the binary against the same SQLite volume: the older binary may not understand the newer schema. Restore the complete pre-upgrade backup (and matching PostgreSQL volume/bucket state where applicable) before running the older image, or roll forward with a corrected image. Do not manually delete migration rows or edit the schema to simulate a rollback.
 
 On a restored volume the admin token is not reprinted, and the preview secret and `MANYFORGE_SECRETS_KEY` come from the environment, not the volume (without the same `MANYFORGE_SECRETS_KEY` the restored environment values cannot be read). The backup contains token hashes, not tokens; protect it like any credential store. Encryption of backups, scheduling and retention are yours to add. This was tried once on one host (stop, tar, restore into a new volume, start, published site served); it is not a tested disaster-recovery procedure, and no live (no-stop) backup procedure exists yet.
 

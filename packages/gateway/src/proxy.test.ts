@@ -88,7 +88,7 @@ function setup(over: Partial<DynamicHostingOptions> = {}, layout: "nested" | "fl
     baseDomain: layout === "flat" ? SITE_BASE : PREVIEW_BASE,
     layout,
     secret: SECRET,
-    previews: { resolve: (id: string) => (id === PREVIEW ? { projectId: PROJECT, digest: DIGEST, expiresAt: NOW + 3_600_000 } : undefined), verifyAccessCode: () => undefined },
+    previews: { resolve: (id: string) => (id === PREVIEW || id === "review-app" ? { projectId: PROJECT, digest: DIGEST, expiresAt: NOW + 3_600_000 } : undefined), verifyAccessCode: () => undefined },
     artifacts: { lookup: async () => undefined, open: async () => { throw new Error("static path must not be used"); } },
     dynamic,
     now: () => NOW,
@@ -111,9 +111,9 @@ const siteReq = (path = "/", init: RequestInit = {}, peerIp = "198.51.100.7") =>
 
 const cookieOf = () => `__Host-mf_preview=${createPreviewAccessToken({ secret: SECRET, previewId: PREVIEW, expiresAt: NOW + 600_000 }).replace(/^/, "")}`;
 
-async function previewCookie(): Promise<string> {
-  const token = createPreviewAccessToken({ secret: SECRET, previewId: PREVIEW, expiresAt: NOW + 600_000 });
-  const exchange = await fx.preview.fetch(new Request(`https://${PREVIEW_HOST}/?mf_token=${token}`));
+async function previewCookie(previewId = PREVIEW): Promise<string> {
+  const token = createPreviewAccessToken({ secret: SECRET, previewId, expiresAt: NOW + 600_000 });
+  const exchange = await fx.preview.fetch(new Request(`https://${previewHostname(previewId, PREVIEW_BASE)}/?mf_token=${token}`));
   expect(exchange.status).toBe(303);
   return (exchange.headers.get("set-cookie") as string).split(";")[0] as string;
 }
@@ -300,6 +300,24 @@ describe("SSR identity (ADR 0014 B6)", () => {
     await siteReq("/");
     expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe("authenticated");
     expect(fx.seen[0]!.headers["x-manyforge-auth-user"]).toBe(encodedUser);
+  });
+
+  test("a slug preview host resolves SSR identity for that preview", async () => {
+    const slug = "review-app";
+    const calls: Array<{ projectId: string; surface: string }> = [];
+    fx = setup({ resolveSession: async (projectId: string, _cookie: string | null, surface: "site" | "preview") => {
+      calls.push({ projectId, surface });
+      return { state: "authenticated" as const, user: USER };
+    } });
+    fx.route = () => undefined as never;
+    const cookie = await previewCookie(slug);
+    const host = previewHostname(slug, PREVIEW_BASE);
+    const response = await fx.preview.fetch(new Request(`https://${host}/`, { headers: { cookie } }), { requestIP: () => ({ address: "198.51.100.8" }) });
+    expect(response.status).toBe(200);
+    expect(calls).toEqual([{ projectId: PROJECT, surface: "preview" }]);
+    expect(fx.calls.at(-1)).toEqual({ kind: "preview", id: slug });
+    expect(fx.seen.at(-1)?.headers["x-manyforge-auth-state"]).toBe("authenticated");
+    expect(fx.seen.at(-1)?.headers["x-manyforge-auth-user"]).toBe(encodedUser);
   });
 
   test("anonymous, unavailable and disabled sessions set only the state header", async () => {

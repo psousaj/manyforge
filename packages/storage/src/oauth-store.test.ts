@@ -183,7 +183,7 @@ describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
       expect(sqlite.query("SELECT rowid AS rid, * FROM api_tokens").all()).toEqual(before.tokens);
       const migrations = sqlite.query("SELECT id, checksum FROM schema_migrations ORDER BY id").all();
       expect(migrations.slice(0, 8)).toEqual(before.migrations);
-      expect(migrations.length).toBe(18);
+      expect(migrations.length).toBe(19);
       const triggers = sqlite.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as { name: string; sql: string }[];
       for (const t of before.triggers as { name: string; sql: string }[]) {
         if (t.name.startsWith("previews_")) continue; // 0017 rebuilds the previews table and its triggers

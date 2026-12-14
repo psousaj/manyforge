@@ -60,7 +60,7 @@ function assertBytes(value: number, name: string, min: number): void {
 
 /**
  * Control-plane state of the per-project app databases (ADR 0014), the intent side of the provisioner: it stores names, lifecycle and the
- * sealed password, never talks to PostgreSQL and never sees a plaintext secret. Rows are never deleted (migration 0017). The status writes
+ * sealed password, never talks to PostgreSQL and never sees a plaintext secret. Rows are never deleted (migration 0018). The status writes
  * are compare-and-set on the current state and return whether they applied, so a stale writer cannot overwrite what a newer one recorded.
  *
  * `secret_version` moves exactly when the password does (rotation), so anything that cached the password (a running instance's environment,

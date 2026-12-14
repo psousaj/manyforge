@@ -46,6 +46,32 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     expect(h.supervisor.routeFor({ kind: "preview", previewId })).toMatchObject({ ok: true });
   });
 
+  test("a slug preview injects the preview-scoped database URL into its dynamic instance", async () => {
+    const scopes: string[] = [];
+    const previewUrl = `postgres://mfp_project:preview-secret@${GATE}:5432/mfp_project_pv?sslmode=disable`;
+    h = await harness({ managed: {
+      forScope(_projectId, scope) {
+        scopes.push(scope);
+        return {
+          values: Object.freeze({ DATABASE_URL: scope === "preview" ? previewUrl : `postgres://mfp_project:production-secret@${GATE}:5432/mfp_project?sslmode=disable` }),
+          version: 1,
+          extraSecrets: Object.freeze({ DATABASE_PASSWORD: scope === "preview" ? "preview-secret" : "production-secret" }),
+          privateAddresses: Object.freeze([GATE]),
+        };
+      },
+    } });
+    const project = h.project();
+    const digest = await h.dynamicArtifact(project, "slug-preview", { kind: "astro-ssr", env: { required: ["DATABASE_URL"] } });
+    const { previewId, outcome } = await startPreview(h, project, digest, undefined, "appdb-review");
+
+    expect(previewId).toBe("appdb-review");
+    expect(scopes).toContain("preview");
+    expect(h.world.serveCalls[0]?.request.env?.DATABASE_URL).toBe(previewUrl);
+    expect(h.world.serveCalls[0]?.request.env?.DATABASE_URL).toContain("/mfp_project_pv?");
+    expect(outcome).toMatchObject({ ok: true });
+    expect(h.supervisor.routeFor({ kind: "preview", previewId })).toMatchObject({ ok: true });
+  });
+
   test("a database that is not ready is not counted and adds no address (env_incomplete)", async () => {
     const ready = { value: false };
     const version = { value: 1 };

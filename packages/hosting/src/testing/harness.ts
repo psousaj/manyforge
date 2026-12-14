@@ -64,7 +64,7 @@ export type Harness = {
   dynamicArtifact(projectId: string, marker: string, descriptor?: TestDescriptor): Promise<string>;
   staticArtifact(projectId: string, marker: string): Promise<string>;
   /** Records a preview of the digest (what makes it publishable) without starting anything. */
-  approve(projectId: string, digest: string, ttlMs?: number): { previewId: string; expiresAt: number };
+  approve(projectId: string, digest: string, ttlMs?: number, slug?: string): { previewId: string; expiresAt: number };
   cleanup(): Promise<void>;
 };
 
@@ -177,8 +177,8 @@ export async function harness(
     staticArtifact(projectId, marker) {
       return commit(projectId, { "index.html": `<h1>${marker}</h1>` });
     },
-    approve(projectId, digest, ttlMs = 60 * 60 * 1000) {
-      const created = previews.create({ projectId, digest, ttlMs });
+    approve(projectId, digest, ttlMs = 60 * 60 * 1000, slug) {
+      const created = previews.create({ projectId, digest, ttlMs, ...(slug !== undefined ? { slug } : {}) });
       if (!created.ok) throw new Error("could not create the preview");
       return { previewId: created.previewId, expiresAt: created.expiresAt };
     },

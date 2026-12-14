@@ -312,7 +312,7 @@ export const APP_DATABASE_SCOPES = ["production", "preview"] as const;
 export type AppDatabaseScope = (typeof APP_DATABASE_SCOPES)[number];
 export const APP_DATABASE_STATES = ["provisioning", "ready", "failed", "suspended"] as const;
 export type AppDatabaseState = (typeof APP_DATABASE_STATES)[number];
-/** The only reasons a provisioning run is recorded as failed (migration 0017's CHECK lists exactly these). */
+/** The only reasons a provisioning run is recorded as failed (migration 0018's CHECK lists exactly these). */
 export const APP_DATABASE_FAILURE_REASONS = [
   "postgres_unreachable",
   "secrets_unreadable",
@@ -327,7 +327,7 @@ export const APP_DATABASE_FAILURE_REASONS = [
 export type AppDatabaseFailureReason = (typeof APP_DATABASE_FAILURE_REASONS)[number];
 
 /**
- * Migration 0017. One PostgreSQL database and role per (project, scope) for dynamic workloads (ADR 0014). `passwordEnc` is a
+ * Migration 0018. One PostgreSQL database and role per (project, scope) for dynamic workloads (ADR 0014). `passwordEnc` is a
  * versioned AES-256-GCM envelope (`mfe1.`); the control plane never stores the password in clear. Times are epoch milliseconds.
  */
 export const projectAppDatabases = sqliteTable(

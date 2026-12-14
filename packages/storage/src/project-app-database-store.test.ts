@@ -33,10 +33,10 @@ const refused = (fn: () => unknown) => {
   throw new Error("expected the database to refuse");
 };
 
-describe("migration 0017", () => {
+describe("migration 0018", () => {
   test("is appended last and nothing before it moved", () => {
-    expect(MIGRATIONS.at(-1)?.id).toBe("0017_project_app_databases");
-    expect(MIGRATIONS.at(-2)?.id).toBe("0016_release_source");
+    expect(MIGRATIONS.at(-1)?.id).toBe("0018_project_app_databases");
+    expect(MIGRATIONS.at(-2)?.id).toBe("0017_preview_slugs_and_access_codes");
   });
 });
 

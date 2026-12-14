@@ -1,6 +1,6 @@
 # App databases (per-project PostgreSQL for dynamic workloads)
 
-Implements [ADR 0014](adr/0014-app-databases.md): package `@manyforge/app-database`, migration `0017_project_app_databases`, the platform image and the gate of [docs/deploy-docker.md](deploy-docker.md#platform-postgresql-the-database-gate-and-manyforge-auth). A project's dynamic workload (Astro SSR, Elysia) gets, on request, a production database and a preview database; it receives only `DATABASE_URL`.
+Implements [ADR 0014](adr/0014-app-databases.md): package `@manyforge/app-database`, migration `0018_project_app_databases`, the platform image and the gate of [docs/deploy-docker.md](deploy-docker.md#platform-postgresql-the-database-gate-and-manyforge-auth). A project's dynamic workload (Astro SSR, Elysia) gets, on request, a production database and a preview database; it receives only `DATABASE_URL`.
 
 ## Names, role and database
 
