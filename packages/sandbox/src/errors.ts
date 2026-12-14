@@ -14,6 +14,7 @@ export const SANDBOX_CAPABILITIES = [
   "network_none",
   "network_allowlist",
   "network_public_internet",
+  "network_private_address",
   "serve",
 ] as const;
 

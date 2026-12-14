@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
   DENY_ALL_EGRESS_ALLOWLIST,
+  GUEST_VIRTUAL_NETWORK_CIDR,
   NON_PUBLIC_IPV4_CIDRS,
   allowlistContains,
   discoverHostAddresses,
   formatIpv4,
   ipv4Complement,
+  isForbiddenPrivateAddress,
   parseIpv4,
   parseIpv4Cidr,
+  privateAddressAllowNet,
   publicInternetAllowlist,
 } from "./network";
 
@@ -112,6 +115,30 @@ describe("publicInternetAllowlist", () => {
 
   test("stays small enough for a box option", () => {
     expect(allow.length).toBeLessThan(150);
+  });
+});
+
+describe("private destinations", () => {
+  test("maps each address to a single-host entry", () => {
+    expect(privateAddressAllowNet(["10.250.47.2", "172.20.0.5"])).toEqual(["10.250.47.2/32", "172.20.0.5/32"]);
+    expect(privateAddressAllowNet([])).toEqual([]);
+  });
+
+  test("forbids host addresses and the whole guest virtual network, nothing else", () => {
+    const host = ["10.250.47.3", "172.17.0.2"];
+    for (const forbidden of ["10.250.47.3", "172.17.0.2", "192.168.127.1", "192.168.127.2", "192.168.127.254"]) {
+      expect(isForbiddenPrivateAddress(forbidden, host)).toBe(true);
+    }
+    for (const fine of ["10.250.47.2", "10.250.47.4", "172.17.0.3", "192.168.126.254", "192.168.128.1"]) {
+      expect(isForbiddenPrivateAddress(fine, host)).toBe(false);
+    }
+    expect(GUEST_VIRTUAL_NETWORK_CIDR).toBe("192.168.127.0/24");
+  });
+
+  test("a private /32 never overlaps the public complement, so the two lists compose without gaps or leaks", () => {
+    const allow = [...publicInternetAllowlist(["10.250.47.3"]), ...privateAddressAllowNet(["10.250.47.2"])];
+    expect(allowlistContains(allow, "10.250.47.2")).toBe(true);
+    for (const blocked of ["10.250.47.1", "10.250.47.3", "10.250.47.4"]) expect(allowlistContains(allow, blocked)).toBe(false);
   });
 });
 

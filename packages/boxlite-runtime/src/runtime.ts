@@ -49,6 +49,8 @@ import {
   DENY_ALL_EGRESS_ALLOWLIST,
   discoverHostAddresses,
   ipv4Complement,
+  isForbiddenPrivateAddress,
+  privateAddressAllowNet,
   publicInternetAllowlist,
 } from "./network";
 import {
@@ -182,6 +184,8 @@ const CAPABILITIES: SandboxCapabilities = {
   network_none: true,
   network_allowlist: false,
   network_public_internet: true,
+  // Operator-chosen RFC 1918 /32 destinations, added to `allowNet` (address-level only, every port).
+  network_private_address: true,
   serve: true,
 };
 
@@ -314,6 +318,8 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     private readonly store: SandboxStateStore,
     private readonly lock: RuntimeLock,
     private readonly publicAllowlist: readonly string[],
+    /** Every address of this host or container (discovered plus configured): never a private destination. */
+    private readonly hostAddresses: readonly string[],
     records: Map<string, SandboxRecord>,
     reconciliation: ReconcileReport,
   ) {
@@ -349,11 +355,9 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
         isOwnerLive: options.isOwnerLive,
         audit,
       });
-      const publicAllowlist = publicInternetAllowlist([
-        ...discoverHostAddresses(),
-        ...(options.extraExcludedAddresses ?? []),
-      ]);
-      return new BoxliteSandboxRuntime(options, sdk, runtime, store, lock, publicAllowlist, reconciled.records, {
+      const hostAddresses = [...discoverHostAddresses(), ...(options.extraExcludedAddresses ?? [])];
+      const publicAllowlist = publicInternetAllowlist(hostAddresses);
+      return new BoxliteSandboxRuntime(options, sdk, runtime, store, lock, publicAllowlist, hostAddresses, reconciled.records, {
         reapedProcesses: reaped.reaped,
         survivingProcesses: reaped.survivors,
         ...reconciled.report,
@@ -373,6 +377,7 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     this.assertOpen();
     assertValidSandboxSpec(spec);
     assertSupportedSpec(spec, CAPABILITIES);
+    this.assertPrivateAddresses(spec);
     this.assertWithinLimits(spec);
     const image = this.imageFor(spec);
 
@@ -1013,6 +1018,18 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     if (issues.length > 0) throw new SandboxError({ code: "invalid_spec", issues });
   }
 
+  /** A private address must never be one of this host's or container's own addresses, or the guest's virtual network. */
+  private assertPrivateAddresses(spec: SandboxCreateSpec): void {
+    if (spec.network.mode === "allowlist") return;
+    const issues: SpecIssue[] = [];
+    (spec.network.privateAddresses ?? []).forEach((address, index) => {
+      if (isForbiddenPrivateAddress(address, this.hostAddresses)) {
+        issues.push({ field: `network.privateAddresses[${index}]`, reason: "invalid_destination" });
+      }
+    });
+    if (issues.length > 0) throw new SandboxError({ code: "invalid_spec", issues });
+  }
+
   private assertCapacity(spec: SandboxCreateSpec): void {
     let live = 0;
     let memory = 0;
@@ -1032,9 +1049,16 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
       (guestPort): BoxlitePortSpec => ({ guestPort, protocol: "tcp", hostIp: LOOPBACK }),
     );
     const keepAlive = this.options.keepAliveCommand ?? DEFAULT_KEEP_ALIVE;
+    // Operator-chosen private destinations (validated: RFC 1918 /32, not a host address). Address-level only.
+    const privateAllow =
+      spec.network.mode === "allowlist" ? [] : privateAddressAllowNet(spec.network.privateAddresses ?? []);
     let network: BoxliteBoxOptions["network"];
     if (spec.network.mode === "public_internet") {
-      network = { outbound: { mode: "enabled", allowNet: [...this.publicAllowlist] } };
+      // The public complement never contains RFC 1918 space, so the private /32s cannot overlap it.
+      network = { outbound: { mode: "enabled", allowNet: [...this.publicAllowlist, ...privateAllow] } };
+    } else if (privateAllow.length > 0) {
+      // `none` plus private destinations needs a NIC even without published ports, so it cannot use `disabled`.
+      network = { outbound: { mode: "enabled", allowNet: privateAllow } };
     } else if (ports.length > 0) {
       // `outbound: disabled` also removes the inbound path (M0), so deny-all is a one-address sink allowlist.
       network = { outbound: { mode: "enabled", allowNet: [...DENY_ALL_EGRESS_ALLOWLIST] } };
