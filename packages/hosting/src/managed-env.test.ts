@@ -1,0 +1,106 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { ManagedEnvSource } from "./managed-env";
+import { liveProduction, settle, startPreview } from "./test-helpers";
+import { harness, type Harness } from "./testing/harness";
+
+const GATE = "10.250.47.2";
+const PASSWORD = "managed-password-9f3a1b2c";
+
+let h: Harness;
+afterEach(() => h.cleanup());
+
+/** A mutable managed source, like the provisioner-backed one: `ready` gates the whole scope. */
+function managedSource(ready: { value: boolean }, version: { value: number }, url: { value: string }): ManagedEnvSource {
+  return {
+    forScope(_projectId, _scope) {
+      if (!ready.value) return undefined;
+      return {
+        values: Object.freeze({ DATABASE_URL: url.value }),
+        version: version.value,
+        extraSecrets: Object.freeze({ DATABASE_PASSWORD: PASSWORD }),
+        privateAddresses: Object.freeze([GATE]),
+      };
+    },
+  };
+}
+
+describe("managed environment (the app database's DATABASE_URL)", () => {
+  test("a ready database counts as present, adds its gate address and is injected", async () => {
+    const ready = { value: true };
+    const version = { value: 3 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const project = h.project();
+    const digest = await h.dynamicArtifact(project, "v1", { env: { required: ["DATABASE_URL"] } });
+    const { previewId, outcome } = await startPreview(h, project, digest);
+    expect(outcome).toMatchObject({ ok: true, state: "starting" });
+    const instanceId = (outcome as { instanceId: string }).instanceId;
+
+    // The gate address is in the network intent, and only the gate address.
+    expect(h.world.created[0]?.network).toEqual({ mode: "none", privateAddresses: [GATE] });
+    // The managed URL is injected (and wins over nothing): the app reads DATABASE_URL.
+    expect(h.world.serveCalls[0]?.request.env?.DATABASE_URL).toBe(url.value);
+    expect(h.world.serveCalls[0]?.request.env).toMatchObject({ PORT: "3000", HOST: "0.0.0.0", NODE_ENV: "production" });
+    expect(h.instances.get(instanceId)).toMatchObject({ status: "ready" });
+    expect(h.supervisor.routeFor({ kind: "preview", previewId })).toMatchObject({ ok: true });
+  });
+
+  test("a database that is not ready is not counted and adds no address (env_incomplete)", async () => {
+    const ready = { value: false };
+    const version = { value: 1 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const project = h.project();
+    const digest = await h.dynamicArtifact(project, "v1", { env: { required: ["DATABASE_URL"] } });
+    const { outcome } = await startPreview(h, project, digest);
+    expect(outcome).toMatchObject({ ok: false, reason: "env_incomplete", missing: ["DATABASE_URL"] });
+    expect(h.world.created).toHaveLength(0);
+  });
+
+  test("the managed value wins over an agent-set value of the same name", async () => {
+    const ready = { value: true };
+    const version = { value: 1 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const project = h.project();
+    const digest = await h.dynamicArtifact(project, "v1", { env: { required: ["DATABASE_URL"] } });
+    // An agent value the same name (the API refuses it, but the supervisor must not let it win either).
+    h.env.update(project, { scopes: ["preview"], set: { DATABASE_URL: "postgres://agent-value" }, unset: [] });
+    await startPreview(h, project, digest);
+    expect(h.world.serveCalls[0]?.request.env?.DATABASE_URL).toBe(url.value);
+  });
+
+  test("log redaction covers the whole URL and the bare password", async () => {
+    const ready = { value: true };
+    const version = { value: 1 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const project = h.project();
+    const digest = await h.dynamicArtifact(project, "v1", { env: { required: ["DATABASE_URL"] } });
+    const { previewId } = await startPreview(h, project, digest);
+    const sandboxId = h.world.serveCalls[0]?.id as string;
+    h.world.emit(sandboxId, "stdout", `connecting to ${url.value} with password ${PASSWORD}\n`);
+    const logs = await h.supervisor.logs({ kind: "preview", previewId }, { tail: 10 });
+    const text = logs.lines.map((line) => line.text).join("\n");
+    expect(text).toContain("[REDACTED:DATABASE_URL]");
+    expect(text).toContain("[REDACTED:DATABASE_PASSWORD]");
+    expect(text).not.toContain(PASSWORD);
+  });
+
+  test("a rotation recycles production onto the new credentials", async () => {
+    const ready = { value: true };
+    const version = { value: 1 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const { projectId } = await liveProduction(h, "v1", { env: { required: ["DATABASE_URL"] } });
+    expect(h.world.serveCalls[h.world.serveCalls.length - 1]?.request.env?.DATABASE_URL).toBe(url.value);
+
+    // Rotate: the same scope now reports a new URL and version.
+    url.value = `postgres://mfp_x:rotated-password-12345@${GATE}:5432/mfp_x?sslmode=disable`;
+    version.value = 2;
+    const outcome = await h.clock.until(h.supervisor.recycleProduction({ projectId }));
+    expect(outcome).toMatchObject({ ok: true });
+    await settle(h);
+    expect(h.world.serveCalls[h.world.serveCalls.length - 1]?.request.env?.DATABASE_URL).toBe(url.value);
+  });
+});

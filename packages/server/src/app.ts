@@ -44,10 +44,13 @@ import {
   EnvError,
   ENV_SCOPES,
   isPreviewId,
+  type AppDatabaseRow,
+  type AppDatabaseScope,
   type ArtifactRuntimeStore,
   type AuthProvider,
   type EnvScope,
   type EnvView,
+  type ProjectAppDatabaseStore,
   type ProjectEnvStore,
   type DeploymentStore,
   type OAuthStore,
@@ -60,6 +63,8 @@ import {
   type TokenScope,
   type TokenStore,
 } from "@manyforge/storage";
+import { ROLE_CONNECTION_LIMIT, appDatabaseRedactedUrl, checkProvisionCapacity } from "@manyforge/app-database";
+import type { AppDatabaseProvisioner, AppDatabaseProvisionError } from "@manyforge/app-database";
 import { Elysia } from "elysia";
 import type { ServerMode } from "./config";
 import { listClientViews } from "./oauth/views";
@@ -117,9 +122,24 @@ export type AuthAdmin = {
   readonly provisionTimeoutMs?: number;
 };
 
+/** The management API's side of per-project app databases (ADR 0014). Absent when the feature is not configured. */
+export type AppDatabaseAdmin = {
+  readonly store: Pick<ProjectAppDatabaseStore, "get" | "list" | "totals" | "setQuota">;
+  readonly provisioner: Pick<AppDatabaseProvisioner, "ensureBoth" | "rotate" | "defaultQuotaBytes" | "gate">;
+  /** The environment variable a workload receives, and the name the env API refuses while a database exists. */
+  readonly envName: "DATABASE_URL";
+  /** Defaults to {@link DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS}. */
+  readonly provisionTimeoutMs?: number;
+};
+
+/** How long `POST /v1/projects/:id/database` waits for provisioning before answering 504 (the run continues). */
+export const DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS = 30_000;
+
 export type ManagementDeps = {
   /** ManyForge Auth configuration routes answer `503 auth_unavailable` without it. */
   readonly auth?: AuthAdmin | undefined;
+  /** Per-project app databases answer `503 app_database_unavailable` without it. */
+  readonly appDatabase?: AppDatabaseAdmin | undefined;
   /** `disabled` keeps serving and rollback/listing, and refuses new artifacts, previews and publishes. */
   readonly mode: ServerMode;
   /** Host layout the preview URLs follow; defaults to `nested`. Site URLs are the same in both. */
@@ -279,12 +299,13 @@ function releaseError(error: ReleaseChangeError): ApiError {
 }
 
 /** The scopes of a view as the API reports them: names, never a value, a length or a fingerprint. */
-function envScopes(view: EnvView) {
+function envScopes(view: EnvView, managed: Partial<Record<EnvScope, readonly string[]>> = {}) {
   return ENV_SCOPES.map((scope) => ({
     scope,
     revision: view[scope].revision,
     updatedAt: view[scope].updatedAt === null ? null : iso(view[scope].updatedAt),
     names: [...view[scope].names],
+    ...(managed[scope] !== undefined && (managed[scope] as readonly string[]).length > 0 ? { managed: [...(managed[scope] as readonly string[])] } : {}),
   }));
 }
 
@@ -504,6 +525,78 @@ export function createManagementApp(deps: ManagementDeps) {
       throw new ApiError(503, "env_unavailable", "environment values are not configured on this server");
     }
     return deps.env;
+  }
+
+  function appDatabaseAdmin(): AppDatabaseAdmin {
+    if (deps.appDatabase === undefined) {
+      throw new ApiError(503, "app_database_unavailable", "per-project app databases are not configured on this server");
+    }
+    return deps.appDatabase;
+  }
+
+  /** The names the platform manages (the app database's `DATABASE_URL`) per scope, for `list_env` and `GET /env`. */
+  function managedEnvNames(projectId: string): Partial<Record<EnvScope, readonly string[]>> {
+    const admin = deps.appDatabase;
+    if (admin === undefined) return {};
+    const result: Partial<Record<EnvScope, readonly string[]>> = {};
+    for (const scope of ENV_SCOPES) {
+      const row = admin.store.get(projectId, scope);
+      if (row !== undefined && row.deletedAt === null) result[scope] = [admin.envName];
+    }
+    return result;
+  }
+
+  /** One scope of the project's app database as the API reports it: fixed fields and a redacted URL, never a password. */
+  function databaseScopeView(admin: AppDatabaseAdmin, row: AppDatabaseRow) {
+    return {
+      name: row.dbName,
+      state: row.state,
+      url: appDatabaseRedactedUrl({
+        address: admin.provisioner.gate.address,
+        port: admin.provisioner.gate.port,
+        names: { database: row.dbName, role: row.roleName },
+      }),
+      sizeBytes: row.sizeBytes,
+      quotaBytes: row.quotaBytes,
+      connectionLimit: ROLE_CONNECTION_LIMIT,
+      envName: admin.envName,
+    };
+  }
+
+  /** The project's databases, `production` and `preview`, or `null` for a scope that has none. */
+  function databaseView(admin: AppDatabaseAdmin, projectId: string) {
+    const byScope = new Map<AppDatabaseScope, AppDatabaseRow>(admin.store.list(projectId).map((row) => [row.scope, row]));
+    return {
+      production: byScope.has("production") ? databaseScopeView(admin, byScope.get("production") as AppDatabaseRow) : null,
+      preview: byScope.has("preview") ? databaseScopeView(admin, byScope.get("preview") as AppDatabaseRow) : null,
+    };
+  }
+
+  /** Fixed reason codes only: nothing from PostgreSQL or the request. */
+  function appDatabaseProvisionError(error: AppDatabaseProvisionError): ApiError {
+    switch (error.code) {
+      case "invalid_project_id":
+      case "project_not_found":
+        return notFound();
+      case "suspended":
+        return new ApiError(409, "app_database_capacity", "the database is suspended over its quota; an operator can raise the quota", {
+          details: { reason: "suspended" },
+        });
+      case "lock_timeout":
+      case "busy":
+        return new ApiError(503, "app_database_busy", "another provisioning run is in progress for this database; retry", {
+          headers: { "Retry-After": "5" },
+        });
+      case "admin_role_unsafe":
+      case "postgres_unsupported":
+        return new ApiError(502, "app_database_provisioning_failed", "app database provisioning failed", {
+          details: { reason: error.code },
+        });
+      case "provisioning_failed":
+        return new ApiError(502, "app_database_provisioning_failed", "app database provisioning failed", {
+          details: { reason: error.reason },
+        });
+    }
   }
 
   function authenticate(request: Request): TokenScope {
@@ -1203,7 +1296,7 @@ export function createManagementApp(deps: ManagementDeps) {
         authorizeProject(request, params.id);
         const store = envStore();
         try {
-          return json(200, { scopes: envScopes(store.view(params.id)) });
+          return json(200, { scopes: envScopes(store.view(params.id), managedEnvNames(params.id)) });
         } catch (error) {
           throw envFailure(error);
         }
@@ -1218,6 +1311,16 @@ export function createManagementApp(deps: ManagementDeps) {
         const store = envStore();
         const body = await readJsonObject(request, ["scope", "set", "unset", "expectedRevision", "apply"], ENV_BODY_LIMIT);
         const change = parseEnvChange(body);
+        // `DATABASE_URL` is managed while a database exists: an agent can neither set nor unset it (`409 env_name_managed`).
+        const dbAdmin = deps.appDatabase;
+        if (dbAdmin !== undefined) {
+          const touchesManaged = [...Object.keys(change.set), ...change.unset].includes(dbAdmin.envName);
+          const hasDatabase = dbAdmin.store.list(params.id).some((row) => row.deletedAt === null);
+          if (touchesManaged && hasDatabase) {
+            throw new ApiError(409, "env_name_managed", `${dbAdmin.envName} is managed by ManyForge while a database exists; it cannot be set or unset`);
+          }
+        }
+        const managed = managedEnvNames(params.id);
         let view: EnvView;
         try {
           view = store.update(params.id, {
@@ -1231,23 +1334,23 @@ export function createManagementApp(deps: ManagementDeps) {
         }
         const updated = [...change.scopes];
         const hosting = deps.hosting;
-        if (hosting === undefined) return json(200, { updated, scopes: envScopes(view) });
+        if (hosting === undefined) return json(200, { updated, scopes: envScopes(view, managed) });
         // The new production revision is stored either way. Applying it starts an `env_change` rollout: a candidate
         // with the new values that must pass its health gate before it takes over. Preview values apply to previews
         // started from now on; running previews keep what they started with.
         const apply = (change.apply ?? true) && change.scopes.includes("production");
-        if (!apply) return json(200, { updated, scopes: envScopes(view), rollout: null });
+        if (!apply) return json(200, { updated, scopes: envScopes(view, managed), rollout: null });
         const raced = await raceRollout(hosting, params.id, hosting.supervisor.applyEnv({ projectId: params.id }), deps.onInternalError);
-        if (!raced.done) return json(202, { updated, scopes: envScopes(view), rollout: { rolloutId: raced.rolloutId, state: raced.state } });
+        if (!raced.done) return json(202, { updated, scopes: envScopes(view, managed), rollout: { rolloutId: raced.rolloutId, state: raced.state } });
         const outcome = raced.outcome;
         if (!outcome.ok) {
-          if (outcome.reason === "no_production") return json(200, { updated, scopes: envScopes(view), rollout: null });
+          if (outcome.reason === "no_production") return json(200, { updated, scopes: envScopes(view, managed), rollout: null });
           if (outcome.reason === "release") throw releaseError(outcome.error);
           throw rolloutFailure(outcome, { envUpdated: true }) ?? new ApiError(500, "internal_error", "internal error");
         }
         return json(200, {
           updated,
-          scopes: envScopes(view),
+          scopes: envScopes(view, managed),
           rollout: outcome.rolloutId === undefined ? null : { rolloutId: outcome.rolloutId, state: "completed" },
         });
       },
@@ -1377,6 +1480,90 @@ export function createManagementApp(deps: ManagementDeps) {
         // Idempotent: removing a provider that is not configured is still a 204 (and changes nothing).
         admin.store.removeProvider(params.id, providerParam(params.provider));
         return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/:id/database",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const admin = appDatabaseAdmin();
+        // `DATABASE_URL` is reserved for the managed connection string: a project that already set it itself must unset it first.
+        if (deps.env !== undefined) {
+          const view = deps.env.view(params.id);
+          for (const scope of ENV_SCOPES) {
+            if (view[scope].names.includes(admin.envName)) {
+              throw new ApiError(409, "env_name_conflict", `${admin.envName} is already set in the environment; unset it before creating a database`);
+            }
+          }
+        }
+        // The capacity gate (ADR 0014): a new 1 GiB database must fit the 10 GiB total.
+        const totals = admin.store.totals();
+        const refusal = checkProvisionCapacity({ currentQuotaBytes: totals.quotaBytes, newQuotaBytes: admin.provisioner.defaultQuotaBytes });
+        if (refusal !== undefined) {
+          throw new ApiError(409, "app_database_capacity", "the database quota budget is exhausted; an operator can raise the total", {
+            details: { reason: refusal },
+          });
+        }
+        const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS;
+        const result = await withDeadline(admin.provisioner.ensureBoth(params.id), timeoutMs);
+        if (result === TIMED_OUT) {
+          throw new ApiError(504, "app_database_provisioning_timeout", "app database provisioning is still running; repeat the same request to wait for it", {
+            headers: { "Retry-After": "5" },
+          });
+        }
+        const failed = [result.production, result.preview].find((scope) => !scope.ok);
+        if (failed !== undefined && !failed.ok) throw appDatabaseProvisionError(failed.error);
+        return json(200, databaseView(admin, params.id));
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/database",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const admin = appDatabaseAdmin();
+        return json(200, databaseView(admin, params.id));
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/:id/database/rotate",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const admin = appDatabaseAdmin();
+        const body = await readJsonObject(request, ["scope"]);
+        if (body.scope !== "production" && body.scope !== "preview") {
+          throw new ApiError(400, "invalid_request", "scope must be production or preview");
+        }
+        const scope = body.scope as AppDatabaseScope;
+        const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS;
+        const result = await withDeadline(admin.provisioner.rotate(params.id, scope), timeoutMs);
+        if (result === TIMED_OUT) {
+          throw new ApiError(504, "app_database_provisioning_timeout", "the rotation is still running; repeat the same request to wait for it", {
+            headers: { "Retry-After": "5" },
+          });
+        }
+        if (!result.ok) throw appDatabaseProvisionError(result.error);
+        // The new password is applied and stored. Whatever still runs holds the old one: roll it forward in the background.
+        if (deps.hosting !== undefined) {
+          if (scope === "production") {
+            deps.hosting.supervisor.recycleProduction({ projectId: params.id }).then(
+              (outcome) => {
+                if (!outcome.ok && outcome.reason !== "no_production") {
+                  deps.onInternalError(new Error(`production recycle after database rotation refused (${outcome.reason})`));
+                }
+              },
+              deps.onInternalError,
+            );
+          } else {
+            deps.hosting.supervisor.restartProjectPreviews(params.id).then(() => undefined, deps.onInternalError);
+          }
+        }
+        return json(200, databaseView(admin, params.id));
       },
       { parse: "none" },
     )

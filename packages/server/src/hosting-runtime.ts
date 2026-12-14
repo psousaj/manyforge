@@ -17,6 +17,7 @@ import {
   createSupervisor,
   httpHealthProbe,
   systemClock,
+  type ManagedEnvSource,
   type ReconcileReport,
   type Supervisor,
 } from "@manyforge/hosting";
@@ -51,6 +52,8 @@ export type HostingRuntimeInput = {
   readonly storage: Storage;
   readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
   readonly envBox: SecretBox;
+  /** The app database's `DATABASE_URL` (ADR 0014); absent means no managed variable. */
+  readonly managed?: ManagedEnvSource;
   readonly log?: (line: string) => void;
 };
 
@@ -125,6 +128,7 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       releases: new ReleaseStore(storage.db),
       previews: new PreviewStore(storage.db),
       env: new ProjectEnvStore(storage.db, input.envBox),
+      ...(input.managed !== undefined ? { managed: input.managed } : {}),
       projectRuntime,
       config: runtime.hosting,
       clock: systemClock,

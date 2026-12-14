@@ -136,6 +136,7 @@
     "packages/server": {
       "name": "@manyforge/server",
       "dependencies": {
+        "@manyforge/app-database": "workspace:*",
         "@manyforge/artifacts": "workspace:*",
         "@manyforge/auth-service": "workspace:*",
         "@manyforge/boxlite-runtime": "workspace:*",

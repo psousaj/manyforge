@@ -632,4 +632,9 @@ export class AppDatabaseProvisioner {
   get gate(): { readonly address: string; readonly port: number } {
     return this.#gate;
   }
+
+  /** The quota a newly created database gets (the owner-approved default, 1 GiB, unless constructed otherwise). */
+  get defaultQuotaBytes(): number {
+    return this.#quotaBytes;
+  }
 }

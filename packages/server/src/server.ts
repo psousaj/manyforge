@@ -18,6 +18,7 @@ import { chmod, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DEFAULT_ARTIFACT_LIMITS, type AnyArtifactStore, type ArtifactLimits } from "@manyforge/artifacts";
 import { openConfiguredArtifactStore } from "./blob-store";
+import { AppDatabaseProvisioner, createAppDatabaseCrypto } from "@manyforge/app-database";
 import { AuthInstanceManager, AuthProvisioner, createAuthCrypto } from "@manyforge/auth-service";
 import { DataProvisioner } from "@manyforge/data-service";
 import { capacityCheckFor, startCapacityWatch, type CapacityWatch } from "./pg-capacity";
@@ -41,6 +42,7 @@ import {
   ENV_HKDF_INFO,
   OAuthStore,
   openStorage,
+  ProjectAppDatabaseStore,
   ProjectAuthStore,
   ProjectDataStore,
   PreviewStore,
@@ -49,7 +51,7 @@ import {
   TokenStore,
   type Storage,
 } from "@manyforge/storage";
-import { createManagementApp, maxUploadBodyBytes, type AuthAdmin } from "./app";
+import { createManagementApp, maxUploadBodyBytes, type AppDatabaseAdmin, type AuthAdmin } from "./app";
 import { runtimePreflight } from "./runtime-preflight";
 import type { HostingBackend } from "./hosting-api";
 import {
@@ -74,7 +76,7 @@ import { DomainReconciler } from "./domains/reconciler";
 import { DomainService } from "./domains/service";
 import { ProviderError, type DomainProvider } from "./domains/provider";
 import type { TxtVerifier } from "./domains/txt-verifier";
-import { systemClock, type Clock } from "@manyforge/hosting";
+import { systemClock, type Clock, type ManagedEnvSource } from "@manyforge/hosting";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
 export { DEFAULT_ARTIFACT_LIMITS };
@@ -100,6 +102,8 @@ export type CreateServerOptions = TuningOptions & {
   readonly auth?: AuthRoutes;
   /** The management API's side of ManyForge Auth (enable, providers). Without it those routes answer `503 auth_unavailable`. */
   readonly authAdmin?: AuthAdmin;
+  /** The management API's side of the per-project app databases (ADR 0014). Without it those routes answer `503 app_database_unavailable`. */
+  readonly appDatabaseAdmin?: AppDatabaseAdmin;
   /**
    * Seals per-project environment values (HKDF info `mf-env-v1`, ADR 0012); `startServer` builds it from
    * `MANYFORGE_SECRETS_KEY`. Without it the `/env` routes answer `503 env_unavailable`.
@@ -311,6 +315,7 @@ export function createServer(options: CreateServerOptions): Server {
   };
   const app = createManagementApp({
     auth: options.authAdmin,
+    ...(options.appDatabaseAdmin !== undefined ? { appDatabase: options.appDatabaseAdmin } : {}),
     mode: config.mode,
     hostLayout: layout,
     previewBaseDomain: config.previewBaseDomain,
@@ -615,6 +620,69 @@ function startData(auth: NonNullable<ServerConfig["auth"]>, storage: Storage): D
  * fails, the token just created is revoked before the error is rethrown, so the next start
  * bootstraps (and shows) a fresh one instead of being blocked by a token nobody saw.
  */
+/** The environment variable a workload receives for its app database (ADR 0014). */
+const APP_DATABASE_ENV_NAME = "DATABASE_URL";
+
+type AppDatabaseRuntime = {
+  readonly admin: AppDatabaseAdmin;
+  readonly managed: ManagedEnvSource;
+  readonly reconcileInBackground: () => void;
+  readonly close: () => Promise<void>;
+};
+
+/**
+ * The platform side of the per-project app databases (ADR 0014): the provisioner over the auth admin URL (the unix
+ * socket), the sealed passwords under `MANYFORGE_SECRETS_KEY`, and the managed `DATABASE_URL` the supervisor injects in
+ * memory. Built only when both ManyForge Auth and `MANYFORGE_APP_DATABASE_ADDRESS` are configured, which is also when
+ * the connection-capacity check already added the app databases' 18 connections.
+ */
+function startAppDatabase(
+  config: ServerConfig,
+  auth: NonNullable<ServerConfig["auth"]>,
+  appDatabase: NonNullable<ServerConfig["appDatabase"]>,
+  secretsKey: NonNullable<ServerConfig["secretsKey"]>,
+  storage: Storage,
+): AppDatabaseRuntime {
+  const crypto = createAppDatabaseCrypto({ masterKey: secretsKey.masterKey });
+  const store = new ProjectAppDatabaseStore(storage.db);
+  const provisioner = new AppDatabaseProvisioner({
+    config: { databaseUrl: auth.databaseUrl },
+    store,
+    crypto,
+    gate: { address: appDatabase.address, port: appDatabase.port },
+    onFailure: (report) =>
+      console.error(`manyforge-appdb: provisioning failed (${report.reason}${report.code !== undefined ? ` ${report.code}` : ""})`),
+  });
+  // The password never leaves the supervisor's frame: it is handed to the guest process and fed to the log redactor, nothing stores or returns it.
+  const managed: ManagedEnvSource = {
+    forScope(projectId, scope) {
+      const connection = provisioner.connectionFor(projectId, scope);
+      if (connection === undefined) return undefined;
+      return {
+        values: Object.freeze({ [APP_DATABASE_ENV_NAME]: connection.url }),
+        version: connection.secretVersion,
+        extraSecrets: Object.freeze({ DATABASE_PASSWORD: connection.password }),
+        privateAddresses: Object.freeze([appDatabase.address]),
+      };
+    },
+  };
+  return {
+    admin: { store, provisioner, envName: APP_DATABASE_ENV_NAME },
+    managed,
+    reconcileInBackground: () => {
+      provisioner.reconcile().then(
+        (report) => {
+          if (report.attempted > 0) {
+            console.error(`manyforge-appdb: reconciled ${report.attempted} database(s), ${report.failed.length} failed`);
+          }
+        },
+        () => console.error("manyforge-appdb: reconcile failed"),
+      );
+    },
+    close: () => provisioner.close(),
+  };
+}
+
 /**
  * `MANYFORGE_MODE=artifact-hosting` (ADR 0012) promises that dynamic artifacts run in BoxLite microVMs. A process in that
  * mode without the runtime's settings or the secrets key (only possible when a caller builds the config by hand;
@@ -645,6 +713,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   let askListener: ReturnType<typeof Bun.serve> | undefined;
   let authRuntime: AuthRuntime | undefined;
   let dataRuntime: DataRuntime | undefined;
+  let appDatabaseRuntime: AppDatabaseRuntime | undefined;
   let uploadSweeper: ReturnType<typeof setInterval> | undefined;
   let domainReconciler: DomainReconciler | undefined;
   /** Set once the server exists; the auth instance manager asks it for a project's primary origin when it builds an instance. */
@@ -655,9 +724,23 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     const envBox =
       config.secretsKey === undefined ? undefined : createSecretBox({ masterKey: config.secretsKey.masterKey, info: ENV_HKDF_INFO });
     if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && envBox !== undefined) {
+      // The app databases ride the same platform PostgreSQL as ManyForge Auth (ADR 0014): their passwords are sealed with
+      // the secrets key and injected into instances as a managed `DATABASE_URL`.
+      const appDatabase =
+        config.appDatabase !== undefined && config.auth !== undefined && config.secretsKey !== undefined
+          ? startAppDatabase(config, config.auth, config.appDatabase, config.secretsKey, storage)
+          : undefined;
+      appDatabaseRuntime = appDatabase;
       // Opens the adapter (its lock, the SDK, KVM) before anything is bound: a failure here is a refusal to start.
       const { startHostingRuntime } = await import("./hosting-runtime");
-      hostingRuntime = await startHostingRuntime({ config, runtime: config.runtime, storage, artifacts, envBox });
+      hostingRuntime = await startHostingRuntime({
+        config,
+        runtime: config.runtime,
+        storage,
+        artifacts,
+        envBox,
+        ...(appDatabase !== undefined ? { managed: appDatabase.managed } : {}),
+      });
     }
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage, (projectId) => domainsService?.primaryOrigin(projectId));
     if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
@@ -684,6 +767,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       limits,
       trustedProxies: config.trustedProxies,
       ...(authRuntime !== undefined ? { auth: authRuntime.manager, authAdmin: authRuntime.admin } : {}),
+      ...(appDatabaseRuntime !== undefined ? { appDatabaseAdmin: appDatabaseRuntime.admin } : {}),
       ...(envBox !== undefined ? { envBox } : {}),
       ...(hostingRuntime !== undefined ? { hosting: hostingRuntime.backend } : {}),
       ...(config.mcp !== undefined ? { mcp: config.mcp } : {}),
@@ -722,6 +806,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     }
     authRuntime?.reconcileInBackground();
     dataRuntime?.reconcileInBackground();
+    appDatabaseRuntime?.reconcileInBackground();
     // Lists the provider's hostnames once (reporting orphans), then checks due domains every minute.
     domainReconciler?.start();
     // Production and previews are recreated from SQLite in the background; until an instance is ready the gateways answer 503.
@@ -752,6 +837,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     await shutdownUploads?.().catch(() => undefined);
     await dataRuntime?.close();
     await authRuntime?.close();
+    await appDatabaseRuntime?.close();
     await hostingRuntime?.close();
     storage.close();
     throw error;
@@ -773,6 +859,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       await shutdownUploads?.().catch(() => undefined);
       await data?.close();
       await runtime?.close();
+      await appDatabaseRuntime?.close();
       await hosting?.close();
       storage.close();
     },

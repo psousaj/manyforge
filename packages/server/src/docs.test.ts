@@ -255,7 +255,7 @@ describe("one source of truth for the agent guide", () => {
     for (const code of [
       "unauthorized", "forbidden", "project_not_found", "artifact_not_found", "preview_not_found", "stale_current", "digest_not_publishable",
       "digest_not_published", "digest_not_retained", "artifact_too_large", "invalid_manifest", "artifact_invalid", "too_many_uploads",
-      "static_mode_disabled", "runtime_descriptor_invalid", "dynamic_hosting_disabled", "env_revision_conflict", "invalid_env", "env_limit_exceeded", "env_unavailable", "auth_not_enabled", "auth_provisioning_timeout", "auth_provisioning_failed", "health_check_failed", "env_incomplete", "rollout_in_progress", "runtime_capacity", "runtime_unavailable", "rollout_not_found", "too_many_previews", "invalid_path", "invalid_base64",
+      "static_mode_disabled", "runtime_descriptor_invalid", "dynamic_hosting_disabled", "env_revision_conflict", "invalid_env", "env_limit_exceeded", "env_unavailable", "auth_not_enabled", "auth_provisioning_timeout", "auth_provisioning_failed", "env_name_conflict", "env_name_managed", "app_database_capacity", "app_database_provisioning_failed", "app_database_provisioning_timeout", "app_database_unavailable", "health_check_failed", "env_incomplete", "rollout_in_progress", "runtime_capacity", "runtime_unavailable", "rollout_not_found", "too_many_previews", "invalid_path", "invalid_base64",
       "offset_mismatch", "file_complete", "size_exceeded", "size_mismatch", "size_changed", "digest_mismatch", "digest_changed", "invalid_size",
       "invalid_digest", "file_too_large", "upload_too_large", "too_many_files", "call_too_large", "path_conflict", "server_busy", "empty_upload",
       "incomplete_files", "upload_busy", "upload_finished", "upload_not_found",

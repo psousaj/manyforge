@@ -27,6 +27,7 @@ import { FakeClock } from "./fake-clock";
 import { FakeWorld, type FakeWorldOptions } from "./fake-world";
 import { hostingConfig, type HostingConfig } from "../config";
 import { createSupervisor, type Supervisor } from "../supervisor";
+import type { ManagedEnvSource } from "../managed-env";
 
 const enc = new TextEncoder();
 const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
@@ -72,6 +73,8 @@ export async function harness(
     readonly config?: Partial<HostingConfig>;
     readonly world?: FakeWorldOptions;
     readonly hosts?: boolean;
+    /** The platform-managed variables (the app database's `DATABASE_URL`); absent means none. */
+    readonly managed?: ManagedEnvSource;
   } = {},
 ): Promise<Harness> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-hosting-")));
@@ -121,6 +124,7 @@ export async function harness(
       clock,
       probe: world.probe,
       host: world.host,
+      ...(options.managed !== undefined ? { managed: options.managed } : {}),
       ...(options.hosts === false ? {} : { hosts: { site: (id: string) => `${id}.sites.test`, preview: (id: string) => `${id}.previews.test` } }),
       newId: (prefix) => `${prefix}_${(++idCounter).toString(16).padStart(6, "0")}`,
       onEvent: (event) => events.push(event),

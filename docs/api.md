@@ -49,6 +49,9 @@ Order of checks on every route: missing, malformed, unknown or revoked token is 
 | `PUT /v1/projects/:id/auth` | project/admin | Body `{enabled}` (boolean). `true` provisions the project's auth (below) and answers `200` with the configuration; `false` turns it off. |
 | `PUT /v1/projects/:id/auth/providers/:provider` | project/admin | `:provider` is `google` or `github` (else `404 provider_not_found`). Body `{clientId, clientSecret, enabled?}` (`enabled` defaults to `true`). `200` with the configuration. `409 auth_not_enabled` unless auth is enabled. |
 | `DELETE /v1/projects/:id/auth/providers/:provider` | project/admin | `204`. Idempotent: removing a provider that is not configured is also `204`. |
+| `POST /v1/projects/:id/database` | project/admin | Idempotent. Provisions both scopes (production `mfp_<h>`, preview `mfp_<h>_pv`) synchronously with a 30 s deadline, and answers `200` with [the databases](#per-project-app-databases). `409 env_name_conflict`, `409 app_database_capacity`, `502 app_database_provisioning_failed`, `504 app_database_provisioning_timeout`, `503 app_database_unavailable`. |
+| `GET /v1/projects/:id/database` | project/admin | `200` with [the databases](#per-project-app-databases). Read-only. |
+| `POST /v1/projects/:id/database/rotate` | project/admin | Body `{scope}` (`production` or `preview`). Rotates that scope's password and rolls the running instances forward. `200` with [the databases](#per-project-app-databases). |
 | `POST /v1/projects/:id/domains` | project/admin | Body `{hostname, mode?, primary?}`. `201` with the new [custom domain](#custom-domains) (`pending_verification`), or `200` with the existing one when the project already holds that name. `422 invalid_hostname | reserved_hostname`, `409 domain_taken | primary_exists`, `429 domain_limit`, `503 domains_unavailable`. |
 | `GET /v1/projects/:id/domains` | project/admin | `200 {domains: [...]}`: every domain of the project that is not removed. |
 | `GET /v1/projects/:id/domains/:hostname` | project/admin | `200` one domain. `404 domain_not_found`. |
@@ -107,6 +110,34 @@ The configuration, returned by every route except `DELETE`, never holds a secret
 - **Providers.** `clientId` is 1 to 256 and `clientSecret` 1 to 512 printable ASCII characters without spaces. The secret is write-only: it is sealed with AES-256-GCM under the provider-specific AAD (`project_auth_providers.client_secret_enc:<provider>`) before it is stored, is never returned, logged or echoed (validation errors have fixed messages), and replacing it overwrites the old one. Every set or remove bumps `config_version`, so the project's running instance is rebuilt with the new providers on its next request.
 
 Error codes added: `404 provider_not_found`, `409 auth_not_enabled | auth_conflict`, `502 auth_provisioning_failed`, `503 auth_unavailable`, `504 auth_provisioning_timeout`.
+
+## Per-project app databases
+
+A project's dynamic workload (Astro SSR, Elysia) can get, on request, two PostgreSQL databases ([ADR 0014](adr/0014-app-databases.md), [app databases](app-databases.md)): `mfp_<h>` for production and `mfp_<h>_pv` for preview (`<h>` is the project's uuid without dashes). The workload reads `DATABASE_URL`; it is the only thing it is given, and the **password is never returned** by any route, error, log or MCP output. The three routes are authorized like every other project route (401, then the non-oracle 404 for a foreign, unknown or non-canonical project id); a server without `MANYFORGE_APP_DATABASE_ADDRESS` answers them `503 app_database_unavailable`.
+
+The body of `GET` (and the answer of `POST` and `POST .../rotate`) is `{production, preview}`, each `null` for a scope that has no database, else:
+
+```json
+{
+  "name": "mfp_<h>",
+  "state": "ready",
+  "url": "postgres://mfp_<h>:****@<gate>:5432/mfp_<h>?sslmode=disable",
+  "sizeBytes": null,
+  "quotaBytes": 1073741824,
+  "connectionLimit": 5,
+  "envName": "DATABASE_URL"
+}
+```
+
+`state` is `provisioning`, `ready`, `failed` or `suspended` (over quota; an operator must raise it). `url` is redacted: the password is `****`. `sizeBytes` is the size the quota watcher last measured (null until it runs).
+
+- **Create** (`POST`) is idempotent and safe to repeat or run concurrently: both scopes are provisioned, production first, and a partial state is converged. `DATABASE_URL` is reserved for the managed connection string: a project that already set it itself gets `409 env_name_conflict` (unset it first), and the environment API refuses to set or unset it while a database exists (`409 env_name_managed`). Creation is refused when the quota budget is exhausted (`409 app_database_capacity`). Failures: `502 app_database_provisioning_failed` with `details.reason` a fixed code, `504 app_database_provisioning_timeout` (`Retry-After: 5`, the run continues and repeating the request waits for it), `503 app_database_unavailable`.
+- **Rotate** (`POST .../rotate {"scope"}`) seals a fresh password, applies it to PostgreSQL and verifies a login, then rolls the running instances forward: production is recycled and previews are restarted, so none keeps the old password. Only a `ready` or `failed` scope can be rotated.
+- **There is no DELETE.** A database and its role are never dropped (see the ADR).
+
+`GET /env` (and `list_env`) lists `managed: ["DATABASE_URL"]` on each scope that has a database, so an agent knows the name exists without being able to set it.
+
+Error codes added: `409 env_name_conflict | env_name_managed | app_database_capacity`, `502 app_database_provisioning_failed`, `503 app_database_unavailable | app_database_busy`, `504 app_database_provisioning_timeout`.
 
 ## Artifact upload
 

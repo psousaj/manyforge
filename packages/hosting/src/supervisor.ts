@@ -46,6 +46,7 @@ import { Mutex, type Clock, type Lane } from "./clock";
 import type { HostingConfig } from "./config";
 import type { HealthProbe } from "./health";
 import { LogRing, OutputBudget, PERSISTED_LOG_BYTES, PersistentLogs, Redactor, RetiredRings, compileRedaction, type CompiledRedaction, type LogLine } from "./logs";
+import type { ManagedEnv, ManagedEnvSource } from "./managed-env";
 import type {
   DeliverFile,
   HostingEvent,
@@ -103,6 +104,8 @@ export type SupervisorDeps = {
   readonly releases: ReleaseStore;
   readonly previews: Pick<PreviewStore, "resolve" | "resolveByHash">;
   readonly env: Pick<ProjectEnvStore, "view" | "values">;
+  /** Platform-managed variables (the app database's `DATABASE_URL`) injected in memory; absent means none. */
+  readonly managed?: ManagedEnvSource;
   readonly projectRuntime: Pick<ProjectRuntimeStore, "egress">;
   readonly config: HostingConfig;
   readonly clock: Clock;
@@ -140,6 +143,10 @@ type Live = {
   expiresAt: number;
   createdAt: number;
   readonly values: Readonly<Record<string, string>>;
+  /** The managed environment the instance was created with (its version tells a stale one after a rotation). */
+  readonly managedVersion: number;
+  /** Private addresses the VM's network may reach (the database gate). */
+  readonly privateAddresses: readonly string[];
   readonly redactors: { readonly stdout: Redactor; readonly stderr: Redactor };
   readonly ring: LogRing;
   /** The output rate budget: a workload that prints as fast as it can has the excess dropped (and counted). */
@@ -306,11 +313,18 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   /** One compiled matcher per (project, scope, environment revision): a revision is immutable, so it is safe to share. */
   const redactionCache = new Map<string, CompiledRedaction>();
-  function redactionFor(projectId: string, kind: "production" | "preview", revision: number, values: Readonly<Record<string, string>>): CompiledRedaction {
-    const key = `${projectId}/${kind}/${revision}`;
+  function redactionFor(
+    projectId: string,
+    kind: "production" | "preview",
+    revision: number,
+    values: Readonly<Record<string, string>>,
+    managed: ManagedEnv | undefined,
+  ): CompiledRedaction {
+    // A rotation changes the managed secrets without changing the stored revision: the managed version is part of the key.
+    const key = `${projectId}/${kind}/${revision}/m${managed?.version ?? 0}`;
     const cached = redactionCache.get(key);
     if (cached !== undefined) return cached;
-    const compiled = compileRedaction(values);
+    const compiled = compileRedaction({ ...values, ...(managed?.values ?? {}), ...(managed?.extraSecrets ?? {}) });
     redactionCache.set(key, compiled);
     while (redactionCache.size > 64) redactionCache.delete(redactionCache.keys().next().value as string);
     return compiled;
@@ -323,8 +337,9 @@ export function createSupervisor(deps: SupervisorDeps) {
     readonly previewId: string | undefined;
     readonly desc: ArtifactRuntimeRecord;
     readonly values: Record<string, string>;
+    readonly managed?: ManagedEnv | undefined;
   }): Live {
-    const redact = redactionFor(args.record.projectId, args.record.kind, args.record.envRevision, args.values);
+    const redact = redactionFor(args.record.projectId, args.record.kind, args.record.envRevision, args.values, args.managed);
     const live: Live = {
       id: args.id,
       projectId: args.record.projectId,
@@ -336,7 +351,10 @@ export function createSupervisor(deps: SupervisorDeps) {
       desc: args.desc,
       expiresAt: args.record.expiresAt,
       createdAt: args.record.createdAt,
-      values: Object.freeze({ ...args.values }),
+      // Managed variables come last: an agent-set value of the same name never wins (the API refuses it anyway).
+      values: Object.freeze({ ...args.values, ...(args.managed?.values ?? {}) }),
+      managedVersion: args.managed?.version ?? 0,
+      privateAddresses: Object.freeze([...(args.managed?.privateAddresses ?? [])]),
       redactors: { stdout: new Redactor(redact), stderr: new Redactor(redact) },
       ring: new LogRing(),
       output: new OutputBudget(() => clock.now()),
@@ -400,6 +418,12 @@ export function createSupervisor(deps: SupervisorDeps) {
     };
   }
 
+  /** The egress policy, plus (only) the database gate's address when the project has a ready app database for this scope. */
+  function networkFor(live: Live): SandboxCreateSpec["network"] {
+    const mode = deps.projectRuntime.egress(live.projectId) === "public_internet" ? "public_internet" : "none";
+    return live.privateAddresses.length > 0 ? { mode, privateAddresses: [...live.privateAddresses] } : { mode };
+  }
+
   function specFor(live: Live): SandboxCreateSpec {
     const remaining = Math.max(1, Math.ceil((live.expiresAt - clock.now()) / 1000));
     return {
@@ -412,7 +436,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         diskMiB: config.instanceDiskMiB,
         maxLifetimeSeconds: remaining,
       },
-      network: deps.projectRuntime.egress(live.projectId) === "public_internet" ? { mode: "public_internet" } : { mode: "none" },
+      network: networkFor(live),
       volumes: [],
       ports: [live.desc.port],
     };
@@ -723,7 +747,8 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   function envCheck(projectId: string, scope: "preview" | "production", desc: ArtifactRuntimeRecord): { revision: number; missing: readonly string[] } {
     const view = deps.env.view(projectId)[scope];
-    const present = new Set(view.names);
+    // Managed names (DATABASE_URL of a ready app database) count as present: the app is complete without the agent ever setting them.
+    const present = new Set([...view.names, ...Object.keys(deps.managed?.forScope(projectId, scope)?.values ?? {})]);
     return { revision: view.revision, missing: desc.env.required.filter((name) => !present.has(name)) };
   }
 
@@ -742,6 +767,8 @@ export function createSupervisor(deps: SupervisorDeps) {
     readonly projectId: string;
     readonly digest: string;
     readonly expiresAt: number;
+    /** False for platform-driven recreations (a rotation), which must not count against the preview-start budget. */
+    readonly budgeted?: boolean;
   };
 
   /** Start times of recent previews per project (sliding window). Returns the retry time when the limit is reached. */
@@ -769,8 +796,8 @@ export function createSupervisor(deps: SupervisorDeps) {
     if (existing !== undefined && lives.has(existing)) return { ok: true, state: "already", instanceId: existing };
     const lifetime = Math.min(args.expiresAt - clock.now(), PREVIEW_MAX_LIFETIME_MS);
     if (lifetime <= 0) return { ok: false, reason: "unknown" };
-    // Only starts that would use a VM count: a static preview or a refused one is cheap.
-    const limited = previewStartLimit(args.projectId);
+    // Only starts that would use a VM count: a static preview or a refused one is cheap. A platform recreation (a rotation) never counts.
+    const limited = args.budgeted === false ? undefined : previewStartLimit(args.projectId);
     if (limited !== undefined) return { ok: false, reason: "rate_limited", retryAfterSeconds: limited };
     const desc = await descriptorOf(args.projectId, args.digest);
     if (desc === "artifact_not_found") return { ok: false, reason: "artifact_not_found" };
@@ -783,8 +810,9 @@ export function createSupervisor(deps: SupervisorDeps) {
     // Re-check: `admit` may have awaited, and a concurrent call may have started this preview meanwhile.
     const raced = previewInstances.get(hash);
     if (raced !== undefined && lives.has(raced)) return { ok: true, state: "already", instanceId: raced };
-    noteDynamicPreviewStart(args.projectId); // counted once it is certain a VM will be started
+    if (args.budgeted !== false) noteDynamicPreviewStart(args.projectId); // counted once it is certain a VM will be started
     const values = deps.env.values(args.projectId, "preview", revision === 0 ? undefined : revision);
+    const managed = deps.managed?.forScope(args.projectId, "preview");
     const id = newId("rin");
     const record = deps.instances.create({
       id,
@@ -795,7 +823,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       envRevision: revision,
       expiresAt: clock.now() + lifetime,
     });
-    const live = newLive({ id, record, previewHash: hash, previewId: args.previewId, desc, values });
+    const live = newLive({ id, record, previewHash: hash, previewId: args.previewId, desc, values, managed });
     system(live, "preview instance created");
     setTimer(live, lifetime, () => background(expirePreview(live)));
     background(
@@ -928,7 +956,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       // recycle keeps the environment the instance runs with; the others take the newest revision
       envRevision = kind === "recycle" && oldLive !== undefined ? oldLive.envRevision : view.revision;
       const present = envRevision === view.revision ? new Set(view.names) : undefined;
-      const names = present ?? new Set(Object.keys(deps.env.values(projectId, "production", envRevision)));
+      const names = new Set([...(present ?? Object.keys(deps.env.values(projectId, "production", envRevision))), ...Object.keys(deps.managed?.forScope(projectId, "production")?.values ?? {})]);
       const missing = desc.env.required.filter((name) => !names.has(name));
       if (missing.length > 0) return { ok: false, reason: "env_incomplete", missing };
     }
@@ -983,7 +1011,7 @@ export function createSupervisor(deps: SupervisorDeps) {
           envRevision,
           expiresAt: clock.now() + PRODUCTION_LIFETIME_MS,
         });
-        candidate = newLive({ id, record: candidateRecord, previewHash: undefined, previewId: undefined, desc, values: envRevision === 0 ? {} : deps.env.values(projectId, "production", envRevision) });
+        candidate = newLive({ id, record: candidateRecord, previewHash: undefined, previewId: undefined, desc, values: envRevision === 0 ? {} : deps.env.values(projectId, "production", envRevision), managed: deps.managed?.forScope(projectId, "production") });
         deps.rollouts.attachCandidate(rolloutId, id);
         system(candidate, `candidate for ${kind}`);
         const outcome = await provisionLive(candidate);
@@ -1184,7 +1212,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       deps.instances.setStatus(id, "failed", { reason: "env_unreadable", event: "failed", detail: "env_unreadable" });
       return "failed";
     }
-    const live = newLive({ id, record, previewHash: undefined, previewId: undefined, desc, values });
+    const live = newLive({ id, record, previewHash: undefined, previewId: undefined, desc, values, managed: deps.managed?.forScope(projectId, "production") });
     routes.set(projectId, { instanceId: id, digest });
     const outcome = await provisionLive(live);
     if (outcome !== "ready") {
@@ -1260,6 +1288,40 @@ export function createSupervisor(deps: SupervisorDeps) {
         }
         return rollout({ kind: "env_change", projectId: args.projectId, digest: current.digest, expectedCurrentDigest: current.digest });
       });
+    },
+
+    /**
+     * Rebuilds the project's dynamic production instance with the current managed environment (a rotated database
+     * password) without moving the release pointer: a `recycle` rollout, which builds the candidate with
+     * `deps.managed?.forScope(...)` as it reads it now. A project without a dynamic production release is a no-op.
+     */
+    recycleProduction(args: { readonly projectId: string }): Promise<RolloutOutcome> {
+      return rolloutCall(args.projectId, async () => {
+        const current = deps.releases.current(args.projectId);
+        if (current === undefined) return noProduction();
+        const desc = await descriptorOf(args.projectId, current.digest);
+        if (desc === undefined || desc === "artifact_not_found" || !aliasKnown(desc)) return noProduction();
+        return rollout({ kind: "recycle", projectId: args.projectId, digest: current.digest, expectedCurrentDigest: current.digest });
+      });
+    },
+
+    /** Recreates every running preview of the project so none keeps the rotated database password. Best effort: a preview that cannot restart is left paused. */
+    async restartProjectPreviews(projectId: string): Promise<void> {
+      const targets: Array<{ readonly hash: string; readonly previewId: string | undefined; readonly digest: string; readonly expiresAt: number }> = [];
+      for (const [hash, instanceId] of previewInstances) {
+        const live = lives.get(instanceId);
+        if (live === undefined || isClosed(live) || live.projectId !== projectId) continue;
+        const resolved = deps.previews.resolveByHash(hash);
+        if (resolved === undefined) continue;
+        targets.push({ hash, previewId: live.previewId, digest: live.digest, expiresAt: resolved.expiresAt });
+      }
+      for (const target of targets) {
+        const instanceId = previewInstances.get(target.hash);
+        const live = instanceId === undefined ? undefined : lives.get(instanceId);
+        if (live !== undefined) await retire(live, { status: "destroyed", event: "destroyed", note: "the app database password was rotated" });
+        // A rotation is not a fresh user preview: it must not count against the project's preview-start budget.
+        await startPreview({ previewHash: target.hash, previewId: target.previewId, projectId, digest: target.digest, expiresAt: target.expiresAt, budgeted: false });
+      }
     },
 
     productionHealthy(projectId: string): boolean {

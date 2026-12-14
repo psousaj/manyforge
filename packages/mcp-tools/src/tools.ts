@@ -85,6 +85,23 @@ const authConfigShape = {
   callbackUrls: z.object({ google: z.string(), github: z.string() }).describe("Redirect URI to register with each provider"),
 };
 
+const APP_DATABASE_STATE = z.enum(["provisioning", "ready", "failed", "suspended"]).describe("provisioning: being created; ready: usable; failed: provisioning failed (failureReason); suspended: over its quota, an operator must raise it");
+const APP_DATABASE_SCOPE = z.enum(["production", "preview"]);
+const APP_DATABASE_SCOPE_VIEW = z.object({
+  name: z.string().describe("The PostgreSQL database name (mfp_<id> for production, mfp_<id>_pv for preview)"),
+  state: APP_DATABASE_STATE,
+  url: z.string().describe("The connection URL with the password redacted (:****@): give the app nothing else, it reads DATABASE_URL itself"),
+  sizeBytes: z.number().int().nullable().describe("Size last measured by the quota watcher; null until it runs"),
+  quotaBytes: z.number().int(),
+  connectionLimit: z.number().int().describe("The role's connection limit; keep the app's pool at most 4"),
+  envName: z.literal("DATABASE_URL").describe("The environment variable the workload receives"),
+});
+const appDatabaseShape = {
+  projectId: z.string(),
+  production: APP_DATABASE_SCOPE_VIEW.nullable().describe("null when the production database was never created"),
+  preview: APP_DATABASE_SCOPE_VIEW.nullable().describe("null when the preview database was never created"),
+};
+
 const DOMAIN_HOSTNAME = z
   .string()
   .regex(/^[A-Za-z0-9.-]{4,253}$/, "malformed host name")
@@ -130,6 +147,7 @@ const envScopesShape = z.array(
     revision: z.number().int().describe("0 when nothing was ever set in this scope"),
     updatedAt: z.string().nullable().describe("When the newest revision was written; null if none"),
     names: z.array(z.string()).describe("Variable names, sorted. Values are never returned."),
+    managed: z.array(z.string()).optional().describe("Names the platform manages (DATABASE_URL of an app database); cannot be set with update_env"),
   }),
 );
 
@@ -686,6 +704,36 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
         await client.removeAuthProvider(project_id, provider);
         return { projectId: project_id, provider, removed: true };
       },
+    }),
+    defineTool({
+      name: "create_database",
+      title: "Create app database",
+      description:
+        "Provision the project's app databases (production and preview) for a dynamic app that keeps state. Idempotent: repeating it returns the same databases. The app receives DATABASE_URL in its environment (it reads process.env.DATABASE_URL, runs its migrations at boot, and keeps its connection pool at most 4); previews have their own database, never the production one. The password is never returned (the url is redacted). Call this before deploy_preview or publish of an app that needs a database. Errors: env_name_conflict (the project already set DATABASE_URL itself: unset it with update_env first), app_database_capacity (the server's 10 GiB budget is exhausted), app_database_provisioning_failed/timeout, app_database_unavailable.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID }),
+      outputSchema: appDatabaseShape,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id }) => ({ projectId: project_id, ...(await client.createDatabase(project_id)) }),
+    }),
+    defineTool({
+      name: "get_database",
+      title: "Get app database",
+      description:
+        "Read-only. The project's app databases per scope (production and preview): name, state, the redacted URL, the size last measured, the quota, the connection limit and the environment variable name. Never a password. Use it to check whether the database is ready before deploying.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID }),
+      outputSchema: appDatabaseShape,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id }) => ({ projectId: project_id, ...(await client.getDatabase(project_id)) }),
+    }),
+    defineTool({
+      name: "rotate_database_password",
+      title: "Rotate database password",
+      description:
+        "DESTRUCTIVE to running workloads: replaces one scope's database password with a fresh random one (the old one stops working) and rolls the running instances forward: production is recycled and previews are restarted so none keeps the old password. The password is never returned. Call it when a credential leaked, or on a schedule. Errors: app_database_provisioning_failed/timeout, app_database_busy.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, scope: APP_DATABASE_SCOPE.describe("Which scope's password to rotate") }),
+      outputSchema: appDatabaseShape,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      run: async ({ project_id, scope }) => ({ projectId: project_id, ...(await client.rotateDatabasePassword(project_id, scope)) }),
     }),
     defineTool({
       name: "add_domain",

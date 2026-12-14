@@ -135,8 +135,8 @@ describe("surfaces", () => {
   test("local exposes the local-path tools and the project token option", async () => {
     const { names, agent } = await connect("local");
     expect(names).toEqual([
-      "add_domain", "create_preview", "create_project", "delete_preview", "deploy_preview", "get_auth_config", "get_domain", "get_domains", "get_logs", "get_releases",
-      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback", "set_auth_enabled",
+      "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "deploy_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_logs", "get_releases",
+      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback", "rotate_database_password", "set_auth_enabled",
       "set_auth_provider", "update_env", "upload_artifact", "verify_domain",
     ]);
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
@@ -146,9 +146,9 @@ describe("surfaces", () => {
   test("remote has no local-path tools and create_project cannot return a project token", async () => {
     const { names, agent, use } = await connect("remote");
     expect(names).toEqual([
-      "add_domain", "create_preview", "create_project", "delete_preview", "get_auth_config", "get_domain", "get_domains", "get_guide", "get_logs", "get_releases",
-      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback",
-      "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
+      "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_guide", "get_logs", "get_releases",
+      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "rollback",
+      "rotate_database_password", "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");

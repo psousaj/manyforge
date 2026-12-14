@@ -46,6 +46,9 @@ Um token ausente, malformado, desconhecido ou revogado responde `401 unauthorize
 | `PUT /v1/projects/:id/auth` | projeto/admin | Corpo `{enabled}` |
 | `PUT /v1/projects/:id/auth/providers/:provider` | projeto/admin | `google` ou `github`; corpo `{clientId, clientSecret, enabled?}` |
 | `DELETE /v1/projects/:id/auth/providers/:provider` | projeto/admin | `204` |
+| `POST /v1/projects/:id/database` | projeto/admin | Idempotente: cria os bancos do projeto (produção e prévia) para um app dinâmico. `200 {production, preview}` (cada um `{name, state, url, sizeBytes, quotaBytes, connectionLimit, envName}` ou `null`). A `url` vem com a senha mascarada (`:****@`); a senha nunca é devolvida. |
+| `GET /v1/projects/:id/database` | projeto/admin | Somente leitura. `200 {production, preview}`. |
+| `POST /v1/projects/:id/database/rotate` | projeto/admin | Corpo `{scope}` (`production` ou `preview`). Troca a senha daquele banco e atualiza as instâncias em execução. |
 
 `expectedCurrentDigest` é obrigatório: o digest no ar agora, ou `null` na primeira publicação. Se não coincidir, a resposta é `409 stale_current`.
 

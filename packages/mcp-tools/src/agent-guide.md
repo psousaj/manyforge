@@ -149,6 +149,16 @@ Values are secrets. Rules you must follow:
 - **Write-only through the API, readable by the deployed code.** No tool returns a value, but the dynamic app you deploy receives them in its process environment and can print, send or store them. Never deploy code you did not write or review to a project that holds production credentials, and treat anything the app logs as potentially containing a secret (the redaction only masks exact values).
 - A static site never reads them. For a dynamic app, a `production` change is rolled out unless you pass `apply: false`; do not tell the user the app uses a new value until `rollout` shows `completed` (or `get_rollout` does).
 
+## A database for a dynamic app
+
+An Astro SSR or Elysia app that keeps state can use a per-project PostgreSQL database. The flow is `create_database` (once, before deploying), then `deploy_preview`/`publish` as usual.
+
+- **Call `create_database` before the app needs one.** It provisions two isolated databases: one for production and one for previews (previews never share rows with production, so a preview of a migration cannot damage production). It is idempotent: repeating it returns the same databases.
+- **The app reads `process.env.DATABASE_URL`.** The agent never sees or sets a password: the platform injects `DATABASE_URL` into the workload in memory and `list_env` shows it as `managed` (it cannot be set with `update_env`, and the database cannot be created while the project has its own `DATABASE_URL`). `get_database` shows the redacted URL.
+- **Migrate at boot, with expand/contract migrations.** A rollback restores an earlier *artifact*, not an earlier schema: the database is never rolled back. Write migrations that add before use and remove only after no release uses them, and run them when the app starts. Keep the connection pool **at most 4** (the database's role limit is 5, and one connection is left for a migration or an operator).
+- **Previews have their own database.** Never point a preview at production's connection string; the platform already gives each scope its own.
+- `rotate_database_password` replaces a scope's password and rolls the running instances forward; call it when a credential leaked. `get_database` (read-only) reports each scope's state; `suspended` means the database is over its quota and an operator must raise it.
+
 ## When something fails
 
 A failed call returns `isError` and JSON `{"error": {"kind", "code", "message", ...}}`. `kind` is `api` (the server refused; it has an HTTP `status`), `tool` (the upload tools refused) or `client` (a problem before the request was sent). Messages are fixed text and never contain secrets.
@@ -192,6 +202,12 @@ A failed call returns `isError` and JSON `{"error": {"kind", "code", "message", 
 | `auth_not_enabled` (409) | Sign-in is not enabled for the project. | Call `set_auth_enabled` with `enabled: true` first. |
 | `auth_provisioning_timeout` (504) | Enabling sign-in is still running. | Call `set_auth_enabled` again; it waits for the same work. |
 | `auth_provisioning_failed` (502) | Enabling sign-in failed; `details.reason` is a fixed code. | Report the reason to the user. Do not loop. |
+| `env_name_conflict` (409) | The project already set `DATABASE_URL` itself, so a database cannot be created. | `update_env` unset `DATABASE_URL`, then `create_database` again. |
+| `env_name_managed` (409) | `update_env` tried to set or unset `DATABASE_URL` while a database exists (it is managed). | Leave `DATABASE_URL` alone; the platform provides it. |
+| `app_database_capacity` (409) | The server's 10 GiB database budget is exhausted (or the database is `suspended` over its quota). | Tell the user; an operator must raise the quota. |
+| `app_database_provisioning_failed` (502) | Creating a database failed; `details.reason` is a fixed code. | Report the reason. Do not loop. |
+| `app_database_provisioning_timeout` (504) | Creating (or rotating) a database is still running. | Repeat the same call; it waits for the same work. |
+| `app_database_unavailable` (503) | This server does not provide app databases. | Tell the user. Do not retry. |
 
 Upload tool errors (`kind: "tool"`):
 

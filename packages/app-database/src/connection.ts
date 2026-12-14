@@ -27,6 +27,21 @@ export function appDatabaseSecrets(url: string, password: string): readonly stri
 }
 
 /**
+ * The URL an API may show: the same shape as {@link appDatabaseUrl} with the password replaced by `****`. It is built
+ * from non-secret inputs only (the role and database names and the gate address), never from a password.
+ */
+export function appDatabaseRedactedUrl(input: {
+  readonly address: string;
+  readonly port?: number;
+  readonly names: Pick<AppDatabaseNames, "database" | "role">;
+}): string {
+  if (!/^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/.test(input.address)) throw new RangeError("address must be an IPv4 literal");
+  const port = input.port ?? APP_DATABASE_PORT;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError("port must be an integer from 1 to 65535");
+  return `postgres://${encodeURIComponent(input.names.role)}:****@${input.address}:${port}/${encodeURIComponent(input.names.database)}?sslmode=disable`;
+}
+
+/**
  * Whether a connection string (a tenant role's own login, never a privileged one) can log in and run a trivial statement, within 5 s. Never
  * returns an error message, which could carry host details.
  */
