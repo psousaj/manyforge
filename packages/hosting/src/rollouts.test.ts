@@ -178,6 +178,71 @@ describe("publish", () => {
     expect(h.world.created).toHaveLength(0);
   });
 
+  describe("direct publish (no preview)", () => {
+    test("without the flag an unapproved dynamic digest is still refused; with it the full rollout runs and history says direct", async () => {
+      h = await harness();
+      const project = h.project();
+      const digest = await h.dynamicArtifact(project, "unapproved"); // never previewed
+      expect(await h.clock.until(h.supervisor.publish({ projectId: project, digest, expectedCurrentDigest: null }))).toMatchObject({ ok: false, reason: "release", error: { code: "digest_not_publishable" } });
+      expect(h.world.created).toHaveLength(0);
+      const outcome = await h.clock.until(h.supervisor.publish({ projectId: project, digest, expectedCurrentDigest: null, direct: true }));
+      expect(outcome).toMatchObject({ ok: true, changed: true, release: { digest, seq: 1 } });
+      expect(pointer(project)).toBe(digest);
+      expect(route(h, project)).toMatchObject({ ok: true, liveDigest: digest });
+      expect(h.releases.history(project)[0]).toMatchObject({ digest, action: "publish", source: "direct" });
+      const rollout = rolloutsOf(project)[0]!;
+      expect(h.rollouts.events(rollout.id).map((e) => e.event)).toEqual(["admitted", "candidate_started", "health_gate_passed", "route_pending", "switched", "promoted", "drained", "completed"]);
+    });
+
+    test("the health gate still applies: a candidate that never gets healthy leaves the pointer, the route and the history unmoved", async () => {
+      h = await harness();
+      const { projectId, digest: v1 } = await liveProduction(h, "v1", { health: { path: "/healthz", timeoutSeconds: 5 } });
+      const old = route(h, projectId) as { instanceId: string };
+      const v2 = await h.dynamicArtifact(projectId, "v2", { health: { path: "/healthz", timeoutSeconds: 5 } }); // not approved
+      h.world.onServed = (id) => h.world.setHealth(id, 500);
+      const { value, seen } = await watchRoute(h, projectId, h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1, direct: true }));
+      expect(value).toMatchObject({ ok: false, reason: "health_gate_failed" });
+      expect(pointer(projectId)).toBe(v1);
+      expect(h.releases.history(projectId)).toHaveLength(1);
+      expect(seen.every((s) => s.ok && s.digest === v1)).toBe(true);
+      expect(route(h, projectId)).toMatchObject({ ok: true, instanceId: old.instanceId });
+      expect(rolloutsOf(projectId)[0]).toMatchObject({ status: "failed", failureReason: "health_gate_failed" });
+    });
+
+    test("env completeness still applies: missing production variables refuse it before any VM", async () => {
+      h = await harness();
+      const project = h.project();
+      const digest = await h.dynamicArtifact(project, "v1", { env: { required: ["A_KEY"] } });
+      expect(await h.clock.until(h.supervisor.publish({ projectId: project, digest, expectedCurrentDigest: null, direct: true }))).toEqual({ ok: false, reason: "env_incomplete", missing: ["A_KEY"] });
+      expect(h.world.created).toHaveLength(0);
+      expect(h.releases.history(project)).toHaveLength(0);
+    });
+
+    test("a static digest goes straight to production too, without a VM", async () => {
+      h = await harness();
+      const project = h.project();
+      const digest = await h.staticArtifact(project, "static"); // never previewed
+      const outcome = await h.clock.until(h.supervisor.publish({ projectId: project, digest, expectedCurrentDigest: null, direct: true }));
+      expect(outcome).toMatchObject({ ok: true, changed: true });
+      expect(pointer(project)).toBe(digest);
+      expect(h.world.created).toHaveLength(0);
+      expect(h.releases.history(project)[0]).toMatchObject({ source: "direct" });
+    });
+
+    test("an artifact the project does not have is still refused (the store lookup is project-scoped), and so is a stale expectation", async () => {
+      h = await harness();
+      const project = h.project();
+      const other = h.project();
+      const foreign = await h.dynamicArtifact(other, "theirs");
+      expect(await h.clock.until(h.supervisor.publish({ projectId: project, digest: foreign, expectedCurrentDigest: null, direct: true }))).toEqual({ ok: false, reason: "artifact_not_found" });
+      expect(await h.clock.until(h.supervisor.publish({ projectId: project, digest: "9".repeat(64), expectedCurrentDigest: null, direct: true }))).toEqual({ ok: false, reason: "artifact_not_found" });
+      const mine = await h.dynamicArtifact(project, "mine");
+      expect(await h.clock.until(h.supervisor.publish({ projectId: project, digest: mine, expectedCurrentDigest: "e".repeat(64), direct: true }))).toMatchObject({ ok: false, reason: "release", error: { code: "stale_current" } });
+      expect(h.world.created).toHaveLength(0);
+      expect(h.releases.history(project)).toHaveLength(0);
+    });
+  });
+
   test("a static digest moves the pointer without a VM and retires the old dynamic instance", async () => {
     h = await harness();
     const { projectId, digest: dyn } = await liveProduction(h);

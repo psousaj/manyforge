@@ -903,6 +903,8 @@ export function createSupervisor(deps: SupervisorDeps) {
     readonly projectId: string;
     readonly digest: string;
     readonly expectedCurrentDigest: string | null;
+    /** Publish without a preview (kind "publish" only); everything else in the rollout is unchanged. */
+    readonly direct?: boolean;
   };
 
   async function rollout(request: RolloutRequest): Promise<RolloutOutcome> {
@@ -913,7 +915,7 @@ export function createSupervisor(deps: SupervisorDeps) {
 
     // 1. Admission.
     if (digestChanges) {
-      const dry = deps.releases.dryRun(kind === "rollback" ? "rollback" : "publish", { projectId, digest, expectedCurrentDigest: request.expectedCurrentDigest });
+      const dry = deps.releases.dryRun(kind === "rollback" ? "rollback" : "publish", { projectId, digest, expectedCurrentDigest: request.expectedCurrentDigest, direct: request.direct === true });
       if (!dry.ok) return { ok: false, reason: "release", error: dry.error };
     }
     const desc = await descriptorOf(projectId, digest);
@@ -998,7 +1000,7 @@ export function createSupervisor(deps: SupervisorDeps) {
           ? (tx) =>
               kind === "rollback"
                 ? deps.releases.rollbackIn(tx, { projectId, toDigest: digest, expectedCurrentDigest: request.expectedCurrentDigest })
-                : deps.releases.publishIn(tx, { projectId, digest, expectedCurrentDigest: request.expectedCurrentDigest })
+                : deps.releases.publishIn(tx, { projectId, digest, expectedCurrentDigest: request.expectedCurrentDigest, direct: request.direct === true })
           : undefined,
       );
     } catch (error) {
@@ -1222,14 +1224,14 @@ export function createSupervisor(deps: SupervisorDeps) {
     },
 
     /** Publishes `digest`: starts a candidate, health-gates it, moves the pointer, swaps routes, drains the old one. */
-    publish(args: { readonly projectId: string; readonly digest: string; readonly expectedCurrentDigest: string | null }): Promise<RolloutOutcome> {
+    publish(args: { readonly projectId: string; readonly digest: string; readonly expectedCurrentDigest: string | null; readonly direct?: boolean }): Promise<RolloutOutcome> {
       return rolloutCall(args.projectId, async () => {
         const current = deps.releases.current(args.projectId);
         if (current?.digest === args.digest && this.productionHealthy(args.projectId)) {
           return { ok: true, changed: false, release: current, rolloutId: undefined } as RolloutOutcome;
         }
         const kind: RolloutKind = current?.digest === args.digest ? "recycle" : "publish";
-        return rollout({ kind, projectId: args.projectId, digest: args.digest, expectedCurrentDigest: args.expectedCurrentDigest });
+        return rollout({ kind, projectId: args.projectId, digest: args.digest, expectedCurrentDigest: args.expectedCurrentDigest, direct: args.direct === true });
       });
     },
 

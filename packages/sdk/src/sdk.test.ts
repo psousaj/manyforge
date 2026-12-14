@@ -121,6 +121,32 @@ describe("full agent journey from a real dist directory", () => {
     expect(gone).toMatchObject({ status: 404, code: "preview_not_found" });
   });
 
+  test("publish with direct: true goes straight to production; the default still needs a preview", async () => {
+    const created = await admin.createProject();
+    const agent = clientFor(created.token);
+    const t1 = await tree(SITE_V1);
+    const up1 = await agent.uploadArtifactFromDirectory(created.id, t1.dist);
+    const refused = await expectRejects(agent.publish(created.id, up1.digest, null, { direct: false }), ManyForgeApiError);
+    expect(refused).toMatchObject({ status: 409, code: "digest_not_publishable" });
+    const published = await agent.publish(created.id, up1.digest, null, { direct: true });
+    expect(published).toMatchObject({ digest: up1.digest, seq: 1, changed: true });
+    expect((await call(env.server, siteHost(created.id), "/")).text).toBe("<h1>version one</h1>");
+    const releases = await agent.listReleases(created.id);
+    expect(releases.history.map((h) => [h.seq, h.action, h.source])).toEqual([[1, "publish", "direct"]]);
+  });
+
+  test("direct is validated locally and an unknown digest or foreign project stays a typed error", async () => {
+    const before = fetcher.requests.length;
+    await expectRejects(admin.publish("prj_x", "a".repeat(64), null, { direct: "yes" as never }), ManyForgeClientError);
+    expect(fetcher.requests.length).toBe(before);
+    const created = await admin.createProject();
+    const agent = clientFor(created.token);
+    const unknown = await expectRejects(agent.publish(created.id, "c".repeat(64), null, { direct: true }), ManyForgeApiError);
+    expect(unknown).toMatchObject({ status: 404, code: "artifact_not_found" });
+    const other = await admin.createProject();
+    expect(await expectRejects(agent.publish(other.id, "c".repeat(64), null, { direct: true }), ManyForgeApiError)).toMatchObject({ status: 404, code: "project_not_found" });
+  });
+
   test("uploadArtifact accepts a manifest with in-memory files and with a streaming source", async () => {
     const { id } = await admin.createProject();
     const expected = encodeArtifactUpload({ "index.html": "<p>x</p>", "a/b.txt": "bb" });

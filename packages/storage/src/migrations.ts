@@ -1355,6 +1355,15 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0016_release_source",
+    // Appended. How a history entry got past the "publish only previewed digests" rule: 'preview' (the default, and the
+    // value of every existing row) or 'direct' (the preview requirement was skipped on request; ADR 0007 amendment).
+    // release_history stays append-only: the column is set by the INSERT and the existing no-update trigger covers it.
+    sql: `
+ALTER TABLE release_history ADD COLUMN source TEXT NOT NULL DEFAULT 'preview' CHECK (source IN ('preview', 'direct'));
+`,
+  },
 ];
 
 export class MigrationError extends Error {

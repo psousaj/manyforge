@@ -183,6 +183,8 @@ export type ReleaseHistoryEntry = {
   action: "publish" | "rollback";
   at: string;
   previousDigest: string | null;
+  /** `direct`: published without a preview (the owner or customer asked to go straight to production). */
+  source: "preview" | "direct";
 };
 export type ReleaseList = {
   current: { digest: string; seq: number; at: string } | null;
@@ -913,15 +915,25 @@ export function createClient(options: ClientOptions) {
      * started beside the live release and must pass its health check before it takes over: the call waits for that
      * (up to 45 s on the server). `{pending: true, rolloutId, state}` means it is still running: follow it with
      * `getRollout`. `409 health_check_failed` (details.rolloutId) means the live release is unchanged.
+     *
+     * By default the digest must have a live preview (or have been published before): `409 digest_not_publishable`
+     * otherwise. `opts.direct: true` skips only that requirement, for a digest this project uploaded; use it only when
+     * the owner or customer explicitly asked to go straight to production, or for an operator hotfix. Health gate,
+     * environment and the expected-current check all still apply, and the history entry says `source: "direct"`.
      */
     async publish(
       projectId: string,
       digest: string,
       expectedCurrentDigest: string | null,
-      opts?: RequestOptions,
+      opts?: RequestOptions & { readonly direct?: boolean },
     ): Promise<ReleaseChange | PendingRollout> {
       const segment = projectSegment(projectId);
-      const body = { digest: digestArg(digest, "digest"), expectedCurrentDigest: nullableDigestArg(expectedCurrentDigest, "expectedCurrentDigest") };
+      if (opts?.direct !== undefined && typeof opts.direct !== "boolean") invalidArgument("direct must be a boolean");
+      const body = {
+        digest: digestArg(digest, "digest"),
+        expectedCurrentDigest: nullableDigestArg(expectedCurrentDigest, "expectedCurrentDigest"),
+        ...(opts?.direct === true ? { direct: true } : {}),
+      };
       return releaseOrPending(await json("POST", `/v1/projects/${segment}/publish`, body, opts, rolloutTimeoutMs));
     },
 
@@ -1068,12 +1080,15 @@ export function createClient(options: ClientOptions) {
           const h = rec(raw, "history entry");
           const action = str(h, "action");
           if (action !== "publish" && action !== "rollback") invalidResponse("action");
+          const source = str(h, "source");
+          if (source !== "preview" && source !== "direct") invalidResponse("source");
           return {
             seq: int(h, "seq"),
             digest: str(h, "digest"),
             action: action as "publish" | "rollback",
             at: str(h, "at"),
             previousDigest: nullableStr(h, "previousDigest"),
+            source: source as "preview" | "direct",
           };
         }),
       };

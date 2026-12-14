@@ -78,7 +78,7 @@ Todas as ferramentas devolvem `structuredContent`. Um erro volta com `isError: t
 | `abort_upload` | `upload_id` | Descarta um envio (apenas os arquivos temporários). |
 | `create_preview` | `project_id`, `digest`, `ttl_seconds?` (1 a 604800, padrão 3600) | Cria a prévia e devolve `previewId`, `url`, `accessUrl` (um link assinado: é uma credencial até `expiresAt`) e `expiresAt`. Para um app dinâmico devolve também `instance: {state}` (`starting` até ficar pronto); se a instância não pode subir a prévia é recusada (`env_incomplete` ou `runtime_capacity`) e não é criada. |
 | `get_releases` | `project_id`, `limit?` (1 a 500, padrão 50), `before_seq?` | Mostra a versão no ar (`current`) e o histórico (somente leitura). |
-| `publish` | `project_id`, `digest`, `expected_current_digest` (um digest ou `null`) | Torna o digest aprovado o site no ar. App dinâmico: a nova versão sobe ao lado da atual e precisa passar na verificação de saúde antes de assumir; a chamada espera até 45 s e devolve `rolloutId` ou, se ainda estiver rodando, `pending: true` com `rolloutId` e `state`. Erros: `health_check_failed`, `env_incomplete`, `rollout_in_progress`, `runtime_capacity`. |
+| `publish` | `project_id`, `digest`, `expected_current_digest` (um digest ou `null`), `direct` (booleano opcional, padrão `false`) | Torna o digest aprovado o site no ar. `direct: true` publica um digest sem prévia e sem aprovação: só quando o dono ou o cliente pediu isso de forma explícita, ou em hotfix do operador; o resto (`expected_current_digest`, verificação de saúde, variáveis, `404` para digest de outro projeto) continua valendo e o `get_releases` marca `source: "direct"`. App dinâmico: a nova versão sobe ao lado da atual e precisa passar na verificação de saúde antes de assumir; a chamada espera até 45 s e devolve `rolloutId` ou, se ainda estiver rodando, `pending: true` com `rolloutId` e `state`. Erros: `health_check_failed`, `env_incomplete`, `rollout_in_progress`, `runtime_capacity`. |
 | `rollback` | `project_id`, `to_digest`, `expected_current_digest` | **Destrutiva para o site no ar**: volta para um digest já publicado antes. App dinâmico: com a mesma verificação de saúde, o mesmo resultado pendente e os mesmos erros do `publish`. |
 | `delete_preview` | `project_id`, `preview_id` | **Destrutiva**: apaga a prévia e retira a aprovação daquele digest. |
 | `get_runtime_status` | `project_id?` | Somente leitura. Com `project_id`: política de saída (`egress`), o que a produção está rodando, a última implantação (`lastRollout`) e as instâncias. Sem ele (só com acesso total): capacidade do servidor, memória e disco livres, todas as instâncias. |
@@ -157,7 +157,7 @@ Enviar arquivos idênticos de novo gera o mesmo `digest` (`created: false`). Um 
 1. **Enviar**: `begin_upload` → `put_files` → `finish_upload` (devolve o `digest`).
 2. **Prévia**: `create_preview` com o `digest`. Entregue o `accessUrl` somente a quem deve revisar.
 3. **Aprovação do dono**: espere o dono do site aprovar *aquele* digest. Um novo envio é um novo digest e precisa de nova aprovação.
-4. **Publicar**: `get_releases` para ler o `current`; depois `publish` com o digest aprovado e `expected_current_digest` igual ao `current.digest` (ou `null` na primeira publicação). Se outra pessoa publicou nesse meio-tempo, a chamada falha com `stale_current` em vez de sobrescrever.
+4. **Publicar**: `get_releases` para ler o `current`; depois `publish` com o digest aprovado e `expected_current_digest` igual ao `current.digest` (ou `null` na primeira publicação). Se outra pessoa publicou nesse meio-tempo, a chamada falha com `stale_current` em vez de sobrescrever. Prévia e aprovação são o padrão: `direct: true` só quando o dono ou o cliente pediu explicitamente para ir direto para produção, ou em hotfix do operador.
 5. **Rollback**: `rollback` com `to_digest` de uma versão já publicada (veja o `history`) e `expected_current_digest` igual ao digest atual.
 6. **Domínio do cliente** (opcional): `add_domain` com o `www` do cliente (ele vira o principal), entregue ao cliente os `dnsInstructions` na ordem (TXT de prova, depois CNAME), chame `verify_domain` até `state` ser `active` e só então avise que o domínio está no ar. Depois adicione a raiz, que redireciona para o `www`. Registre os `authCallbackUrls` nos provedores de login.
 
@@ -204,7 +204,7 @@ Uma ferramenta que falha devolve `isError: true` e:
 | `artifact_not_found` (404) | O digest nunca foi enviado neste projeto | Enviar de novo |
 | `preview_not_found` (404) | Prévia desconhecida ou já apagada | Usar o `previewId` de `create_preview` |
 | `stale_current` (409) | O site no ar mudou desde a leitura | Ler `get_releases` de novo e decidir |
-| `digest_not_publishable` (409) | O digest não tem prévia ativa e nunca foi publicado | `create_preview` antes |
+| `digest_not_publishable` (409) | O digest não tem prévia ativa e nunca foi publicado | `create_preview` antes (`direct: true` só a pedido explícito do dono ou do cliente) |
 | `digest_not_published` / `digest_not_retained` (409) | Alvo de rollback inexistente ou fora da retenção | Escolher um digest do `history` |
 | `artifact_too_large` (413) | Algum limite foi excedido (`details.reason`) | Reduzir o site |
 | `invalid_manifest` / `artifact_invalid` (422) | Caminho ou arquivo inválido | Corrigir e reenviar |

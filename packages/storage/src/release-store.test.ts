@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { Worker } from "node:worker_threads";
+import { MIGRATIONS, migrate } from "./migrations";
 import { openStorage, type Storage } from "./database";
 import { DeploymentStore } from "./deployment-store";
 import { PreviewStore } from "./preview-store";
@@ -71,9 +73,9 @@ describe("ReleaseStore publish and rollback", () => {
     expect(releases.current(project)?.digest).toBe(A);
 
     expect(releases.history(project)).toEqual([
-      { projectId: project, seq: 3, digest: A, action: "rollback", at: 5_020, previousDigest: B },
-      { projectId: project, seq: 2, digest: B, action: "publish", at: 5_010, previousDigest: A },
-      { projectId: project, seq: 1, digest: A, action: "publish", at: 5_000, previousDigest: null },
+      { projectId: project, seq: 3, digest: A, action: "rollback", at: 5_020, previousDigest: B, source: "preview" },
+      { projectId: project, seq: 2, digest: B, action: "publish", at: 5_010, previousDigest: A, source: "preview" },
+      { projectId: project, seq: 1, digest: A, action: "publish", at: 5_000, previousDigest: null, source: "preview" },
     ]);
   });
 
@@ -117,6 +119,61 @@ describe("ReleaseStore publish and rollback", () => {
     preview(project, A);
     tick(10 * 60_000);
     expect(releases.publish({ projectId: project, digest: A, expectedCurrentDigest: null }).ok).toBe(true);
+  });
+
+  test("direct publishes a digest with no preview, records source direct, and writes the pointer", () => {
+    const { releases, project, storage } = setup();
+    const result = ok(releases.publish({ projectId: project, digest: A, expectedCurrentDigest: null, direct: true }));
+    expect(result).toEqual({ ok: true, changed: true, release: { projectId: project, digest: A, seq: 1, at: 5_000 } });
+    expect(releases.current(project)?.digest).toBe(A);
+    expect(releases.history(project)[0]).toMatchObject({ seq: 1, digest: A, action: "publish", source: "direct" });
+    expect(storage.sqlite.query("SELECT source FROM release_history").all()).toEqual([{ source: "direct" }]);
+  });
+
+  test("direct on a previewed digest does not skip anything, so it is recorded as a normal publish", () => {
+    const { releases, project, preview } = setup();
+    preview(project, A);
+    ok(releases.publish({ projectId: project, digest: A, expectedCurrentDigest: null, direct: true }));
+    expect(releases.history(project)[0]?.source).toBe("preview");
+  });
+
+  test("direct relaxes only the preview rule: staleness is still checked and nothing is written", () => {
+    const { releases, project, preview, storage } = setup();
+    preview(project, A);
+    ok(releases.publish({ projectId: project, digest: A, expectedCurrentDigest: null }));
+    expect(releases.publish({ projectId: project, digest: B, expectedCurrentDigest: null, direct: true })).toEqual({
+      ok: false,
+      error: { code: "stale_current", current: A },
+    });
+    expect(releases.publish({ projectId: "prj_missing", digest: B, expectedCurrentDigest: null, direct: true })).toEqual({
+      ok: false,
+      error: { code: "project_not_found", projectId: "prj_missing" },
+    });
+    expect(storage.sqlite.query("SELECT count(*) AS n FROM release_history").get()).toEqual({ n: 1 });
+  });
+
+  test("direct does not widen rollback, and a direct digest can be rolled back to like any published one", () => {
+    const { releases, project, preview } = setup();
+    expect(releases.rollback({ projectId: project, toDigest: A, expectedCurrentDigest: null })).toMatchObject({ ok: false });
+    ok(releases.publish({ projectId: project, digest: A, expectedCurrentDigest: null, direct: true }));
+    preview(project, B);
+    ok(releases.publish({ projectId: project, digest: B, expectedCurrentDigest: A }));
+    ok(releases.rollback({ projectId: project, toDigest: A, expectedCurrentDigest: B }));
+    expect(releases.history(project).map((e) => [e.action, e.source])).toEqual([
+      ["rollback", "preview"],
+      ["publish", "preview"],
+      ["publish", "direct"],
+    ]);
+  });
+
+  test("dryRun and publishIn honour direct and refuse a non-boolean flag", () => {
+    const { releases, project, storage } = setup();
+    expect(releases.dryRun("publish", { projectId: project, digest: A, expectedCurrentDigest: null })).toMatchObject({ ok: false });
+    expect(releases.dryRun("publish", { projectId: project, digest: A, expectedCurrentDigest: null, direct: true })).toMatchObject({ ok: true });
+    expect(releases.current(project)).toBeUndefined();
+    const result = storage.db.transaction((tx) => releases.publishIn(tx, { projectId: project, digest: A, expectedCurrentDigest: null, direct: true }), { behavior: "immediate" });
+    expect(result.ok).toBe(true);
+    expect(() => releases.publish({ projectId: project, digest: B, expectedCurrentDigest: A, direct: "yes" as never })).toThrow(RangeError);
   });
 
   test("a digest published by another project is not publishable or rollback-able here", () => {
@@ -593,5 +650,22 @@ describe("concurrent connections", () => {
         expect(winner.result.release.digest).toBe(latest?.digest as string);
       }
     }
+  });
+});
+
+describe("migration 0016 release source", () => {
+  test("existing history rows become 'preview', the history stays append-only and only the two sources are accepted", () => {
+    const sqlite = new Database(":memory:", { strict: true });
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    migrate(sqlite, MIGRATIONS.slice(0, -1));
+    sqlite.exec("INSERT INTO projects (id, created_at) VALUES ('prj_a', '2026-01-01T00:00:00.000Z')");
+    sqlite.query("INSERT INTO release_history (project_id, seq, digest, action, at, previous_digest) VALUES ('prj_a', 1, ?, 'publish', 1, NULL)").run(A);
+    migrate(sqlite);
+    expect(sqlite.query("SELECT source FROM release_history").all()).toEqual([{ source: "preview" }]);
+    expect(() => sqlite.exec("UPDATE release_history SET source = 'direct'")).toThrow(/append-only/);
+    expect(() =>
+      sqlite.query("INSERT INTO release_history (project_id, seq, digest, action, at, previous_digest, source) VALUES ('prj_a', 2, ?, 'publish', 2, ?, 'other')").run(B, A),
+    ).toThrow();
+    sqlite.close();
   });
 });

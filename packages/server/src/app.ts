@@ -241,6 +241,14 @@ function digestField(body: Record<string, unknown>, key: string): string {
   return value;
 }
 
+/** Optional boolean flag: absent means false; anything but a JSON boolean is a 400 (never coerced). */
+function optionalFlag(body: Record<string, unknown>, key: string): boolean {
+  if (!Object.hasOwn(body, key)) return false;
+  const value = body[key];
+  if (typeof value !== "boolean") throw new ApiError(400, "invalid_request", `${key} must be a boolean`);
+  return value;
+}
+
 /** Required key whose value is a digest or an explicit `null` ("nothing published yet"). */
 function expectedField(body: Record<string, unknown>): string | null {
   if (!Object.hasOwn(body, "expectedCurrentDigest")) {
@@ -673,20 +681,26 @@ export function createManagementApp(deps: ManagementDeps) {
    * moves, and retires the instance of a dynamic release that a static one replaces. Waits up to the backend's
    * `rolloutWaitMs` (45 s); a rollout still running then answers `202` and goes on.
    */
-  async function changeRelease(kind: "publish" | "rollback", projectId: string, digest: string, expectedCurrentDigest: string | null): Promise<Response> {
+  async function changeRelease(
+    kind: "publish" | "rollback",
+    projectId: string,
+    digest: string,
+    expectedCurrentDigest: string | null,
+    direct = false,
+  ): Promise<Response> {
     const hosting = deps.hosting;
     if (hosting === undefined) {
       if (await isDynamic(projectId, digest)) throw runtimeUnavailable();
       const result =
         kind === "publish"
-          ? releases.publish({ projectId, digest, expectedCurrentDigest })
+          ? releases.publish({ projectId, digest, expectedCurrentDigest, direct })
           : releases.rollback({ projectId, toDigest: digest, expectedCurrentDigest });
       if (!result.ok) throw releaseError(result.error);
       return json(200, releaseBody(result));
     }
     const operation =
       kind === "publish"
-        ? hosting.supervisor.publish({ projectId, digest, expectedCurrentDigest })
+        ? hosting.supervisor.publish({ projectId, digest, expectedCurrentDigest, direct })
         : hosting.supervisor.rollback({ projectId, toDigest: digest, expectedCurrentDigest });
     const raced = await raceRollout(hosting, projectId, operation, deps.onInternalError);
     if (!raced.done) return json(202, { rolloutId: raced.rolloutId, state: raced.state });
@@ -973,11 +987,13 @@ export function createManagementApp(deps: ManagementDeps) {
       async ({ request, params }) => {
         authorizeProject(request, params.id);
         requireEnabled();
-        const body = await readJsonObject(request, ["digest", "expectedCurrentDigest"]);
+        const body = await readJsonObject(request, ["digest", "expectedCurrentDigest", "direct"]);
         const digest = digestField(body, "digest");
         const expectedCurrentDigest = expectedField(body);
+        const direct = optionalFlag(body, "direct");
+        // Project-scoped lookup first: an artifact this project did not upload is a 404 with or without `direct`.
         await requireArtifact(params.id, digest);
-        return changeRelease("publish", params.id, digest, expectedCurrentDigest);
+        return changeRelease("publish", params.id, digest, expectedCurrentDigest, direct);
       },
       { parse: "none" },
     )
@@ -1025,6 +1041,7 @@ export function createManagementApp(deps: ManagementDeps) {
             action: entry.action,
             at: iso(entry.at),
             previousDigest: entry.previousDigest,
+            source: entry.source,
           })),
         });
       },

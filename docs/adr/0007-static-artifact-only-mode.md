@@ -18,6 +18,16 @@ Mode activation is explicit opt-in configuration. Disabling it stops accepting n
 
 M0 remains the gate for BoxLite, microVM runtime, source builds, and dynamic hosting. Nothing in this mode weakens M0 security rules: no host execution, no weaker isolation, no Docker socket, no privileged mode.
 
+## Amendment: direct publish (owner decision)
+The owner decided that publishing straight to production, with no preview, must be possible for both static and dynamic artifacts. This relaxes one rule of this ADR, "Preview is served from digest X; publishing digest X serves identical bytes" in the validation list and the implicit "publish only previewed digests", and nothing else.
+
+- **Default unchanged.** Preview, the owner's approval, then publish remains the normal, documented flow, and without the flag a digest with no live preview that was never published is still `409 digest_not_publishable`.
+- **Opt-in, per call.** `publish` takes `direct: true` (REST body, SDK `publish(..., { direct: true })`, MCP `publish` input `direct`). The agent guide and the tool description say to use it only when the owner or customer explicitly asked to go straight to production, or for an operator hotfix; they say never to use it to save a step.
+- **Only the preview requirement is skipped.** The artifact must be one this project uploaded (the store lookup is project-scoped: unknown or foreign digest is `404 artifact_not_found`), the same authorization applies, `expectedCurrentDigest` is still enforced and retention of an already published digest is unchanged. A dynamic artifact still goes through environment completeness and the health-gated rollout, so a failed gate leaves the pointer and the live release untouched. The release and the bytes served are still exactly the stored digest; nothing is rebuilt.
+- **Auditable.** `release_history` gets a `source` column (`preview` or `direct`, migration `0016_release_source`, append-only; every earlier row is `preview`). A publish is `direct` only when the preview requirement was actually skipped. `GET .../releases`, the SDK and the `get_releases` tool expose it.
+- **Rollback unchanged.** It only targets digests already in the history, however they went live.
+- **Cost accepted.** A direct publish puts content in front of the public that no one reviewed in a preview. That is the owner's call and is why the flag is explicit and recorded. It does not change the statement that customer exposure remains unapproved until the owner approves it separately.
+
 ## Risks
 - Scope drift: static-only evidence could be mistaken for M0 or #8 success. This ADR and the roadmap label it as a narrowed deliverable.
 - Artifact content is untrusted even without execution. Path traversal, links, special files, and oversized archives must be rejected before serving.

@@ -25,6 +25,13 @@ export type ReleaseStoreOptions = {
 
 export type ReleaseAction = "publish" | "rollback";
 
+/**
+ * How a history entry got past the "publish only previewed digests" rule: `preview` is the normal path (the digest
+ * was previewed, or it is a rollback or a republish of an already published digest); `direct` means the caller asked
+ * to publish straight to production and the preview requirement was actually skipped (ADR 0007, amendment).
+ */
+export type ReleaseSource = "preview" | "direct";
+
 export type CurrentRelease = {
   readonly projectId: string;
   readonly digest: string;
@@ -42,6 +49,7 @@ export type ReleaseHistoryEntry = {
   readonly at: number;
   /** The digest that was live immediately before this entry; null for a project's first publish. */
   readonly previousDigest: string | null;
+  readonly source: ReleaseSource;
 };
 
 export type ReleaseChangeInput = {
@@ -53,6 +61,12 @@ export type ReleaseChangeInput = {
 export type PublishInput = ReleaseChangeInput & {
   /** SHA-256 (64 lowercase hex) of the artifact to make live. */
   readonly digest: string;
+  /**
+   * Opt-in: publish a digest that has no live preview. Only the preview requirement is relaxed: the project, the
+   * expected-current check and retention of an already published digest apply as always. The caller must have
+   * verified that the artifact belongs to this project.
+   */
+  readonly direct?: boolean;
 };
 
 export type RollbackInput = ReleaseChangeInput & {
@@ -63,7 +77,7 @@ export type ReleaseChangeError =
   | { readonly code: "project_not_found"; readonly projectId: string }
   /** `current` is the digest that is live now (null when nothing is published). */
   | { readonly code: "stale_current"; readonly current: string | null }
-  /** The digest is not referenced by a non-deleted preview of this project nor previously published. */
+  /** The digest is not referenced by a non-deleted preview of this project nor previously published (and `direct` was not set). */
   | { readonly code: "digest_not_publishable"; readonly digest: string }
   /** The digest was never published for this project, so it cannot be rolled back to. */
   | { readonly code: "digest_not_published"; readonly digest: string }
@@ -96,6 +110,11 @@ function assertDigest(digest: unknown, name: string): asserts digest is string {
 
 function assertExpected(expected: unknown): asserts expected is string | null {
   if (expected !== null) assertDigest(expected, "expectedCurrentDigest");
+}
+
+function assertDirect(direct: unknown): boolean {
+  if (direct !== undefined && typeof direct !== "boolean") throw new RangeError("direct must be a boolean");
+  return direct === true;
 }
 
 /** Thrown inside a transaction to roll it back after a dry run. */
@@ -166,12 +185,14 @@ export class ReleaseStore {
    * current, succeeds with `changed: false` and writes nothing, even when
    * `expectedCurrentDigest` is stale, so a retried publish whose first attempt landed succeeds.
    * Otherwise a mismatching `expectedCurrentDigest` returns `stale_current` and writes nothing.
+   * With `direct: true` a digest that has no preview and was never published is accepted too and the history entry
+   * is recorded with `source: "direct"`; everything else (staleness, retention) is checked exactly the same.
    */
   publish(input: PublishInput): ReleaseChangeResult {
     assertProjectId(input.projectId);
     assertDigest(input.digest, "digest");
     assertExpected(input.expectedCurrentDigest);
-    return this.#move("publish", input.projectId, input.digest, input.expectedCurrentDigest);
+    return this.#move("publish", input.projectId, input.digest, input.expectedCurrentDigest, assertDirect(input.direct));
   }
 
   /**
@@ -184,7 +205,7 @@ export class ReleaseStore {
     assertProjectId(input.projectId);
     assertDigest(input.toDigest, "toDigest");
     assertExpected(input.expectedCurrentDigest);
-    return this.#move("rollback", input.projectId, input.toDigest, input.expectedCurrentDigest);
+    return this.#move("rollback", input.projectId, input.toDigest, input.expectedCurrentDigest, false);
   }
 
   /**
@@ -196,7 +217,7 @@ export class ReleaseStore {
     assertProjectId(input.projectId);
     assertDigest(input.digest, "digest");
     assertExpected(input.expectedCurrentDigest);
-    return this.#moveIn(tx, "publish", input.projectId, input.digest, input.expectedCurrentDigest);
+    return this.#moveIn(tx, "publish", input.projectId, input.digest, input.expectedCurrentDigest, assertDirect(input.direct));
   }
 
   /** Like `rollback`, inside the caller's transaction (see `publishIn`). */
@@ -204,7 +225,7 @@ export class ReleaseStore {
     assertProjectId(input.projectId);
     assertDigest(input.toDigest, "toDigest");
     assertExpected(input.expectedCurrentDigest);
-    return this.#moveIn(tx, "rollback", input.projectId, input.toDigest, input.expectedCurrentDigest);
+    return this.#moveIn(tx, "rollback", input.projectId, input.toDigest, input.expectedCurrentDigest, false);
   }
 
   /**
@@ -212,15 +233,16 @@ export class ReleaseStore {
    * transaction that is rolled back). The hosting supervisor uses it to refuse an impossible rollout before it
    * starts a VM; the real move still re-checks everything inside its own transaction.
    */
-  dryRun(action: ReleaseAction, input: ReleaseChangeInput & { readonly digest: string }): ReleaseChangeResult {
+  dryRun(action: ReleaseAction, input: ReleaseChangeInput & { readonly digest: string; readonly direct?: boolean }): ReleaseChangeResult {
     assertProjectId(input.projectId);
     assertDigest(input.digest, "digest");
     assertExpected(input.expectedCurrentDigest);
+    const direct = action === "publish" && assertDirect(input.direct);
     let result: ReleaseChangeResult | undefined;
     try {
       this.#db.transaction(
         (tx) => {
-          result = this.#moveIn(tx, action, input.projectId, input.digest, input.expectedCurrentDigest);
+          result = this.#moveIn(tx, action, input.projectId, input.digest, input.expectedCurrentDigest, direct);
           throw new DryRunRollback();
         },
         { behavior: "immediate" },
@@ -236,8 +258,9 @@ export class ReleaseStore {
     projectId: string,
     digest: string,
     expected: string | null,
+    direct: boolean,
   ): ReleaseChangeResult {
-    return this.#db.transaction((tx) => this.#moveIn(tx, action, projectId, digest, expected), { behavior: "immediate" });
+    return this.#db.transaction((tx) => this.#moveIn(tx, action, projectId, digest, expected, direct), { behavior: "immediate" });
   }
 
   #moveIn(
@@ -246,8 +269,9 @@ export class ReleaseStore {
     projectId: string,
     digest: string,
     expected: string | null,
+    direct: boolean,
   ): ReleaseChangeResult {
-
+        let source: ReleaseSource = "preview";
         const project = tx.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get();
         if (!project) return { ok: false, error: { code: "project_not_found", projectId } };
 
@@ -291,7 +315,10 @@ export class ReleaseStore {
               )
               .limit(1)
               .get() !== undefined;
-          if (!previewed) return { ok: false, error: { code: "digest_not_publishable", digest } };
+          if (!previewed) {
+            if (!direct) return { ok: false, error: { code: "digest_not_publishable", digest } };
+            source = "direct";
+          }
         }
 
         const at = this.#now();
@@ -303,7 +330,7 @@ export class ReleaseStore {
         const seq = (last?.seq ?? 0) + 1;
         // The pointer is moved by a trigger in the same statement; the store never writes it.
         tx.insert(releaseHistory)
-          .values({ projectId, seq, digest, action, at, previousDigest: current })
+          .values({ projectId, seq, digest, action, at, previousDigest: current, source })
           .run();
         const moved = tx
           .select()

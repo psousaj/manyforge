@@ -441,6 +441,7 @@ describe("authentication and authorization", () => {
       ["POST", "previews", { digest: artifactA.digest, ttlSeconds: 60 }],
       ["DELETE", `previews/${p.previewId}`],
       ["POST", "publish", { digest: artifactA.digest, expectedCurrentDigest: null }],
+      ["POST", "publish", { digest: artifactA.digest, expectedCurrentDigest: null, direct: true }],
       ["POST", "rollback", { toDigest: artifactA.digest, expectedCurrentDigest: null }],
       ["POST", "sources"],
     ];
@@ -462,6 +463,10 @@ describe("authentication and authorization", () => {
     expect(
       (await api(env.server, `/v1/projects/${a.id}/publish`, a.token, "POST", { digest: encoded.digest, expectedCurrentDigest: null })).status,
     ).toBe(404);
+    expect(
+      (await api(env.server, `/v1/projects/${a.id}/publish`, a.token, "POST", { digest: encoded.digest, expectedCurrentDigest: null, direct: true })).status,
+    ).toBe(404);
+    expect((await api(env.server, `/v1/projects/${a.id}/releases`, a.token)).json.current).toBeNull();
     // Malformed ids are the same 404.
     expect((await api(env.server, `/v1/projects/${"x".repeat(80)}/releases`, b.token)).status).toBe(404);
   });
@@ -777,6 +782,64 @@ describe("previews, publish and rollback errors", () => {
     expect(unknown.status).toBe(404);
     expect(unknown.json.error.code).toBe("artifact_not_found");
     expect((await api(env.server, `/v1/projects/${project.id}/releases`, project.token)).json.current).toBeNull();
+  });
+
+  test("direct: true publishes a digest that was never previewed, serves it, and marks the history entry", async () => {
+    const reply = await post("publish", { digest: digestA, expectedCurrentDigest: null, direct: true });
+    expect(reply.status).toBe(200);
+    expect(reply.json).toMatchObject({ digest: digestA, seq: 1, changed: true });
+    const listing = await api(env.server, `/v1/projects/${project.id}/releases`, project.token);
+    expect(listing.json.current.digest).toBe(digestA);
+    expect(listing.json.history[0]).toMatchObject({ seq: 1, digest: digestA, action: "publish", source: "direct" });
+    expect((await call(env.server, siteHost(project.id), "/")).text).toBe(SITE_V1["index.html"] as string);
+    // A normal (previewed) publish afterwards is marked as such, and a rollback to the direct one is allowed.
+    await preview(project.id, project.token, digestB);
+    expect((await post("publish", { digest: digestB, expectedCurrentDigest: digestA })).status).toBe(200);
+    expect((await post("rollback", { toDigest: digestA, expectedCurrentDigest: digestB })).status).toBe(200);
+    const history = (await api(env.server, `/v1/projects/${project.id}/releases`, project.token)).json.history;
+    expect(history.map((h: any) => [h.action, h.source])).toEqual([["rollback", "preview"], ["publish", "preview"], ["publish", "direct"]]);
+  });
+
+  test("direct: false and an omitted flag keep the default: a never previewed digest is 409 digest_not_publishable", async () => {
+    for (const body of [{ digest: digestA, expectedCurrentDigest: null, direct: false }, { digest: digestA, expectedCurrentDigest: null }]) {
+      const reply = await post("publish", body);
+      expect(reply.status).toBe(409);
+      expect(reply.json.error.code).toBe("digest_not_publishable");
+    }
+    expect((await api(env.server, `/v1/projects/${project.id}/releases`, project.token)).json.current).toBeNull();
+  });
+
+  test("direct must be a boolean", async () => {
+    for (const direct of ["true", 1, null, {}]) {
+      const reply = await post("publish", { digest: digestA, expectedCurrentDigest: null, direct });
+      expect(reply.status).toBe(400);
+      expect(reply.json.error.code).toBe("invalid_request");
+    }
+    // direct belongs to publish only: rollback keeps refusing unknown fields.
+    expect((await post("rollback", { toDigest: digestA, expectedCurrentDigest: null, direct: true })).status).toBe(400);
+  });
+
+  test("direct does not widen anything else: unknown digest 404, stale expectation 409, a foreign project's artifact 404", async () => {
+    const unknown = await post("publish", { digest: "1".repeat(64), expectedCurrentDigest: null, direct: true });
+    expect(unknown.status).toBe(404);
+    expect(unknown.json.error.code).toBe("artifact_not_found");
+    const stale = await post("publish", { digest: digestA, expectedCurrentDigest: digestB, direct: true });
+    expect(stale.status).toBe(409);
+    expect(stale.json.error.code).toBe("stale_current");
+    const other = await createProject(env);
+    const foreign = await upload(other.id, other.token, { "index.html": "<h1>theirs</h1>" });
+    const theirs = await post("publish", { digest: foreign.digest, expectedCurrentDigest: null, direct: true });
+    expect(theirs.status).toBe(404);
+    expect(theirs.json.error.code).toBe("artifact_not_found");
+    expect((await api(env.server, `/v1/projects/${project.id}/releases`, project.token)).json.current).toBeNull();
+    expect((await api(env.server, `/v1/projects/${other.id}/releases`, other.token)).json.current).toBeNull();
+  });
+
+  test("an admin token may publish directly; a missing token is 401", async () => {
+    const admin = await api(env.server, `/v1/projects/${project.id}/publish`, env.adminToken, "POST", { digest: digestA, expectedCurrentDigest: null, direct: true });
+    expect(admin.status).toBe(200);
+    const anonymous = await call(env.server, MGMT, `/v1/projects/${project.id}/publish`, { method: "POST", body: JSON.stringify({ digest: digestB, expectedCurrentDigest: digestA, direct: true }), headers: { "content-type": "application/json" } });
+    expect(anonymous.status).toBe(401);
   });
 
   test("expectedCurrentDigest is required and enforced", async () => {

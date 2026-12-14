@@ -375,7 +375,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "get_releases",
       title: "Get releases",
       description:
-        "Read-only. Show the currently published release of a project (current: digest, sequence number and time, or null when nothing is live) and its release history, newest first (publish and rollback entries with their digests). Use current.digest as expected_current_digest for publish and rollback, and pick rollback targets from the history.",
+        "Read-only. Show the currently published release of a project (current: digest, sequence number and time, or null when nothing is live) and its release history, newest first (publish and rollback entries with their digests; source is \"direct\" for a publish that skipped the preview). Use current.digest as expected_current_digest for publish and rollback, and pick rollback targets from the history.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         limit: z.number().int().min(1).max(500).optional().describe("History entries to return (default 50)"),
@@ -392,6 +392,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
             action: z.enum(["publish", "rollback"]),
             at: timestamp,
             previousDigest: DIGEST.nullable(),
+            source: z.enum(["preview", "direct"]).describe("direct = published without a preview (the preview requirement was skipped on request)"),
           }),
         ),
       },
@@ -408,17 +409,21 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "publish",
       title: "Publish release",
       description:
-        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (see get_releases; null for the first publish); a mismatch fails with 409 stale_current (details.current is the live digest) instead of overwriting a newer release. A digest with no live preview in this project that was never published fails with 409 digest_not_publishable: create_preview first. Publishing the digest that is already live succeeds with changed: false. DYNAMIC APPS: the new release is started beside the live one with the production environment and must pass its health check before it takes over; the old one keeps serving until then and is never touched by a failure. The call waits up to 45 s. A finished rollout returns the release plus rolloutId; still running returns pending: true with rolloutId (follow it with get_rollout). Failures: 409 health_check_failed (details.rolloutId; the live release is unchanged: read get_logs and get_rollout, fix the app, upload and publish again), 409 env_incomplete (details.missing: set those variables with update_env in the production scope first), 409 rollout_in_progress (another rollout of the project is running: wait, then retry), 503 runtime_capacity (no room for another instance: retry later), 503 runtime_unavailable.",
+        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (see get_releases; null for the first publish); a mismatch fails with 409 stale_current (details.current is the live digest) instead of overwriting a newer release. A digest with no live preview in this project that was never published fails with 409 digest_not_publishable: create_preview first. DIRECT: direct: true skips ONLY that preview requirement, so any artifact this project uploaded can go straight to production with no preview and no approval step. The normal flow is preview, owner approval, publish: set direct only when the owner or customer explicitly asked to go straight to production, or for an operator hotfix; never to save a step. Everything else still applies to a direct publish (expected_current_digest, the health gate and environment checks below, 404 artifact_not_found for a digest this project did not upload), and release history marks it source: \"direct\". Publishing the digest that is already live succeeds with changed: false. DYNAMIC APPS: the new release is started beside the live one with the production environment and must pass its health check before it takes over; the old one keeps serving until then and is never touched by a failure. The call waits up to 45 s. A finished rollout returns the release plus rolloutId; still running returns pending: true with rolloutId (follow it with get_rollout). Failures: 409 health_check_failed (details.rolloutId; the live release is unchanged: read get_logs and get_rollout, fix the app, upload and publish again), 409 env_incomplete (details.missing: set those variables with update_env in the production scope first), 409 rollout_in_progress (another rollout of the project is running: wait, then retry), 503 runtime_capacity (no room for another instance: retry later), 503 runtime_unavailable.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         digest: DIGEST,
         expected_current_digest: DIGEST.nullable().describe("Digest live right now (see get_releases), or null if nothing is published yet"),
+        direct: z
+          .boolean()
+          .optional()
+          .describe("Skip the preview requirement and publish straight to production. Only when the owner or customer explicitly asked for it, or for an operator hotfix. Default false: preview and approval first."),
       }),
       outputSchema: releaseChange,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-      run: async ({ project_id, digest, expected_current_digest }) => ({
+      run: async ({ project_id, digest, expected_current_digest, direct }) => ({
         projectId: project_id,
-        ...(await client.publish(project_id, digest, expected_current_digest)),
+        ...(await client.publish(project_id, digest, expected_current_digest, direct === true ? { direct: true } : undefined)),
       }),
     }),
     defineTool({

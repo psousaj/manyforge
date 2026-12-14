@@ -173,6 +173,21 @@ describe("dynamic hosting through the SDK", () => {
     expect(counted.requests).toEqual([]); // nothing was sent
   });
 
+  test("a direct publish of a dynamic artifact is still health-gated: a failed gate leaves production unmoved", async () => {
+    const v1 = await upload("v1"); // never previewed
+    const first = (await agent.publish(projectId, v1, null, { direct: true })) as ReleaseChange;
+    expect(first).toMatchObject({ digest: v1, changed: true, seq: 1 });
+    expect(first.rolloutId).toMatch(/^rol_/);
+    expect((await agent.listReleases(projectId)).history[0]).toMatchObject({ seq: 1, source: "direct" });
+
+    const v2 = await upload("v2");
+    env.hosting.world.onServed = (id) => env.hosting.world.setHealth(id, 500);
+    const error = (await agent.publish(projectId, v2, v1, { direct: true }).catch((e: unknown) => e)) as ManyForgeApiError;
+    expect([error.status, error.code]).toEqual([409, "health_check_failed"]);
+    expect((await agent.listReleases(projectId)).current?.digest).toBe(v1);
+    expect((await agent.getRuntime(projectId)).production).toMatchObject({ digest: v1, state: "ready" });
+  });
+
   test("responses are parsed strictly: a malformed answer is invalid_response, never passed on", async () => {
     const digest = await upload("v1");
     await agent.createPreview(projectId, digest, 3600);

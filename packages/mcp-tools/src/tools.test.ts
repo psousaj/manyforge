@@ -44,6 +44,51 @@ async function connect(surface: "local" | "remote", extra: readonly ToolDefiniti
   return { agent, names, use, client };
 }
 
+describe("publish direct", () => {
+  test.each(["local", "remote"] as const)("the input schema has an optional boolean direct and the description states when to use it (%s)", async (surface) => {
+    const { agent } = await connect(surface);
+    const publish = (await agent.listTools()).tools.find((t) => t.name === "publish")!;
+    const schema = publish.inputSchema as { properties: Record<string, { type?: string }>; required?: string[]; additionalProperties?: boolean };
+    expect(schema.properties.direct?.type).toBe("boolean");
+    expect(schema.required).toEqual(expect.not.arrayContaining(["direct"]));
+    expect(schema.required).toEqual(expect.arrayContaining(["project_id", "digest", "expected_current_digest"]));
+    expect(schema.additionalProperties).toBe(false);
+    expect(publish.description).toMatch(/direct/);
+    expect(publish.description).toMatch(/explicitly asked/i);
+    expect(publish.description).toMatch(/hotfix/i);
+    expect(publish.description).toMatch(/health/i);
+  });
+
+  test.each(["local", "remote"] as const)("direct: true publishes a never previewed digest and get_releases reports its source (%s)", async (surface) => {
+    const { client, use } = await connect(surface);
+    const project = await client.createProject();
+    tree = await makeTree({ "index.html": "<h1>hi</h1>" });
+    const uploaded = await client.uploadArtifactFromDirectory(project.id, tree.dist);
+
+    const refused = await use("publish", { project_id: project.id, digest: uploaded.digest, expected_current_digest: null });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]?.text).toContain("digest_not_publishable");
+
+    const published = await use("publish", { project_id: project.id, digest: uploaded.digest, expected_current_digest: null, direct: true });
+    expect(published.isError).toBeUndefined();
+    expect(published.structuredContent).toMatchObject({ projectId: project.id, digest: uploaded.digest, seq: 1, changed: true });
+    const releases = (await use("get_releases", { project_id: project.id })).structuredContent;
+    expect(releases.history).toEqual([expect.objectContaining({ seq: 1, action: "publish", source: "direct" })]);
+  });
+
+  test("direct must be a boolean and an unknown digest stays a 404", async () => {
+    const { client, use } = await connect("remote");
+    const project = await client.createProject();
+    const before = (await use("get_releases", { project_id: project.id })).structuredContent.history.length;
+    const bad = await use("publish", { project_id: project.id, digest: "a".repeat(64), expected_current_digest: null, direct: "yes" });
+    expect(bad.isError).toBe(true);
+    const unknown = await use("publish", { project_id: project.id, digest: "a".repeat(64), expected_current_digest: null, direct: true });
+    expect(unknown.isError).toBe(true);
+    expect(JSON.stringify(unknown.structuredContent ?? unknown.content)).toContain("artifact_not_found");
+    expect((await use("get_releases", { project_id: project.id })).structuredContent.history.length).toBe(before);
+  });
+});
+
 describe("create_preview", () => {
   test.each(["local", "remote"] as const)("previews an already uploaded digest on the %s surface", async (surface) => {
     const { client, use } = await connect(surface);

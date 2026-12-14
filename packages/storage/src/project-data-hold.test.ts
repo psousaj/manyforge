@@ -103,6 +103,7 @@ describe("migration order", () => {
       "0013_runtime_rollouts",
       "0014_project_runtime",
       "0015_project_domains",
+      "0016_release_source",
     ]);
   });
 

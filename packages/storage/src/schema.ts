@@ -101,6 +101,7 @@ export const preparationJobs = sqliteTable("preparation_jobs", {
 });
 
 export const RELEASE_ACTIONS = ["publish", "rollback"] as const;
+export const RELEASE_SOURCES = ["preview", "direct"] as const;
 
 /** Append-only per-project release log; (project_id, seq) is the order. Times are epoch milliseconds. */
 export const releaseHistory = sqliteTable(
@@ -114,6 +115,8 @@ export const releaseHistory = sqliteTable(
     action: text("action", { enum: RELEASE_ACTIONS }).notNull(),
     at: integer("at").notNull(),
     previousDigest: text("previous_digest"),
+    /** `direct` = published without the preview requirement (migration 0016); every older row is `preview`. */
+    source: text("source", { enum: RELEASE_SOURCES }).notNull().default("preview"),
   },
   (t) => [primaryKey({ columns: [t.projectId, t.seq] })],
 );
