@@ -50,9 +50,17 @@ export class DnsTxtVerifier implements TxtVerifier {
       this.#resolveTxt = options.resolveTxt;
       return;
     }
-    const resolver = new Resolver({ timeout: options.timeoutMs ?? TXT_TIMEOUT_MS, tries: options.tries ?? TXT_TRIES });
-    resolver.setServers([...(options.servers ?? PUBLIC_RESOLVERS)]);
-    this.#resolveTxt = (name) => resolver.resolveTxt(name);
+    // A fresh resolver per lookup: a long-lived one keeps the answer cache of its channel, and a "no such record"
+    // answer seen before the customer published the TXT would then be reused for up to the zone's negative TTL
+    // (30 minutes on Cloudflare zones), so the proof would stay invisible long after it exists.
+    const timeout = options.timeoutMs ?? TXT_TIMEOUT_MS;
+    const tries = options.tries ?? TXT_TRIES;
+    const servers = [...(options.servers ?? PUBLIC_RESOLVERS)];
+    this.#resolveTxt = (name) => {
+      const resolver = new Resolver({ timeout, tries });
+      resolver.setServers(servers);
+      return resolver.resolveTxt(name);
+    };
   }
 
   async check(hostname: string, token: string): Promise<TxtOutcome> {
