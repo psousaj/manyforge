@@ -67,6 +67,7 @@
       "name": "@manyforge/gateway",
       "dependencies": {
         "@manyforge/artifacts": "workspace:*",
+        "@manyforge/auth-service": "workspace:*",
         "@manyforge/storage": "workspace:*",
       },
     },

@@ -131,9 +131,14 @@ export const productionPointers = sqliteTable("production_pointers", {
   updatedAt: integer("updated_at").notNull(),
 });
 
-/** Preview id -> stored artifact. Only the SHA-256 of the opaque id is stored. Times are epoch milliseconds. */
+/**
+ * Preview id -> stored artifact. Only the SHA-256 of the opaque id is stored. Times are epoch milliseconds.
+ * `id` is the stable row identity (migration 0017): `id_hash` is no longer unique so a deleted or expired
+ * slug (whose id is the slug) can be reused by a later preview. At most one live row holds a given `id_hash`.
+ */
 export const previews = sqliteTable("previews", {
-  idHash: text("id_hash").primaryKey(),
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  idHash: text("id_hash").notNull(),
   projectId: text("project_id")
     .notNull()
     .references(() => projects.id, { onDelete: "restrict" }),
@@ -141,6 +146,19 @@ export const previews = sqliteTable("previews", {
   createdAt: integer("created_at").notNull(),
   expiresAt: integer("expires_at").notNull(),
   deletedAt: integer("deleted_at"),
+  /** The agent-chosen slug (migration 0017), which is the preview id when set; NULL for generated ids. */
+  slug: text("slug"),
+});
+
+/** A short `?k=` access code of a preview (migration 0017); only SHA-256 is stored. Times are epoch milliseconds. */
+export const previewAccessCodes = sqliteTable("preview_access_codes", {
+  codeHash: text("code_hash").primaryKey(),
+  previewId: integer("preview_id")
+    .notNull()
+    .references(() => previews.id, { onDelete: "restrict" }),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  revokedAt: integer("revoked_at"),
 });
 
 export const ARTIFACT_RUNTIME_KINDS = ["astro-ssr", "elysia"] as const;

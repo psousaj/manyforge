@@ -46,6 +46,18 @@ export const DEFAULT_ROLLOUT_TIMEOUT_MS = 60_000;
 
 export type RequestOptions = { readonly signal?: AbortSignal };
 
+/** Options for `createPreview`: an optional readable slug becomes the preview id (the server validates it). */
+export type CreatePreviewOptions = RequestOptions & {
+  /**
+   * A readable name for the preview host, for example `loja-do-ze`: lowercase letters, digits and hyphens
+   * (1 to 40, no leading/trailing hyphen, no `--`). Platform names (`www`, `api`, `app`, `admin`, `forge`,
+   * `mail`, `docs`, `static`, `cdn`, anything starting with `prj`) are reserved, and a value that looks like a
+   * generated id (exactly 12 `[a-z0-9]`) is refused. The server enforces all of this: `422 preview_slug_invalid`,
+   * `422 preview_slug_reserved`, `409 preview_slug_taken`.
+   */
+  readonly slug?: string;
+};
+
 export type CreatedProject = { id: string; token: string; createdAt: string; siteUrl: string | null };
 /** What the server understood of a dynamic artifact's `.manyforge/runtime.json` (ADR 0012). */
 export type ArtifactRuntimeSummary = {
@@ -274,7 +286,11 @@ export type ArtifactManifestInput = { readonly version: 1; readonly entries: rea
 export type ArtifactFiles = Readonly<Record<string, string | Uint8Array>> | ArtifactFileSource;
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const PREVIEW_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** A preview id in a `target` string: a legacy 32-hex id, a 12-char short id or a slug. */
+const PREVIEW_ID_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+const PREVIEW_ID = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+const isPreviewId = (value: unknown): value is string =>
+  typeof value === "string" && value.length <= 40 && PREVIEW_ID.test(value) && !value.includes("--");
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const OAUTH_CLIENT_ID = /^[\x21-\x7e]{1,256}$/;
 const REGISTERED_CLIENT_ID = /^mfc_[A-Za-z0-9_-]{22}$/;
@@ -836,27 +852,43 @@ export function createClient(options: ClientOptions) {
     },
 
     /** The returned `accessUrl` is a credential until `expiresAt`; `previewId` is only returned here. */
-    async createPreview(projectId: string, digest: string, ttlSeconds: number, opts?: RequestOptions): Promise<CreatedPreview> {
+    async createPreview(projectId: string, digest: string, ttlSeconds: number, opts?: CreatePreviewOptions): Promise<CreatedPreview> {
       const segment = projectSegment(projectId);
       digestArg(digest, "digest");
       if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > MAX_TTL_SECONDS) {
         invalidArgument(`ttlSeconds must be an integer from 1 to ${MAX_TTL_SECONDS}`);
       }
-      const o = rec((await json("POST", `/v1/projects/${segment}/previews`, { digest, ttlSeconds }, opts)).json, "preview");
+      const slug = opts?.slug;
+      if (slug !== undefined) {
+        if (typeof slug !== "string" || slug.length > 40 || !PREVIEW_ID_LABEL.test(slug) || slug.includes("--")) {
+          invalidArgument("slug must be 1 to 40 lowercase letters, digits and hyphens, with no leading or trailing hyphen and no --");
+        }
+      }
+      const o = rec(
+        (await json("POST", `/v1/projects/${segment}/previews`, { digest, ttlSeconds, ...(slug !== undefined ? { slug } : {}) }, opts)).json,
+        "preview",
+      );
       return createdPreview(o);
+    },
+
+    /** Destructive to the preview's access: invalidates every short access code of the preview. Idempotent. */
+    async revokePreviewAccess(projectId: string, previewId: string, opts?: RequestOptions): Promise<void> {
+      const segment = projectSegment(projectId);
+      if (!isPreviewId(previewId)) invalidArgument("previewId is malformed");
+      await json("POST", `/v1/projects/${segment}/previews/${encodeURIComponent(previewId)}/revoke-access`, undefined, opts);
     },
 
     /** One preview of the project and the state of the instance serving it. The access URL is minted fresh and is a credential until `expiresAt`. */
     async getPreview(projectId: string, previewId: string, opts?: RequestOptions): Promise<CreatedPreview> {
       const segment = projectSegment(projectId);
-      if (typeof previewId !== "string" || !PREVIEW_ID.test(previewId)) invalidArgument("previewId is malformed");
+      if (!isPreviewId(previewId)) invalidArgument("previewId is malformed");
       return createdPreview(rec((await json("GET", `/v1/projects/${segment}/previews/${encodeURIComponent(previewId)}`, undefined, opts)).json, "preview"));
     },
 
     /** Brings back a paused or failed preview with a fresh instance. `instance.state` is `starting` until it is ready (poll `getPreview`). */
     async restartPreview(projectId: string, previewId: string, opts?: RequestOptions): Promise<PreviewRestart> {
       const segment = projectSegment(projectId);
-      if (typeof previewId !== "string" || !PREVIEW_ID.test(previewId)) invalidArgument("previewId is malformed");
+      if (!isPreviewId(previewId)) invalidArgument("previewId is malformed");
       const o = rec((await json("POST", `/v1/projects/${segment}/previews/${encodeURIComponent(previewId)}/restart`, undefined, opts)).json, "preview");
       return { previewId: str(o, "previewId"), instance: instanceState(o) };
     },
@@ -882,8 +914,12 @@ export function createClient(options: ClientOptions) {
       const segment = projectSegment(projectId);
       const query = new URLSearchParams();
       if (request.target !== undefined) {
-        if (typeof request.target !== "string" || !/^(production|preview:[0-9a-f]{32})$/.test(request.target)) invalidArgument("target must be production or preview:<preview id>");
-        query.set("target", request.target);
+        const target = request.target;
+        const id = typeof target === "string" && target.startsWith("preview:") ? target.slice("preview:".length) : undefined;
+        if (target !== "production" && !isPreviewId(id)) {
+          invalidArgument("target must be production or preview:<preview id>");
+        }
+        query.set("target", target);
       }
       if (request.tail !== undefined) {
         if (!Number.isSafeInteger(request.tail) || request.tail < 1 || request.tail > 1000) invalidArgument("tail must be an integer from 1 to 1000");

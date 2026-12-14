@@ -20,17 +20,22 @@ const preview = (authority: string) => parsePreviewHost(authority, BASE, "flat")
 const site = (authority: string) => parseSiteHost(authority, BASE);
 
 describe("flat layout: preview hosts", () => {
-  test("pv-<32 lowercase hex>.<base> is the only preview shape", () => {
+  test("pv-<id>.<base> accepts a legacy 32-hex id, a 12-char short id and a slug", () => {
     expect(preview(`${PREVIEW_LABEL}.${BASE}`)).toBe(HEX);
+    expect(preview(`pv-k3m9x2q7ht5w.${BASE}`)).toBe("k3m9x2q7ht5w");
+    expect(preview(`pv-loja-do-ze.${BASE}`)).toBe("loja-do-ze");
     expect(previewHostname(HEX, BASE, "flat")).toBe(`${PREVIEW_LABEL}.${BASE}`);
+    expect(previewHostname("loja-do-ze", BASE, "flat")).toBe(`pv-loja-do-ze.${BASE}`);
     expect(previewHostname(HEX, BASE, "nested")).toBe(`${HEX}.preview.${BASE}`);
     expect(previewHostname(HEX, BASE)).toBe(`${HEX}.preview.${BASE}`);
-    expect(() => previewHostname("NOT-HEX", BASE, "flat")).toThrow(TypeError);
+    expect(() => previewHostname("a--b", BASE, "flat")).toThrow(TypeError);
+    expect(() => previewHostname("-abc", BASE, "flat")).toThrow(TypeError);
   });
 
   test("case is ignored and one port is stripped", () => {
     expect(preview(`${PREVIEW_LABEL.toUpperCase()}.${BASE.toUpperCase()}`)).toBe(HEX);
     expect(preview(`${PREVIEW_LABEL}.${BASE}:8443`)).toBe(HEX);
+    expect(preview(`pv-LOJA-DO-ZE.${BASE}`)).toBe("loja-do-ze");
   });
 
   test("everything else is undefined", () => {
@@ -39,13 +44,11 @@ describe("flat layout: preview hosts", () => {
       MGMT, // the management label
       `${HEX}.${BASE}`, // missing prefix
       `${HEX}.preview.${BASE}`, // the nested shape is not a flat preview
-      `pv-${HEX.slice(1)}.${BASE}`, // 31 hex
-      `pv-${HEX}0.${BASE}`, // 33 hex
-      `pv-${"g".repeat(32)}.${BASE}`, // not hex
-      `pv-${HEX.toUpperCase()}x.${BASE}`,
-      `pv-.${BASE}`,
-      `pv-${HEX}-x.${BASE}`,
-      `PV_${HEX}.${BASE}`,
+      `pv-.${BASE}`, // empty id
+      `pv--x.${BASE}`, // leading hyphen
+      `pv-a--b.${BASE}`, // double hyphen
+      `pv-${"a".repeat(41)}.${BASE}`, // longer than a slug
+      `PV_${HEX}.${BASE}`, // underscore prefix
       `x.${PREVIEW_LABEL}.${BASE}`, // extra label
       `${PREVIEW_LABEL}.x.${BASE}`,
       `${PREVIEW_LABEL}.${BASE}.`, // trailing dot

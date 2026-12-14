@@ -26,9 +26,9 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_LISTEN_PORT` | yes | `8080` | If you change it, change the proxy target and the exposed port. |
 | `MANYFORGE_MANAGEMENT_HOST` | **you set** | no | DNS name, no scheme/port. The management API (`/v1/...`) is served only on this host. |
 | `MANYFORGE_HOST_LAYOUT` | no | no | `nested` (default) or `flat`. `flat` puts every host one label under one shared base domain; see [Flat host layout](#flat-host-layout-cloudflare-tunnel--nginx-proxy-manager). |
-| `MANYFORGE_PREVIEW_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Previews are served at `<32 hex>.preview.<this>`. Refused when the layout is `flat`. |
+| `MANYFORGE_PREVIEW_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Previews are served at `<preview id>.preview.<this>` (legacy 32-hex id, 12-character id or slug). Refused when the layout is `flat`. |
 | `MANYFORGE_SITE_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Published sites are served at `prj-<uuid>.<this>`. Refused when the layout is `flat`. |
-| `MANYFORGE_BASE_DOMAIN` | **you set** (flat) | no | Flat layout only (required there, refused otherwise). The one shared base domain: sites `prj-<uuid>.<this>`, previews `pv-<32 hex>.<this>`. |
+| `MANYFORGE_BASE_DOMAIN` | **you set** (flat) | no | Flat layout only (required there, refused otherwise). The one shared base domain: sites `prj-<uuid>.<this>`, previews `pv-<preview id>.<this>` (legacy 32-hex id, 12-character id or slug). |
 | `MANYFORGE_PREVIEW_SECRET` | **you set** | no | At least 32 bytes as hex. Keep it secret and keep it stable (see below). |
 | `MANYFORGE_TRUSTED_PROXIES` | **you set** (behind a proxy) | no | Comma-separated IP literals of the proxies that connect to the container (the Docker network gateway or the tunnel's address). Without it every OAuth rate limit keys on the proxy. |
 | `MANYFORGE_OPERATOR_PASSWORD_HASH` | optional, **marks remote MCP on** | no | argon2id PHC string of the operator password; see [Remote MCP](#remote-mcp-and-the-online-docs). **Mark it "Literal" in Coolify.** |
@@ -248,10 +248,10 @@ MANYFORGE_PREVIEW_SECRET=<openssl rand -hex 32>
 | --- | --- |
 | `forge.<base>` (the management host) | management API (`/v1/...`) |
 | `prj-<uuid>.<base>` | published site (lowercase canonical uuid) |
-| `pv-<32 lowercase hex>.<base>` | preview (token, then host-only cookie) |
+| `pv-<preview id>.<base>` | preview (`?k=` access code or legacy token, then host-only cookie) |
 | anything else, including `<base>` itself | empty `404` |
 
-Routing is by exact pattern only, so a site host is never served as a preview or as management, and the reverse. Startup refuses a management host that is not exactly one label under the base, or whose label starts with `prj-` or `pv-`, or that equals the base. The URLs ManyForge hands out (`siteUrl`, preview `url` and `accessUrl`) use this flat form, e.g. `https://pv-<hex>.<base>/?mf_token=...`.
+Routing is by exact pattern only, so a site host is never served as a preview or as management, and the reverse. Startup refuses a management host that is not exactly one label under the base, or whose label starts with `prj-` or `pv-`, or that equals the base. The URLs ManyForge hands out (`siteUrl`, preview `url` and `accessUrl`) use this flat form, e.g. `https://pv-<preview-id>.<base>/?k=<10-character-code>`.
 
 ### Cloudflare Tunnel
 

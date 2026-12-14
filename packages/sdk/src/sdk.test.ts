@@ -84,13 +84,20 @@ describe("full agent journey from a real dist directory", () => {
     const again = await agent.uploadArtifactFromDirectory(created.id, v1.dist);
     expect(again).toMatchObject({ digest: up1.digest, created: false });
 
-    const preview = await agent.createPreview(created.id, up1.digest, 600);
+    const preview = await agent.createPreview(created.id, up1.digest, 600, { slug: "site-review" });
     expect(preview.digest).toBe(up1.digest);
+    expect(preview.previewId).toBe("site-review");
     const access = new URL(preview.accessUrl);
+    expect(access.searchParams.get("k")).toMatch(/^[a-z0-9]{10}$/);
     const exchange = await call(env.server, access.host, `${access.pathname}${access.search}`);
     const cookie = (exchange.headers.get("set-cookie") as string).split(";")[0] as string;
     const viaPreview = await call(env.server, access.host, "/logo.png", { headers: { cookie } });
     expect(viaPreview.status).toBe(200);
+    await agent.revokePreviewAccess(created.id, preview.previewId);
+    expect((await call(env.server, access.host, access.pathname + access.search)).status).toBe(404);
+    const fresh = await agent.getPreview(created.id, preview.previewId);
+    const renewed = new URL(fresh.accessUrl);
+    expect((await call(env.server, renewed.host, renewed.pathname + renewed.search)).status).toBe(303);
 
     const published = await agent.publish(created.id, up1.digest, null);
     expect(published).toMatchObject({ digest: up1.digest, seq: 1, changed: true, siteUrl: created.siteUrl });

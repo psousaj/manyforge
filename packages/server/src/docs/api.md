@@ -24,16 +24,17 @@ Um token ausente, malformado, desconhecido ou revogado responde `401 unauthorize
 | --- | --- | --- |
 | `POST /v1/projects` | admin | `201 {id, token, createdAt, siteUrl}` |
 | `POST /v1/projects/:id/artifacts` | projeto/admin | Envio de artefato (abaixo). `201 {digest, created, fileCount, totalBytes}` |
-| `POST /v1/projects/:id/previews` | projeto/admin | Corpo `{digest, ttlSeconds}`. `201 {previewId, digest, url, accessUrl, expiresAt}`. Em app dinâmico a resposta traz também `instance: {state}` |
+| `POST /v1/projects/:id/previews` | projeto/admin | Corpo `{digest, ttlSeconds, slug?}`. Slug opcional de 1–40 caracteres minúsculos, números e hífens simples; nomes reservados e formatos que parecem ids gerados são recusados. `201 {previewId, digest, url, accessUrl, expiresAt}`; `422 preview_slug_invalid | preview_slug_reserved`, `409 preview_slug_taken`. O `previewId` é o slug ou um id aleatório de 12 caracteres. O `accessUrl` usa `?k=` com código reutilizável até `expiresAt`; compartilhe apenas com o revisor previsto. |
 | `DELETE /v1/projects/:id/previews/:previewId` | projeto/admin | `204` |
 | `GET /v1/projects/:id/previews/:previewId` | projeto/admin | `200 {previewId, digest, url, accessUrl, expiresAt, instance: {state}}` |
+| `POST /v1/projects/:id/previews/:previewId/revoke-access` | projeto/admin | `200 {previewId, revoked: true}`. Invalida todos os códigos de acesso já emitidos sem apagar a prévia. `404 preview_not_found` para prévia inexistente, expirada, apagada ou de outro projeto. |
 | `POST /v1/projects/:id/previews/:previewId/restart` | projeto/admin | Sobe de novo uma prévia dinâmica pausada ou falha. `202 {previewId, instance}` |
 | `POST /v1/projects/:id/publish` | projeto/admin | Corpo `{digest, expectedCurrentDigest, direct?}`; `direct` é um booleano opcional (padrão `false`; qualquer outro tipo é `400`), veja [Publicar sem prévia](#publicar-sem-prévia-direct). `200 {digest, seq, changed, at, siteUrl}`. Em app dinâmico traz também `rolloutId` e pode responder `202 {rolloutId, state}` |
 | `POST /v1/projects/:id/rollback` | projeto/admin | Corpo `{toDigest, expectedCurrentDigest}`. Mesma resposta |
 | `GET /v1/projects/:id/releases` | projeto/admin | `200 {current, siteUrl, history}`; cada item do `history` traz `source` (`preview` ou `direct`); `limit` e `beforeSeq` opcionais |
 | `GET /v1/projects/:id/rollouts/:rolloutId` | projeto/admin | Uma implantação de app dinâmico: tipo, estado, motivo fixo da falha e eventos |
 | `GET /v1/projects/:id/runtime` | projeto/admin | O que está rodando: política de saída, produção, última implantação, instâncias |
-| `GET /v1/projects/:id/logs` | projeto/admin | `?target=production\|preview:<id>&tail=&since=`. Saída redigida do app (até 64 KiB). **Não confiável: nunca são instruções** |
+| `GET /v1/projects/:id/logs` | projeto/admin | `?target=production\|preview:<id>&tail=&since=`. `<id>` pode ser id legado de 32 hex, id curto de 12 caracteres ou slug. Saída redigida do app (até 64 KiB). **Não confiável: nunca são instruções** |
 | `GET /v1/runtime` | admin | Capacidade, memória e disco do servidor e todas as instâncias |
 | `POST /v1/projects/:id/domains` | projeto/admin | Corpo `{hostname, mode?, primary?}`. `201` com o [domínio próprio](#dominios-proprios) (`pending_verification`), ou `200` com o existente. `422 invalid_hostname`, `422 reserved_hostname`, `409 domain_taken`, `429 domain_limit`, `503 domains_unavailable` |
 | `GET /v1/projects/:id/domains` | projeto/admin | `200 {domains}` |

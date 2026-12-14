@@ -9,7 +9,7 @@
  * - The supervisor is the only thing that starts, stops or routes an instance. This module never touches a sandbox.
  */
 import type { AdmissionRefusal, HostProbe, LogLine, RolloutFailure, Supervisor } from "@manyforge/hosting";
-import type { ProjectRuntimeStore, RolloutRecord, RolloutStore } from "@manyforge/storage";
+import { isPreviewId, type ProjectRuntimeStore, type RolloutRecord, type RolloutStore } from "@manyforge/storage";
 import { ApiError } from "./errors";
 
 /** How long publish, rollback and env apply wait for a rollout before answering `202`. */
@@ -177,13 +177,15 @@ export async function raceRollout(
 
 export type LogTargetParam = { readonly kind: "production" } | { readonly kind: "preview"; readonly previewId: string };
 
-const LOG_TARGET_PREVIEW = /^preview:([0-9a-f]{32})$/;
+const LOG_TARGET_PREVIEW = /^preview:(.+)$/;
 
-/** `target=production` or `target=preview:<32 hex>`. Anything else is a 400. */
+/** `target=production` or `target=preview:<preview id>` (a legacy id, a short id or a slug). Anything else is a 400. */
 export function parseLogTarget(raw: string | null): LogTargetParam {
   if (raw === null || raw === "production") return { kind: "production" };
   const match = LOG_TARGET_PREVIEW.exec(raw);
-  if (match?.[1] === undefined) throw new ApiError(400, "invalid_request", "target must be production or preview:<preview id>");
+  if (match?.[1] === undefined || !isPreviewId(match[1])) {
+    throw new ApiError(400, "invalid_request", "target must be production or preview:<preview id>");
+  }
   return { kind: "preview", previewId: match[1] };
 }
 

@@ -1,11 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Worker } from "node:worker_threads";
+import { Database } from "bun:sqlite";
 import { openStorage, type Storage } from "./database";
 import { DeploymentStore } from "./deployment-store";
+import { MIGRATIONS, migrate } from "./migrations";
 import { hashPreviewId, MAX_PREVIEW_TTL_MS, PreviewStore } from "./preview-store";
 
 const open: Storage[] = [];
+const dirs: string[] = [];
 afterEach(() => {
   for (const s of open.splice(0)) s.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
 const DIGEST = "a".repeat(64);
@@ -26,10 +34,50 @@ function mustCreate(store: PreviewStore, projectId: string, ttlMs = 60_000) {
 }
 
 describe("PreviewStore", () => {
+  test("migration 0017 upgrades a populated 0016 previews table without losing rows, index, or guard triggers", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      migrate(sqlite, MIGRATIONS.slice(0, -1));
+      sqlite.query("INSERT INTO projects (id, created_at) VALUES (?, ?)").run("prj_upgrade", "2026-01-01T00:00:00.000Z");
+      sqlite.query(
+        "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run("1".repeat(64), "prj_upgrade", DIGEST, 1000, 61_000, null);
+      sqlite.query(
+        "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run("2".repeat(64), "prj_upgrade", "b".repeat(64), 2000, 62_000, 3000);
+      const before = sqlite
+        .query<Record<string, unknown>, []>("SELECT id_hash, project_id, digest, created_at, expires_at, deleted_at FROM previews ORDER BY rowid")
+        .all();
+      migrate(sqlite);
+
+      const after = sqlite
+        .query<Record<string, unknown>, []>("SELECT id_hash, project_id, digest, created_at, expires_at, deleted_at FROM previews ORDER BY id")
+        .all();
+      expect(after).toEqual(before);
+      expect(
+        sqlite.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'previews'").all().map((row) => row.name),
+      ).toEqual(expect.arrayContaining(["previews_artifact", "previews_id_hash", "previews_slug"]));
+      expect(
+        sqlite.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'previews'").all().map((row) => row.name),
+      ).toEqual(expect.arrayContaining(["previews_no_replace", "previews_no_delete", "previews_guard_update"]));
+      expect(() =>
+        sqlite.query("UPDATE previews SET digest = ? WHERE id_hash = ?").run("c".repeat(64), "1".repeat(64)),
+      ).toThrow(/only deletion/);
+      expect(() => sqlite.query("DELETE FROM previews").run()).toThrow(/never deleted/);
+      // The upgraded uniqueness guard permits a hash to be reused once its former row is expired.
+      sqlite.query(
+        "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run("2".repeat(64), "prj_upgrade", "c".repeat(64), 62_000, 122_000, "shop");
+      expect(sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   test("creates an opaque id, stores only its hash and resolves until expiry", () => {
     const { storage, store, project, advance } = setup();
     const created = mustCreate(store, project.id);
-    expect(created.previewId).toMatch(/^[0-9a-f]{32}$/);
+    expect(created.previewId).toMatch(/^[a-z0-9]{12}$/);
     expect(created.expiresAt).toBe(1_060_000);
     const rows = storage.sqlite.query<Record<string, unknown>, []>("SELECT * FROM previews").all();
     expect(rows).toHaveLength(1);
@@ -121,30 +169,24 @@ describe("PreviewStore", () => {
     ).toThrow();
   });
 
-  test("rows are never replaced, ignored or removed, even with recursive triggers off", () => {
+  test("rows are never hard-deleted, and only deletion may be recorded; a reused slug adds a row instead of replacing", () => {
     const { storage, store, project } = setup();
     storage.sqlite.exec("PRAGMA recursive_triggers = OFF");
     expect(storage.sqlite.query<{ recursive_triggers: number }, []>("PRAGMA recursive_triggers").get()?.recursive_triggers).toBe(0);
     const created = mustCreate(store, project.id);
     const hash = hashPreviewId(created.previewId);
-    const insert = (verb: string) =>
-      storage.sqlite
-        .query(
-          `${verb} INTO previews (id_hash, project_id, digest, created_at, expires_at) VALUES (?, ?, ?, 0, 60000)`,
-        )
-        .run(hash, project.id, "b".repeat(64));
-    for (const verb of ["INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "INSERT OR ABORT"]) {
-      expect(() => insert(verb)).toThrow(/never replaced/);
-    }
+    // Hard delete is refused: rows are tombstones.
     expect(() => storage.sqlite.query("DELETE FROM previews WHERE id_hash = ?").run(hash)).toThrow(/never deleted/);
     expect(() => storage.sqlite.query("DELETE FROM previews").run()).toThrow(/never deleted/);
-    expect(() => storage.sqlite.query("REPLACE INTO previews VALUES (?, ?, ?, 0, 60000, NULL)").run(hash, project.id, DIGEST)).toThrow(/never replaced/);
-    // The original row is untouched and PreviewStore.delete (a soft delete) still works.
-    expect(store.resolve(created.previewId)?.digest).toBe(DIGEST);
+    // Reusing the hash after a soft deletion adds a NEW row; it never replaces the old one.
     expect(store.delete(created.previewId)).toBe(true);
-    expect(storage.sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM previews").get()?.n).toBe(1);
+    storage.sqlite
+      .query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at) VALUES (?, ?, ?, 1000000, 1060000)")
+      .run(hash, project.id, "b".repeat(64));
+    expect(storage.sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM previews").get()?.n).toBe(2);
+    // The original row is untouched and remains a tombstone.
     expect(
-      storage.sqlite.query<{ deleted_at: number | null }, []>("SELECT deleted_at FROM previews").get()?.deleted_at,
+      storage.sqlite.query<{ deleted_at: number | null }, [string]>("SELECT deleted_at FROM previews WHERE id_hash = ? ORDER BY id LIMIT 1").get(hash)?.deleted_at,
     ).toBe(1_000_000);
   });
 
@@ -169,5 +211,248 @@ describe("PreviewStore", () => {
         .query<{ deleted_at: number }, [string]>("SELECT deleted_at FROM previews WHERE id_hash = ?")
         .get(hashPreviewId(created.previewId))?.deleted_at,
     ).toBe(1_000_000);
+  });
+
+  test("a slug becomes the preview id, resolves, and is stored (never the slug is leaked as a separate secret)", () => {
+    const { storage, store, project } = setup();
+    const created = store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja-do-ze" });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.previewId).toBe("loja-do-ze");
+    expect(store.resolve("loja-do-ze")).toEqual({ projectId: project.id, digest: DIGEST, expiresAt: 1_060_000 });
+    const row = storage.sqlite.query<{ slug: string | null }, [string]>("SELECT slug FROM previews WHERE id_hash = ?").get(hashPreviewId("loja-do-ze"));
+    expect(row?.slug).toBe("loja-do-ze");
+  });
+
+  test("slug validation: format, reserved and guessable shapes are refused with slug_invalid", () => {
+    const { store, project } = setup();
+    const cases: Array<[string, "format" | "reserved" | "guessable"]> = [
+      ["UPPER", "format"],
+      ["a--b", "format"],
+      ["-abc", "format"],
+      ["abc-", "format"],
+      ["a_b", "format"],
+      ["x".repeat(41), "format"],
+      ["www", "reserved"],
+      ["api", "reserved"],
+      ["admin", "reserved"],
+      ["forge", "reserved"],
+      ["static", "reserved"],
+      ["prj-anything", "reserved"],
+      ["prjfoo", "reserved"],
+      ["0123456789ab", "guessable"],
+      ["abcdefghijkl", "guessable"],
+    ];
+    for (const [slug, reason] of cases) {
+      const result = store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toEqual({ code: "slug_invalid", reason });
+    }
+    // A well-formed slug is accepted.
+    expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja-do-ze" }).ok).toBe(true);
+  });
+
+  test("slug uniqueness is global (across projects) among live previews, and released by delete or expiry", () => {
+    const { storage, store, project, advance } = setup();
+    const other = new DeploymentStore(storage.db).createProject({ at: "2026-01-01T00:00:00.000Z" });
+    expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja" }).ok).toBe(true);
+    // Same slug, another project, while the first is live.
+    const taken = store.create({ projectId: other.id, digest: DIGEST, ttlMs: 60_000, slug: "loja" });
+    expect(taken).toEqual({ ok: false, error: { code: "slug_taken" } });
+    // Same project, same slug, still live.
+    expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja" }).ok).toBe(false);
+
+    // Delete releases it.
+    expect(store.deleteForProject(project.id, "loja")).toBe(true);
+    expect(store.create({ projectId: other.id, digest: DIGEST, ttlMs: 60_000, slug: "loja" }).ok).toBe(true);
+    expect(store.deleteForProject(other.id, "loja")).toBe(true);
+
+    // Expiry releases it without a delete.
+    expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 1000, slug: "tempo" }).ok).toBe(true);
+    advance(2000);
+    expect(store.resolve("tempo")).toBeUndefined();
+    expect(store.create({ projectId: other.id, digest: DIGEST, ttlMs: 60_000, slug: "tempo" }).ok).toBe(true);
+  });
+
+  test("a reused slug resolves and revokes only its newest live preview row", () => {
+    const { store, project, advance } = setup();
+    const first = store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "shop" });
+    if (!first.ok) throw new Error("first create failed");
+    const oldCode = store.createAccessCode(first.previewId);
+    expect(store.delete(first.previewId)).toBe(true);
+
+    const second = store.create({ projectId: project.id, digest: "b".repeat(64), ttlMs: 60_000, slug: "shop" });
+    if (!second.ok) throw new Error("second create failed");
+    const newCode = store.createAccessCode(second.previewId);
+    expect(store.resolve("shop")?.digest).toBe("b".repeat(64));
+    expect(store.verifyAccessCode("shop", newCode as string)).toBe(second.expiresAt);
+    expect(store.verifyAccessCode("shop", oldCode as string)).toBeUndefined();
+    store.revokeAccessCodes("shop");
+    expect(store.verifyAccessCode("shop", newCode as string)).toBeUndefined();
+
+    // Expiry also releases the slug; the next row, not the expired row, is resolved.
+    advance(60_001);
+    const third = store.create({ projectId: project.id, digest: "c".repeat(64), ttlMs: 60_000, slug: "shop" });
+    if (!third.ok) throw new Error("third create failed");
+    expect(store.resolve("shop")?.digest).toBe("c".repeat(64));
+  });
+
+  test("deleting an expired slug approval is scoped to its original project after another project reuses it", () => {
+    const { storage, store, project, advance } = setup();
+    const other = new DeploymentStore(storage.db).createProject({ at: "2026-01-02T00:00:00.000Z" });
+    expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 1000, slug: "reused" }).ok).toBe(true);
+    advance(1001);
+    const current = store.create({ projectId: other.id, digest: "b".repeat(64), ttlMs: 60_000, slug: "reused" });
+    if (!current.ok) throw new Error("reused slug create failed");
+    expect(store.deleteForProject(project.id, "reused")).toBe(true);
+    expect(store.resolve("reused")).toMatchObject({ projectId: other.id, digest: "b".repeat(64) });
+  });
+
+  test("legacy-shaped slugs are valid unless a live preview already owns the same id", () => {
+    const { storage, store, project, advance } = setup();
+    const legacyId = "a".repeat(32);
+    storage.sqlite
+      .query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+      .run(hashPreviewId(legacyId), project.id, DIGEST, 1_000_000, 1_060_000);
+    expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: legacyId })).toEqual({
+      ok: false,
+      error: { code: "slug_taken" },
+    });
+    advance(60_001);
+    expect(store.create({ projectId: project.id, digest: "b".repeat(64), ttlMs: 60_000, slug: legacyId })).toMatchObject({
+      ok: true,
+      previewId: legacyId,
+    });
+  });
+
+  test("the slug column is immutable and the stored slug shape is checked", () => {
+    const { storage, store, project } = setup();
+    const created = store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja-do-ze" });
+    if (!created.ok) throw new Error("create failed");
+    const hash = hashPreviewId(created.previewId);
+    expect(() => storage.sqlite.query("UPDATE previews SET slug = 'other' WHERE id_hash = ?").run(hash)).toThrow(/only deletion/);
+    // The CHECK refuses a malformed slug written directly.
+    expect(() =>
+      storage.sqlite
+        .query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 0, 60000, 'a--b')")
+        .run("e".repeat(64), project.id, DIGEST),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      storage.sqlite
+        .query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 0, 60000, '-bad')")
+        .run("f".repeat(64), project.id, DIGEST),
+    ).toThrow(/CHECK/);
+  });
+
+  describe("access codes", () => {
+    test("issuing, verifying, revoking and expiry", () => {
+      const { storage, store, project, advance } = setup();
+      const created = mustCreate(store, project.id);
+      const code = store.createAccessCode(created.previewId);
+      expect(code).toMatch(/^[a-z0-9]{10}$/);
+      // Stored only as a hash, bound to the preview's row id.
+      const rows = storage.sqlite.query<{ code_hash: string; preview_id: number }, []>("SELECT code_hash, preview_id FROM preview_access_codes").all();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.preview_id).toBe(1);
+      expect(rows[0]?.code_hash).not.toBe(code);
+      expect(JSON.stringify(rows)).not.toContain(code);
+
+      expect(store.verifyAccessCode(created.previewId, code as string)).toBe(created.expiresAt);
+      // Wrong code, wrong preview, wrong shape: undefined.
+      expect(store.verifyAccessCode(created.previewId, "0".repeat(10))).toBeUndefined();
+      expect(store.verifyAccessCode("1".repeat(12), code as string)).toBeUndefined();
+      expect(store.verifyAccessCode(created.previewId, "BAD-CODE-x")).toBeUndefined();
+
+      // Revoke invalidates it.
+      store.revokeAccessCodes(created.previewId);
+      expect(store.verifyAccessCode(created.previewId, code as string)).toBeUndefined();
+
+      // A fresh code is live until the preview expires.
+      const code2 = store.createAccessCode(created.previewId);
+      expect(code2).toMatch(/^[a-z0-9]{10}$/);
+      expect(store.verifyAccessCode(created.previewId, code2 as string)).toBe(created.expiresAt);
+      advance(60_000);
+      expect(store.verifyAccessCode(created.previewId, code2 as string)).toBeUndefined();
+    });
+
+    test("deleting the preview invalidates every code, and no code can be issued for an unknown preview", () => {
+      const { store, project } = setup();
+      const created = mustCreate(store, project.id);
+      const code = store.createAccessCode(created.previewId);
+      expect(code).toBeDefined();
+      expect(store.delete(created.previewId)).toBe(true);
+      expect(store.verifyAccessCode(created.previewId, code as string)).toBeUndefined();
+      expect(store.createAccessCode(created.previewId)).toBeUndefined();
+      expect(store.createAccessCode("z".repeat(12))).toBeUndefined();
+    });
+
+    test("access-code rows are append-only and only revocation may be recorded", () => {
+      const { storage, store, project } = setup();
+      const created = mustCreate(store, project.id);
+      const code = store.createAccessCode(created.previewId) as string;
+      const hash = storage.sqlite
+        .query<{ code_hash: string }, []>("SELECT code_hash FROM preview_access_codes LIMIT 1")
+        .get()?.code_hash as string;
+      expect(() => storage.sqlite.query("DELETE FROM preview_access_codes").run()).toThrow(/never deleted/);
+      expect(() => storage.sqlite.query("UPDATE preview_access_codes SET expires_at = expires_at + 1").run()).toThrow(/only revocation/);
+      expect(() =>
+        storage.sqlite
+          .query("INSERT INTO preview_access_codes (code_hash, preview_id, created_at, expires_at) VALUES (?, ?, 0, 60000)")
+          .run(hash, 1),
+      ).toThrow(/never replaced/);
+      // Revocation is the one allowed change.
+      store.revokeAccessCodes(created.previewId);
+      expect(store.verifyAccessCode(created.previewId, code)).toBeUndefined();
+      expect(() => storage.sqlite.query("UPDATE preview_access_codes SET revoked_at = NULL").run()).toThrow(/only revocation/);
+    });
+  });
+
+  describe("slug race", () => {
+    function tempDbPath(): string {
+      const dir = mkdtempSync(join(tmpdir(), "manyforge-previews-"));
+      dirs.push(dir);
+      return join(dir, "control-plane.sqlite");
+    }
+    type Outcome =
+      | { readonly kind: "result"; readonly result: ReturnType<PreviewStore["create"]> }
+      | { readonly kind: "busy"; readonly message: string };
+
+    function runWorker(workerData: {
+      path: string;
+      projectId: string;
+      digest: string;
+      slug: string;
+      ttlMs: number;
+      barrier: SharedArrayBuffer;
+    }): Promise<Outcome> {
+      return new Promise((resolve, reject) => {
+        const worker = new Worker(new URL("./preview-slug-race-worker.fixture.ts", import.meta.url), { workerData });
+        worker.once("message", (m: Outcome) => resolve(m));
+        worker.once("error", reject);
+      });
+    }
+
+    test("two concurrent creates for one slug: exactly one wins", async () => {
+      const path = tempDbPath();
+      const seed = openStorage(path);
+      open.push(seed);
+      const project = new DeploymentStore(seed.db).createProject({ at: "2026-01-01T00:00:00.000Z" }).id;
+
+      for (let round = 0; round < 8; round++) {
+        const slug = `loja-${round}`;
+        const barrier = new SharedArrayBuffer(8);
+        const [a, b] = await Promise.all([
+          runWorker({ path, projectId: project, digest: DIGEST, slug, ttlMs: 60_000, barrier }),
+          runWorker({ path, projectId: project, digest: DIGEST, slug, ttlMs: 60_000, barrier }),
+        ]);
+        const outcomes = [a, b];
+        const winners = outcomes.filter((o) => o.kind === "result" && o.result.ok);
+        expect(winners, `round ${round}`).toHaveLength(1);
+        for (const loser of outcomes.filter((o) => !winners.includes(o))) {
+          if (loser.kind === "busy") expect(loser.message).toMatch(/locked|busy/i);
+          else expect(loser.result).toEqual({ ok: false, error: { code: "slug_taken" } });
+        }
+      }
+    });
   });
 });

@@ -774,6 +774,32 @@ describe("previews, publish and rollback errors", () => {
     expect(big.status).toBe(413);
   });
 
+  test("slug creation returns a reusable access link, reports slug errors, and revocation cuts off the link", async () => {
+    const created = await post("previews", { digest: digestA, ttlSeconds: 60, slug: "loja-do-ze" });
+    expect(created.status).toBe(201);
+    expect(created.json.previewId).toBe("loja-do-ze");
+    expect(created.json.url).toBe(`https://loja-do-ze.preview.${PREVIEW_BASE}/`);
+    const access = new URL(created.json.accessUrl);
+    expect(access.searchParams.get("k")).toMatch(/^[a-z0-9]{10}$/);
+    expect((await call(env.server, access.host, access.pathname + access.search)).status).toBe(303);
+
+    const taken = await post("previews", { digest: digestB, ttlSeconds: 60, slug: "loja-do-ze" });
+    expect([taken.status, taken.json.error.code]).toEqual([409, "preview_slug_taken"]);
+    for (const [slug, status, code] of [
+      ["www", 422, "preview_slug_reserved"],
+      ["prj-client", 422, "preview_slug_reserved"],
+      ["abcdefghijkl", 422, "preview_slug_invalid"],
+      ["a--b", 422, "preview_slug_invalid"],
+    ] as const) {
+      const invalid = await post("previews", { digest: digestB, ttlSeconds: 60, slug });
+      expect([invalid.status, invalid.json.error.code]).toEqual([status, code]);
+    }
+
+    const revoked = await post(`previews/${created.json.previewId}/revoke-access`, {});
+    expect([revoked.status, revoked.json]).toEqual([200, { previewId: "loja-do-ze", revoked: true }]);
+    expect((await call(env.server, access.host, access.pathname + access.search)).status).toBe(404);
+  });
+
   test("publishing a digest that was never previewed is refused; an unknown digest is 404", async () => {
     const never = await post("publish", { digest: digestA, expectedCurrentDigest: null });
     expect(never.status).toBe(409);

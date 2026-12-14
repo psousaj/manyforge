@@ -137,8 +137,12 @@ describe("certificate decisions (Caddy on-demand ask)", () => {
       token: env.adminToken,
     });
     expect(up.status).toBe(201);
-    const create = async (ttlSeconds: number) => {
-      const made = await api(env.server, `/v1/projects/${id}/previews`, env.adminToken, "POST", { digest: upload.digest, ttlSeconds });
+    const create = async (ttlSeconds: number, slug?: string) => {
+      const made = await api(env.server, `/v1/projects/${id}/previews`, env.adminToken, "POST", {
+        digest: upload.digest,
+        ttlSeconds,
+        ...(slug !== undefined ? { slug } : {}),
+      });
       expect(made.status).toBe(201);
       return { id: made.json.previewId as string, host: new URL(made.json.url).host };
     };
@@ -148,10 +152,12 @@ describe("certificate decisions (Caddy on-demand ask)", () => {
   test("approves exactly the names ManyForge serves", async () => {
     const f = await fixture();
     const live = await f.create(60);
+    const slugged = await f.create(60, "client-preview");
     const decide = env.server.decideCertificate;
     expect(decide(MGMT)).toEqual({ allow: true, kind: "management" });
     expect(decide(f.site)).toEqual({ allow: true, kind: "site" });
     expect(decide(live.host)).toEqual({ allow: true, kind: "preview" });
+    expect(decide(slugged.host)).toEqual({ allow: true, kind: "preview" });
     // A project without a release still has a site host (auth lives there), so it still qualifies.
     expect(decide(f.site).allow).toBe(true);
   });

@@ -96,13 +96,20 @@ describe("create_preview", () => {
     tree = await makeTree({ "index.html": "<h1>hi</h1>" });
     const uploaded = await client.uploadArtifactFromDirectory(project.id, tree.dist);
 
-    const created = await use("create_preview", { project_id: project.id, digest: uploaded.digest, ttl_seconds: 120 });
+    const created = await use("create_preview", { project_id: project.id, digest: uploaded.digest, ttl_seconds: 120, slug: "client-review" });
     expect(created.isError).toBeUndefined();
     const p = created.structuredContent;
     expect(p).toMatchObject({ projectId: project.id, digest: uploaded.digest });
+    expect(p.previewId).toBe("client-review");
     expect(p.previewId).toMatch(/\S/);
     expect(new URL(p.accessUrl).host).toBe(new URL(p.url).host);
+    expect(new URL(p.accessUrl).searchParams.get("k")).toMatch(/^[a-z0-9]{10}$/);
     expect(Date.parse(p.expiresAt) - env.clock.now).toBe(120_000);
+    expect((await use("revoke_preview_access", { project_id: project.id, preview_id: p.previewId })).structuredContent).toEqual({
+      projectId: project.id,
+      previewId: p.previewId,
+      revoked: true,
+    });
 
     // the default lifetime is applied when ttl_seconds is omitted
     const dflt = await use("create_preview", { project_id: project.id, digest: uploaded.digest });
@@ -129,7 +136,7 @@ describe("surfaces", () => {
     const { names, agent } = await connect("local");
     expect(names).toEqual([
       "add_domain", "create_preview", "create_project", "delete_preview", "deploy_preview", "get_auth_config", "get_domain", "get_domains", "get_logs", "get_releases",
-      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "rollback", "set_auth_enabled",
+      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback", "set_auth_enabled",
       "set_auth_provider", "update_env", "upload_artifact", "verify_domain",
     ]);
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
@@ -140,7 +147,7 @@ describe("surfaces", () => {
     const { names, agent, use } = await connect("remote");
     expect(names).toEqual([
       "add_domain", "create_preview", "create_project", "delete_preview", "get_auth_config", "get_domain", "get_domains", "get_guide", "get_logs", "get_releases",
-      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "rollback",
+      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback",
       "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
     ]);
     expect(names).not.toContain("upload_artifact");

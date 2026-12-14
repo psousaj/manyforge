@@ -1,9 +1,9 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { isPreviewId } from "@manyforge/storage";
 
 /** Name of the host-only cookie a preview token is exchanged for. */
 export const PREVIEW_COOKIE_NAME = "__Host-mf_preview";
 
-const PREVIEW_ID = /^[0-9a-f]{32}$/;
 // Canonical decimal expiry (no leading zeros) and a 43-character base64url MAC.
 const VALUE = /^(t1|c1)\.(0|[1-9][0-9]{0,14})\.([A-Za-z0-9_-]{43})$/;
 
@@ -24,7 +24,7 @@ function mac(secret: Uint8Array, kind: AccessKind, previewId: string, expiresAt:
 }
 
 export function signAccess(kind: AccessKind, secret: Uint8Array, previewId: string, expiresAt: number): string {
-  if (!PREVIEW_ID.test(previewId)) throw new RangeError("previewId is not a valid preview id");
+  if (!isPreviewId(previewId)) throw new RangeError("previewId is not a valid preview id");
   if (!Number.isSafeInteger(expiresAt) || expiresAt < 0 || expiresAt > 999_999_999_999_999) {
     throw new RangeError("expiresAt must be epoch milliseconds");
   }
