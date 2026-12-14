@@ -124,7 +124,13 @@ async function waitForServer(url: string): Promise<void> {
   throw new Error(`PostgreSQL did not become ready: ${last}`);
 }
 
-type Server = { readonly adminUrl: string; readonly superUrl: string; readonly describe: string };
+type Server = {
+  readonly adminUrl: string;
+  readonly superUrl: string;
+  readonly describe: string;
+  /** `host:port` a tenant connects to over TCP (the stand-in for the database gate's address). */
+  readonly tenantAddress: string;
+};
 
 /** The stock official image with a superuser password, as before. */
 async function startStock(): Promise<Server> {
@@ -148,10 +154,19 @@ async function startStock(): Promise<Server> {
     await setup.query(`CREATE ROLE mf_admin LOGIN NOSUPERUSER CREATEDB CREATEROLE NOBYPASSRLS PASSWORD '${adminPassword}'`);
     // The maintenance database for the admin role; only its own connections matter here.
     await setup.query("GRANT CONNECT ON DATABASE postgres TO mf_admin");
+    // What deploy/postgres/init.sql grants the platform admin beyond that: per-database settings of superuser-only parameters, and signalling the
+    // backends of the roles it created (PostgreSQL 15 and 16+; the app-database provisioner and quota watcher need both).
+    await setup.query("GRANT SET ON PARAMETER temp_file_limit TO mf_admin");
+    await setup.query("GRANT pg_signal_backend TO mf_admin");
   } finally {
     await setup.end();
   }
-  return { adminUrl: `postgres://mf_admin:${adminPassword}@127.0.0.1:${port}/postgres`, superUrl, describe: `the stock postgres image ${IMAGE}` };
+  return {
+    adminUrl: `postgres://mf_admin:${adminPassword}@127.0.0.1:${port}/postgres`,
+    superUrl,
+    describe: `the stock postgres image ${IMAGE}`,
+    tenantAddress: `127.0.0.1:${port}`,
+  };
 }
 
 /** The platform image built from `deploy/postgres`, run like compose runs it, reached over a unix socket. */
@@ -203,6 +218,7 @@ async function startPlatformImage(): Promise<Server> {
     adminUrl,
     superUrl: `postgres://${TEST_SUPERUSER}:${superPassword}@127.0.0.1:${port}/postgres`,
     describe: `deploy/postgres (built from ${IMAGE}), mf_admin over the unix socket ${socketDirectory}`,
+    tenantAddress: `127.0.0.1:${port}`,
   };
 }
 
@@ -230,6 +246,7 @@ try {
       ...process.env,
       MANYFORGE_TEST_PG_ADMIN_URL: server.adminUrl,
       MANYFORGE_TEST_PG_SUPERUSER_URL: server.superUrl,
+      MANYFORGE_TEST_PG_TENANT_ADDRESS: server.tenantAddress,
       MANYFORGE_TEST_PG_TARGET: SOCKET_MODE ? "platform-image-socket" : "stock",
     },
   });

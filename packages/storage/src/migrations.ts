@@ -1481,6 +1481,87 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0018_project_app_databases",
+    // Appended. Per-project PostgreSQL databases for dynamic workloads (ADR 0014): one row per project and scope, `production` for
+    // `mfp_<h>` and `preview` for `mfp_<h>_pv` (the role of each carries the database's name). The row is the *intent*: it exists, with its
+    // sealed password, before PostgreSQL is touched, and the provisioner converges the server to it. Rows are never deleted (`deleted_at` is a
+    // tombstone that nothing writes yet: there is no DELETE route), identity never moves, `secret_version` only grows and moves whenever the
+    // password does, and `failure_reason` is one of a fixed list of codes (never a message). `size_bytes` is what the quota watcher last measured.
+    sql: `
+CREATE TABLE project_app_databases (
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  scope TEXT NOT NULL CHECK (scope IN ('production', 'preview')),
+  db_name TEXT NOT NULL,
+  role_name TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('provisioning', 'ready', 'failed', 'suspended')),
+  failure_reason TEXT CHECK (
+    failure_reason IS NULL
+    OR failure_reason IN (
+      'postgres_unreachable', 'secrets_unreadable', 'roles_failed', 'database_failed', 'database_grants_failed',
+      'settings_failed', 'login_probe_failed', 'preexisting_state_unsafe', 'finalize_failed'
+    )
+  ),
+  password_enc TEXT NOT NULL CHECK (length(password_enc) BETWEEN 8 AND 2048 AND substr(password_enc, 1, 5) = 'mfe1.'),
+  key_version INTEGER NOT NULL CHECK (key_version >= 1),
+  secret_version INTEGER NOT NULL CHECK (secret_version >= 1),
+  size_bytes INTEGER CHECK (size_bytes IS NULL OR size_bytes >= 0),
+  size_checked_at INTEGER CHECK (size_checked_at IS NULL OR size_checked_at >= 0),
+  quota_bytes INTEGER NOT NULL CHECK (quota_bytes >= 1048576),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= created_at),
+  deleted_at INTEGER CHECK (deleted_at IS NULL OR deleted_at >= created_at),
+  PRIMARY KEY (project_id, scope),
+  CHECK ((state = 'failed') = (failure_reason IS NOT NULL)),
+  CHECK ((size_bytes IS NULL) = (size_checked_at IS NULL)),
+  -- Names derive only from the canonical project id: prj_<8>-<4>-<4>-<4>-<12 lowercase hex>.
+  CHECK (
+    length(project_id) = 40
+    AND project_id GLOB 'prj_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+  ),
+  CHECK (db_name = 'mfp_' || replace(substr(project_id, 5), '-', '') || (CASE scope WHEN 'preview' THEN '_pv' ELSE '' END)),
+  CHECK (role_name = db_name)
+) STRICT;
+
+CREATE INDEX project_app_databases_pending ON project_app_databases (state) WHERE state IN ('provisioning', 'failed') AND deleted_at IS NULL;
+
+CREATE TRIGGER project_app_databases_no_delete
+BEFORE DELETE ON project_app_databases
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases rows are never deleted');
+END;
+
+CREATE TRIGGER project_app_databases_guard_update
+BEFORE UPDATE ON project_app_databases
+WHEN NEW.project_id <> OLD.project_id
+  OR NEW.scope <> OLD.scope
+  OR NEW.db_name <> OLD.db_name
+  OR NEW.role_name <> OLD.role_name
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.updated_at < OLD.updated_at
+  OR NEW.secret_version < OLD.secret_version
+  OR (OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NOT OLD.deleted_at)
+  -- A new sealed password under the same key is a new secret: its version must move. (Re-sealing under a new key keeps the plaintext and
+  -- the version.)
+  OR (NEW.password_enc <> OLD.password_enc AND NEW.key_version = OLD.key_version AND NEW.secret_version <= OLD.secret_version)
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases: identity is immutable, time and secret_version never go back, and a new password moves secret_version');
+END;
+
+CREATE TRIGGER project_app_databases_guard_state
+BEFORE UPDATE OF state ON project_app_databases
+WHEN NEW.state <> OLD.state
+  AND NOT (
+    (OLD.state = 'provisioning' AND NEW.state IN ('ready', 'failed'))
+    OR (OLD.state = 'failed' AND NEW.state = 'provisioning')
+    OR (OLD.state = 'ready' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'suspended' AND NEW.state IN ('ready', 'provisioning'))
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases: this state change is not allowed');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

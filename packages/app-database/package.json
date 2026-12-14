@@ -1,0 +1,17 @@
+{
+  "name": "@manyforge/app-database",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@manyforge/auth-service": "workspace:*",
+    "@manyforge/secrets": "workspace:*",
+    "@manyforge/storage": "workspace:*",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
+  }
+}

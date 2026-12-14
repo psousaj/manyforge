@@ -74,8 +74,8 @@ describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
   const checksum = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
   test("0009 follows 0008 (0010 and 0011 are appended after it) and 0000-0008 are byte-for-byte unchanged", () => {
-    expect(MIGRATIONS.map((m) => m.id).slice(7)).toEqual(["0007_project_data_hold", "0008_mcp_oauth", "0009_oauth_hardening", "0010_artifact_runtimes", "0011_project_env", "0012_runtime_instances", "0013_runtime_rollouts", "0014_project_runtime", "0015_project_domains", "0016_release_source", "0017_preview_slugs_and_access_codes"]);
-    expect(MIGRATIONS.length).toBe(18);
+    expect(MIGRATIONS.map((m) => m.id).slice(7)).toEqual(["0007_project_data_hold", "0008_mcp_oauth", "0009_oauth_hardening", "0010_artifact_runtimes", "0011_project_env", "0012_runtime_instances", "0013_runtime_rollouts", "0014_project_runtime", "0015_project_domains", "0016_release_source", "0017_preview_slugs_and_access_codes", "0018_project_app_databases"]);
+    expect(MIGRATIONS.length).toBe(19);
     for (const m of MIGRATIONS.slice(0, 9)) expect(checksum(m.sql)).toBe(CHECKSUMS_0000_0008[m.id] as string);
   });
 

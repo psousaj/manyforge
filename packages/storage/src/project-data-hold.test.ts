@@ -105,6 +105,7 @@ describe("migration order", () => {
       "0015_project_domains",
       "0016_release_source",
       "0017_preview_slugs_and_access_codes",
+      "0018_project_app_databases",
     ]);
   });
 
@@ -148,9 +149,10 @@ describe("upgrade from a populated 0006 database", () => {
       expect(rowsAfter.every((r) => r.hold_reason === null)).toBe(true);
       const ownTrigger = (t: unknown) => {
         const name = (t as { name?: string }).name ?? "";
-        return !name.startsWith("oauth_") && !name.startsWith("artifact_runtimes_") && !name.startsWith("project_env_") && !name.startsWith("runtime_") && !name.startsWith("project_runtime_") && !name.startsWith("project_domains_") && !name.startsWith("previews_") && !name.startsWith("preview_access_codes_");
+        return !name.startsWith("oauth_") && !name.startsWith("artifact_runtimes_") && !name.startsWith("project_env_") && !name.startsWith("runtime_") && !name.startsWith("project_runtime_") && !name.startsWith("project_domains_") && !name.startsWith("previews_") && !name.startsWith("preview_access_codes_") && !name.startsWith("project_app_databases_");
       };
       expect(triggersOf(storage.sqlite).filter(ownTrigger)).toEqual(triggersBefore.filter(ownTrigger)); // 0008 and 0010-0015 only add their own triggers; 0017 rebuilds the previews table's triggers
+
 
       // The triggers still work after the ALTER.
       const id = PROJECT_IDS[0];
