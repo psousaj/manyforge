@@ -32,6 +32,25 @@ function isLoopbackHost(hostname: string): boolean {
   return host === "localhost" || host === "::1" || (isIP(host) === 4 && host.startsWith("127."));
 }
 
+/**
+ * The directory of a PostgreSQL unix socket written as a URL host: a percent-encoded absolute path
+ * (`postgres://u:p@%2Frun%2Fmanyforge-pg/postgres`), or `undefined` when the host is not one. Only a plain, normalized path of
+ * `[A-Za-z0-9._-]` segments qualifies (no `..`, no empty segment, no trailing slash, no NUL or other control character), and the
+ * host must be written in its encoded form so it cannot be mistaken for a DNS name. A socket is local by construction.
+ */
+export function socketDirectoryOf(hostname: string): string | undefined {
+  if (!/^(?:%2[fF][A-Za-z0-9._-]+)+$/.test(hostname)) return undefined;
+  let path: string;
+  try {
+    path = decodeURIComponent(hostname);
+  } catch {
+    return undefined;
+  }
+  const segments = path.split("/").slice(1);
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return undefined;
+  return path;
+}
+
 function isUsableDatabaseUrl(value: string): boolean {
   let url: URL;
   try {
@@ -53,6 +72,11 @@ function isUsableDatabaseUrl(value: string): boolean {
   for (const [key, val] of url.searchParams) {
     if (key !== "sslmode" || !["disable", "require", "verify-ca", "verify-full"].includes(val)) return false;
   }
+  // A unix socket never leaves the machine, so TLS is neither needed nor possible there: sslmode must then be absent or `disable`.
+  if (socketDirectoryOf(url.hostname) !== undefined) {
+    const mode = url.searchParams.get("sslmode");
+    return mode === null || mode === "disable";
+  }
   // Credentials and tenant secrets cross this link: off the local machine it must be verified TLS.
   if (!isLoopbackHost(url.hostname) && url.searchParams.get("sslmode") !== "verify-full") return false;
   return true;
@@ -61,7 +85,10 @@ function isUsableDatabaseUrl(value: string): boolean {
 /**
  * Strict, all-or-nothing auth configuration. Returns `undefined` when neither
  * `MANYFORGE_AUTH_DATABASE_URL` nor `MANYFORGE_AUTH_KEY` is set (ManyForge Auth stays off); when
- * either is set both must be valid. `MANYFORGE_TRUSTED_PROXIES` is optional and always validated.
+ * either is set both must be valid. **An empty value means unset**, for all three variables: a deployment
+ * platform that passes every declared variable (docker compose, Coolify) hands over empty strings for the ones
+ * an operator left blank, and the compose file builds the database URL from the PostgreSQL password, which is
+ * empty when PostgreSQL is not in use. `MANYFORGE_TRUSTED_PROXIES` is optional and always validated when set.
  * Unknown `MANYFORGE_AUTH_*` names are rejected so a typo cannot silently fall back. Messages name
  * variables, never their values.
  *
@@ -75,21 +102,21 @@ export function loadAuthConfig(env: Readonly<Record<string, string | undefined>>
     if (name.startsWith("MANYFORGE_AUTH_") && !KNOWN.has(name)) problems.push(`${name} is not a known setting`);
   }
 
-  const url = env.MANYFORGE_AUTH_DATABASE_URL;
-  const keyHex = env.MANYFORGE_AUTH_KEY;
+  const url = env.MANYFORGE_AUTH_DATABASE_URL === "" ? undefined : env.MANYFORGE_AUTH_DATABASE_URL;
+  const keyHex = env.MANYFORGE_AUTH_KEY === "" ? undefined : env.MANYFORGE_AUTH_KEY;
   const enabled = url !== undefined || keyHex !== undefined;
 
   let databaseUrl: string | undefined;
   let authKey: Uint8Array | undefined;
   if (enabled) {
-    if (url === undefined || url === "") problems.push("MANYFORGE_AUTH_DATABASE_URL is required");
+    if (url === undefined) problems.push("MANYFORGE_AUTH_DATABASE_URL is required");
     else if (!isUsableDatabaseUrl(url)) {
       problems.push(
-        "MANYFORGE_AUTH_DATABASE_URL must be a postgres:// URL with user, password, host and database (only the sslmode parameter is allowed; a non-loopback host requires sslmode=verify-full)",
+        "MANYFORGE_AUTH_DATABASE_URL must be a postgres:// URL with user, password, host and database (only the sslmode parameter is allowed; a non-loopback host requires sslmode=verify-full; a percent-encoded socket directory host such as %2Frun%2Fmanyforge-pg is local and takes no sslmode but disable)",
       );
     } else databaseUrl = url;
 
-    if (keyHex === undefined || keyHex === "") problems.push("MANYFORGE_AUTH_KEY is required");
+    if (keyHex === undefined) problems.push("MANYFORGE_AUTH_KEY is required");
     else if (
       !/^[0-9a-fA-F]+$/.test(keyHex) ||
       keyHex.length % 2 !== 0 ||
@@ -101,7 +128,7 @@ export function loadAuthConfig(env: Readonly<Record<string, string | undefined>>
   }
 
   const trustedProxies: string[] = [];
-  const proxies = env.MANYFORGE_TRUSTED_PROXIES;
+  const proxies = env.MANYFORGE_TRUSTED_PROXIES === "" ? undefined : env.MANYFORGE_TRUSTED_PROXIES;
   if (proxies !== undefined) {
     const items = proxies.split(",").map((item) => item.trim());
     if (items.some((item) => item === "" || isIP(item) === 0) || items.length > MAX_PROXIES) {

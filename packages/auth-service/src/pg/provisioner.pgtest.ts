@@ -365,7 +365,7 @@ describe("admin role safety", () => {
   test("an admin with BYPASSRLS is refused", async () => {
     const password = randomBytes(16).toString("hex");
     const name = `mf_bypass_${randomBytes(4).toString("hex")}`;
-    await asSuperuser((c) => c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE BYPASSRLS PASSWORD '${password}'`));
+    await asSuperuser((c) => c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE BYPASSRLS PASSWORD '${password}'; GRANT CONNECT ON DATABASE postgres TO ${name}`));
     const url = new URL(ADMIN_URL as string);
     url.username = name;
     url.password = password;
@@ -375,7 +375,7 @@ describe("admin role safety", () => {
   test("an admin lacking CREATEROLE is refused", async () => {
     const password = randomBytes(16).toString("hex");
     const name = `mf_nocr_${randomBytes(4).toString("hex")}`;
-    await asSuperuser((c) => c.query(`CREATE ROLE ${name} LOGIN CREATEDB PASSWORD '${password}'`));
+    await asSuperuser((c) => c.query(`CREATE ROLE ${name} LOGIN CREATEDB PASSWORD '${password}'; GRANT CONNECT ON DATABASE postgres TO ${name}`));
     const url = new URL(ADMIN_URL as string);
     url.username = name;
     url.password = password;
@@ -444,7 +444,7 @@ describe("admin role safety (membership and session)", () => {
     const password = randomBytes(16).toString("hex");
     const name = `mf_adm_${randomBytes(4).toString("hex")}`;
     await asSuperuser(async (c) => {
-      await c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE PASSWORD '${password}'`);
+      await c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE PASSWORD '${password}'; GRANT CONNECT ON DATABASE postgres TO ${name}`);
       await setup(c, name);
     });
     const url = new URL(ADMIN_URL as string);
@@ -667,7 +667,7 @@ describe("shared hardening (the same preflight and trusted sessions as ManyForge
     const password = randomBytes(16).toString("hex");
     const name = `mf_aadm_${randomBytes(4).toString("hex")}`;
     await asSuperuser(async (c) => {
-      await c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE PASSWORD '${password}'`);
+      await c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE PASSWORD '${password}'; GRANT CONNECT ON DATABASE postgres TO ${name}`);
       await c.query(`ALTER ROLE ${name} SET search_path = public, pg_temp, pg_catalog`);
       await c.query(`ALTER ROLE ${name} SET createrole_self_grant = 'inherit,set'`);
     });

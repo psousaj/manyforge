@@ -2,39 +2,57 @@
  * `bun run test:pg`: starts a disposable PostgreSQL 17 container (pinned by digest), creates the
  * non-superuser admin role ManyForge needs, runs the `*.pgtest.ts` files against it, and always
  * removes the container (also on failure, SIGINT and SIGTERM).
+ *
+ * `bun run test:pg:socket` (the `--socket` flag): the same, against the REAL platform image. It builds `deploy/postgres`, starts it the way
+ * the compose file does (uid 999, read-only root, no capabilities, the image's own entrypoint, init SQL and configuration), reaches it as
+ * `mf_admin` over a unix socket on a bind-mounted directory (`postgres://mf_admin:...@%2F<dir>/postgres`), and runs the auth-service and
+ * app-database suites. Only two things differ from production, both in pg_hba.conf (see `socket-hba.ts`): tenant roles are admitted
+ * from the docker network the tests connect from instead of the gate, and a test superuser plus the throwaway admin roles of the
+ * provisioner tests are allowed in. The suite therefore proves the code against the same server, locale, grants and `pg_hba` rules
+ * that run in production, over the same kind of connection ManyForge uses there.
  */
 import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "pg";
+import { TEST_SUPERUSER, overlayHba } from "./socket-hba";
 
 /**
  * The approved official `postgres` images, pinned by digest, by major version. ManyForge supports
  * PostgreSQL 16 (the minimum) and 17; `MANYFORGE_TEST_PG_MAJOR=16|17` selects one, 17 by default. The
  * server's real version is checked after it starts, so a wrong digest cannot pass as the other major.
+ * (The `17` digest is also the base of `deploy/postgres`; a unit test keeps the two equal.)
  */
 const IMAGES: Readonly<Record<string, string>> = {
   "17": "postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9",
   "16": "postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
 };
-const MAJOR = process.env.MANYFORGE_TEST_PG_MAJOR ?? "17";
+const ARGS = process.argv.slice(2);
+const SOCKET_MODE = ARGS.includes("--socket");
+const MAJOR = SOCKET_MODE ? "17" : (process.env.MANYFORGE_TEST_PG_MAJOR ?? "17");
 const IMAGE = IMAGES[MAJOR];
 if (IMAGE === undefined) {
   console.error(`MANYFORGE_TEST_PG_MAJOR must be one of ${Object.keys(IMAGES).join(", ")}`);
   process.exit(2);
 }
+const REPO_ROOT = join(import.meta.dir, "../../../..");
 /**
- * Every `*.pgtest.ts` in the `pg/` directories of auth-service, data-service, server and
- * auth-client (they are not matched by `bun test`'s default discovery).
+ * Every `*.pgtest.ts` in the `pg/` directories of auth-service, app-database, data-service, server and
+ * auth-client (they are not matched by `bun test`'s default discovery). Socket mode runs the auth suite and the app-database suite only.
  */
-const TEST_DIRECTORIES = [
-  import.meta.dir,
-  join(import.meta.dir, "../../../data-service/src/pg"),
-  join(import.meta.dir, "../../../server/src/pg"),
-  join(import.meta.dir, "../../../auth-client/src/pg"),
-];
+const TEST_DIRECTORIES = SOCKET_MODE
+  ? [import.meta.dir, join(import.meta.dir, "../../../app-database/src/pg")]
+  : [
+      import.meta.dir,
+      join(import.meta.dir, "../../../app-database/src/pg"),
+      join(import.meta.dir, "../../../data-service/src/pg"),
+      join(import.meta.dir, "../../../server/src/pg"),
+      join(import.meta.dir, "../../../auth-client/src/pg"),
+    ];
 /** Optional path substrings (`bun run test:pg data-service`) to run a subset; no arguments runs every file. */
-const FILTERS = process.argv.slice(2);
-const TEST_FILES = TEST_DIRECTORIES.flatMap((cwd) =>
+const FILTERS = ARGS.filter((arg) => !arg.startsWith("--"));
+const TEST_FILES = TEST_DIRECTORIES.filter((directory) => existsSync(directory)).flatMap((cwd) =>
   [...new Bun.Glob("*.pgtest.ts").scanSync({ cwd })].sort().map((file) => join(cwd, file)),
 ).filter((file) => FILTERS.length === 0 || FILTERS.some((filter) => file.includes(filter)));
 
@@ -56,6 +74,9 @@ const adminPassword = randomBytes(24).toString("hex");
 // A random name, chosen before anything starts, so cleanup works even if we are interrupted before
 // `docker run` has reported a container id.
 const container = `mf-auth-pg-${randomBytes(6).toString("hex")}`;
+const builtImage = `mf-postgres-test:${randomBytes(6).toString("hex")}`;
+let socketDirectory: string | undefined;
+let hbaDirectory: string | undefined;
 let starting: Promise<unknown> | undefined;
 let cleaning: Promise<void> | undefined;
 
@@ -68,6 +89,10 @@ function cleanup(): Promise<void> {
     else if (!/no such container/i.test(result.err)) {
       console.error(`WARNING: could not remove container ${container}: ${result.err}`);
     }
+    if (SOCKET_MODE) {
+      await docker(["rmi", "-f", builtImage]);
+      for (const directory of [socketDirectory, hbaDirectory]) if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
+    }
   })();
   return cleaning;
 }
@@ -79,7 +104,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 }
 
 async function waitForServer(url: string): Promise<void> {
-  const deadline = Date.now() + 60_000;
+  const deadline = Date.now() + 90_000;
   let last = "";
   while (Date.now() < deadline) {
     // The image's init phase listens on a unix socket only, so a TCP success means the final server.
@@ -99,17 +124,13 @@ async function waitForServer(url: string): Promise<void> {
   throw new Error(`PostgreSQL did not become ready: ${last}`);
 }
 
-let exitCode = 1;
-try {
-  if (TEST_FILES.length === 0) throw new Error("no *.pgtest.ts files found");
+type Server = { readonly adminUrl: string; readonly superUrl: string; readonly describe: string };
+
+/** The stock official image with a superuser password, as before. */
+async function startStock(): Promise<Server> {
   // The password travels in the environment of the docker CLI process, never on its command line.
   starting = docker(
-    [
-      "run", "--rm", "-d", "--name", container, "-p", "127.0.0.1::5432",
-      "-e", "POSTGRES_PASSWORD",
-      "--label", "manyforge-test=auth-pg",
-      IMAGE,
-    ],
+    ["run", "--rm", "-d", "--name", container, "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD", "--label", "manyforge-test=auth-pg", IMAGE as string],
     { POSTGRES_PASSWORD: superPassword },
   );
   const started = (await starting) as Awaited<ReturnType<typeof docker>>;
@@ -121,8 +142,75 @@ try {
 
   const superUrl = `postgres://postgres:${superPassword}@127.0.0.1:${port}/postgres`;
   await waitForServer(superUrl);
-
   const setup = new Client({ connectionString: superUrl });
+  await setup.connect();
+  try {
+    await setup.query(`CREATE ROLE mf_admin LOGIN NOSUPERUSER CREATEDB CREATEROLE NOBYPASSRLS PASSWORD '${adminPassword}'`);
+    // The maintenance database for the admin role; only its own connections matter here.
+    await setup.query("GRANT CONNECT ON DATABASE postgres TO mf_admin");
+  } finally {
+    await setup.end();
+  }
+  return { adminUrl: `postgres://mf_admin:${adminPassword}@127.0.0.1:${port}/postgres`, superUrl, describe: `the stock postgres image ${IMAGE}` };
+}
+
+/** The platform image built from `deploy/postgres`, run like compose runs it, reached over a unix socket. */
+async function startPlatformImage(): Promise<Server> {
+  const build = await docker(["build", "-q", "-t", builtImage, join(REPO_ROOT, "deploy/postgres")]);
+  if (build.code !== 0) throw new Error(`docker build deploy/postgres failed: ${build.err}`);
+
+  const network = await docker(["network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Subnet}}"]);
+  const subnet = network.out;
+  if (network.code !== 0 || !/^[0-9.]+\/[0-9]+$/.test(subnet)) throw new Error(`could not read the docker bridge subnet: ${network.err}`);
+
+  socketDirectory = mkdtempSync(join(tmpdir(), "mf-pg-socket-"));
+  chmodSync(socketDirectory, 0o777); // the image's user (uid 999) creates the socket in it
+  hbaDirectory = mkdtempSync(join(tmpdir(), "mf-pg-hba-"));
+  const hbaFile = join(hbaDirectory, "pg_hba.conf");
+  writeFileSync(hbaFile, overlayHba(readFileSync(join(REPO_ROOT, "deploy/postgres/pg_hba.conf"), "utf8"), { clientSubnet: subnet }));
+  chmodSync(hbaDirectory, 0o755);
+  chmodSync(hbaFile, 0o644);
+
+  starting = docker(
+    [
+      "run", "-d", "--name", container, "-p", "127.0.0.1::5432",
+      "--user", "999:999", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m",
+      "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "512m",
+      "-e", "MF_PG_ADMIN_PASSWORD",
+      "-v", `${socketDirectory}:/run/manyforge-pg`,
+      "-v", `${hbaFile}:/etc/mf-postgres/pg_hba.conf:ro`,
+      "--label", "manyforge-test=auth-pg-socket",
+      builtImage,
+      // The image listens on its compose network address; the test client comes through the published port.
+      "-c", "listen_addresses=*",
+    ],
+    { MF_PG_ADMIN_PASSWORD: adminPassword },
+  );
+  const started = (await starting) as Awaited<ReturnType<typeof docker>>;
+  if (started.code !== 0) throw new Error(`docker run failed: ${started.err}`);
+
+  const adminUrl = `postgres://mf_admin:${adminPassword}@${encodeURIComponent(socketDirectory)}/postgres`;
+  await waitForServer(adminUrl);
+
+  // The harness's own superuser, created through the image's local peer line (the only way in as `postgres`), to plant hostile state.
+  const superSql = `CREATE ROLE ${TEST_SUPERUSER} LOGIN SUPERUSER PASSWORD '${superPassword}'`;
+  const created = await docker(["exec", "-u", "999", container, "psql", "-X", "-q", "-h", "/run/manyforge-pg", "-U", "postgres", "-d", "postgres", "-c", superSql]);
+  if (created.code !== 0) throw new Error(`could not create the test superuser: ${created.err}`);
+  const portLine = await docker(["port", container, "5432/tcp"]);
+  const port = /:(\d+)$/m.exec(portLine.out)?.[1];
+  if (portLine.code !== 0 || port === undefined) throw new Error(`could not resolve the mapped port: ${portLine.err}`);
+  return {
+    adminUrl,
+    superUrl: `postgres://${TEST_SUPERUSER}:${superPassword}@127.0.0.1:${port}/postgres`,
+    describe: `deploy/postgres (built from ${IMAGE}), mf_admin over the unix socket ${socketDirectory}`,
+  };
+}
+
+let exitCode = 1;
+try {
+  if (TEST_FILES.length === 0) throw new Error("no *.pgtest.ts files found");
+  const server = SOCKET_MODE ? await startPlatformImage() : await startStock();
+  const setup = new Client({ connectionString: server.superUrl });
   await setup.connect();
   try {
     const { rows } = await setup.query<{ version_num: number; version: string }>(
@@ -130,21 +218,19 @@ try {
     );
     const actual = Math.floor((rows[0]?.version_num ?? 0) / 10000);
     if (String(actual) !== MAJOR) throw new Error(`image for PostgreSQL ${MAJOR} runs server ${rows[0]?.version ?? "unknown"}`);
-    console.error(`test:pg server: PostgreSQL ${rows[0]?.version} (major ${MAJOR}, ${IMAGE})`);
-    await setup.query(`CREATE ROLE mf_admin LOGIN NOSUPERUSER CREATEDB CREATEROLE NOBYPASSRLS PASSWORD '${adminPassword}'`);
-    // The maintenance database for the admin role; only its own connections matter here.
-    await setup.query("GRANT CONNECT ON DATABASE postgres TO mf_admin");
+    console.error(`test:pg server: PostgreSQL ${rows[0]?.version} (major ${MAJOR}); ${server.describe}`);
   } finally {
     await setup.end();
   }
 
-  const proc = Bun.spawn(["bun", "test", ...TEST_FILES], {
+  const proc = Bun.spawn(["bun", "test", "--timeout", "30000", ...TEST_FILES], {
     stdout: "inherit",
     stderr: "inherit",
     env: {
       ...process.env,
-      MANYFORGE_TEST_PG_ADMIN_URL: `postgres://mf_admin:${adminPassword}@127.0.0.1:${port}/postgres`,
-      MANYFORGE_TEST_PG_SUPERUSER_URL: superUrl,
+      MANYFORGE_TEST_PG_ADMIN_URL: server.adminUrl,
+      MANYFORGE_TEST_PG_SUPERUSER_URL: server.superUrl,
+      MANYFORGE_TEST_PG_TARGET: SOCKET_MODE ? "platform-image-socket" : "stock",
     },
   });
   exitCode = await proc.exited;

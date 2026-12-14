@@ -43,7 +43,7 @@ async function configuredAdmin(settings: readonly string[]): Promise<string> {
   const password = randomBytes(16).toString("hex");
   const name = `mf_tadm_${randomBytes(4).toString("hex")}`;
   await withClient(SUPERUSER_URL as string, async (c) => {
-    await c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE PASSWORD '${password}'`);
+    await c.query(`CREATE ROLE ${name} LOGIN CREATEDB CREATEROLE PASSWORD '${password}'; GRANT CONNECT ON DATABASE postgres TO ${name}`);
     for (const setting of settings) await c.query(`ALTER ROLE ${name} SET ${setting}`);
   });
   const url = new URL(ADMIN_URL as string);

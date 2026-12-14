@@ -1,7 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import type { ProjectAuthStore } from "@manyforge/storage";
 import { createAuthCrypto } from "./crypto";
-import { AuthInstanceManager, MIN_AVAILABLE_CONNECTIONS, MAX_INSTANCES, POOL_MAX, requiredMaxConnections } from "./instance-manager";
+import {
+  APP_DATABASE_ADDITIONAL_CONNECTIONS,
+  APP_DATABASE_ADMIN_CONNECTIONS,
+  APP_DATABASE_GATE_CONNECTIONS,
+  AuthInstanceManager,
+  MIN_AVAILABLE_CONNECTIONS,
+  MIN_AVAILABLE_CONNECTIONS_WITH_APP_DATABASES,
+  MAX_INSTANCES,
+  POOL_MAX,
+  requiredMaxConnections,
+} from "./instance-manager";
 
 function make(env: Record<string, string | undefined>): AuthInstanceManager {
   return new AuthInstanceManager({
@@ -40,5 +50,14 @@ describe("connection requirement", () => {
     expect(MIN_AVAILABLE_CONNECTIONS).toBe(85);
     expect(requiredMaxConnections({ superuserReserved: 3, reserved: 0 })).toBe(88); // PostgreSQL defaults
     expect(requiredMaxConnections({ superuserReserved: 10, reserved: 5 })).toBe(100);
+  });
+
+  test("app databases add the gate's ceiling and two admin connections; the shipped max_connections covers it", () => {
+    expect(APP_DATABASE_GATE_CONNECTIONS).toBe(16);
+    expect(APP_DATABASE_ADMIN_CONNECTIONS).toBe(2);
+    expect(APP_DATABASE_ADDITIONAL_CONNECTIONS).toBe(18);
+    expect(MIN_AVAILABLE_CONNECTIONS_WITH_APP_DATABASES).toBe(103);
+    // deploy/postgres/postgresql.conf: max_connections = 110 with superuser_reserved_connections = 3.
+    expect(requiredMaxConnections({ superuserReserved: 3, reserved: 0 }) + APP_DATABASE_ADDITIONAL_CONNECTIONS).toBeLessThanOrEqual(110);
   });
 });

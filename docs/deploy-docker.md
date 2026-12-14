@@ -48,13 +48,17 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_S3_REGION` | no | no (`auto`) | `auto` for R2. |
 | `MANYFORGE_S3_ACCESS_KEY_ID`, `MANYFORGE_S3_SECRET_ACCESS_KEY` | **you set** with `s3` | no | The R2 API token's key pair. **Mark both "Literal" in Coolify.** |
 | `MANYFORGE_BLOB_CACHE_BYTES` | no | no (1 GiB) | Upper bound of the local verified blob cache, in bytes; at least 67108864 (64 MiB). |
+| `MF_PG_ADMIN_PASSWORD` | no, **turns the platform PostgreSQL on** | no | The password of `mf_admin`, the platform PostgreSQL's one login. 24 to 128 characters of `A-Za-z0-9._~-`; generate with `openssl rand -hex 24`. Empty: PostgreSQL stays off and ManyForge Auth is off (the static and dynamic modes start as before). **Not** a `MANYFORGE_` name on purpose: Coolify hands every variable to every service, and the server rejects unknown `MANYFORGE_*` names. Mark it "Literal". See [Platform PostgreSQL](#platform-postgresql-the-database-gate-and-manyforge-auth). |
+| `MANYFORGE_AUTH_KEY` | **you set** with `MF_PG_ADMIN_PASSWORD` | no | Hex, at least 32 bytes (`openssl rand -hex 32`). The master key of ManyForge Auth's own secrets (each project's auth secret, providers' client secrets). The app databases' passwords are sealed with `MANYFORGE_SECRETS_KEY` instead. **Mark it "Literal" and back it up with the other keys.** |
+| `MANYFORGE_AUTH_DATABASE_URL` | built by Compose | built from `MF_PG_ADMIN_PASSWORD` | `postgres://mf_admin:<password>@%2Frun%2Fmanyforge-pg/postgres`: the unix socket of the platform PostgreSQL, a local connection (no TLS, no `sslmode`). Do not set it yourself in Coolify; leave it empty. |
+| `MANYFORGE_APP_DATABASE_ADDRESS` | **you set** to turn app databases on | no (off) | The database gate's private IPv4 address as the tenant microVMs reach it: `10.250.47.2` with this repository's compose networks. Needs ManyForge Auth and `artifact-hosting`. Empty: no app databases. |
 | `MANYFORGE_DOMAIN_PROVIDER` | no | no (off) | `cloudflare` turns on customer-owned domains through Cloudflare for SaaS ([setup](#custom-domains-cloudflare-for-saas)). Unset: the domain routes answer `503 domains_unavailable`. (`caddy` is for the built-in Caddy setup and needs `MANYFORGE_TLS_*`, which this deployment does not use.) |
 | `MANYFORGE_DOMAIN_CNAME_TARGET` | **you set** with a provider | no | What customers' CNAME points to, under the site base domain, e.g. `sites.pinheirodev.com.br`. |
 | `MANYFORGE_CF_ZONE_ID` | **you set** with `cloudflare` | no | 32 lowercase hex characters, from the zone's Overview page. |
 | `MANYFORGE_CF_API_TOKEN` | **you set** with `cloudflare` | no | The API token of the setup below. **Mark it "Literal" in Coolify.** |
 | `MANYFORGE_CF_ZONE_NAME` | no | no | The zone's name (e.g. `pinheirodev.com.br`): refused as a customer domain. Recommended. |
 
-Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment. The remote MCP variables are described in [MCP](mcp.md#remote-mcp-the-authorization-server) and [below](#remote-mcp-and-the-online-docs).
+Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). An **empty** value means unset for every optional variable. Leave `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment; `MANYFORGE_AUTH_*` is set through `MF_PG_ADMIN_PASSWORD` and `MANYFORGE_AUTH_KEY` (see [Platform PostgreSQL](#platform-postgresql-the-database-gate-and-manyforge-auth)). The remote MCP variables are described in [MCP](mcp.md#remote-mcp-the-authorization-server) and [below](#remote-mcp-and-the-online-docs).
 
 ### `MANYFORGE_SECRETS_KEY` and its backup
 
@@ -180,6 +184,28 @@ Dynamic mode adds secrets to the list; losing one of them is not recoverable:
 - **Host:** the watchdog's lowest `MemAvailable` was 1,820 MiB (floor 600) and its lowest free disk 4.81 GB (floor 3). Afterwards the containers, network, volume and images of the test are gone; the before and after snapshots differ only in memory, swap and home size.
 
 Not covered: the Compose file itself (the flags were passed to `docker run`), Coolify, two instances at once under the container's `mem_limit`, a multi-day run, and a rolling update by an actual platform.
+
+## Platform PostgreSQL, the database gate and ManyForge Auth
+
+[ADR 0014](adr/0014-app-databases.md). `docker-compose.coolify.yml` runs two more services next to `manyforge`, so ManyForge Auth and the per-project app databases have a PostgreSQL to use. Everything is optional: **with `MF_PG_ADMIN_PASSWORD` empty the compose file builds an empty `MANYFORGE_AUTH_DATABASE_URL` (empty means unset), the `postgres` container starts and idles (healthy, no cluster, no restart loop), and the static and dynamic modes start exactly as before.**
+
+| Service | Image | What it is |
+| --- | --- | --- |
+| `postgres` | `deploy/postgres`: the official `postgres:17` image pinned by digest (the digest `bun run test:pg` uses) | PostgreSQL 17, uid 999, read-only root (`/tmp` tmpfs), no capabilities, `no-new-privileges`, 256 MiB. It starts with an **empty environment** except `PATH`, `LANG`, `PGDATA` and `MF_PG_ADMIN_PASSWORD` (which it drops after init), so none of the host's other variables reach it. The cluster uses the builtin `C.UTF-8` locale. |
+| `pg-gate` | `deploy/pg-gate`: HAProxy 3.0 (LTS) on Alpine, pinned by digest | The only address a tenant microVM reaches. TCP mode, `maxconn 16` to PostgreSQL with a 10 s queue, 48 accepted; no statistics page, no admin socket. 48 MiB, read-only root, no capabilities. |
+| `manyforge` | the root `Dockerfile` | Mounts the `manyforge-pg-socket` volume **read-only** at `/run/manyforge-pg` and connects as `mf_admin` over the unix socket. |
+
+**Networks.** Two internal networks (no route out), with fixed addresses: `mf-tenantdb` `10.250.47.0/29` (gate `.2`, manyforge `.3`) and `mf-pg` `10.250.47.8/29` (gate `.10`, postgres `.11`). PostgreSQL listens only on `10.250.47.11` and its unix socket; nothing is published to the host. The subnets were checked against the OVH host's Docker networks (`10.0.1.0/24` to `10.0.8.0/24`, `172.18.0.0/16`) and do not overlap; check again on another host (`docker network inspect` is read-only). The addresses also appear in `deploy/postgres/postgresql.conf`, `deploy/postgres/pg_hba.conf` and `deploy/pg-gate/haproxy.cfg`; a unit test (`packages/server/src/deploy-files.test.ts`) fails if the four drift apart.
+
+**What `mf_admin` is.** `LOGIN NOSUPERUSER CREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS`, `CONNECT` on `postgres` only, `pg_signal_backend`, and `SET` on `temp_file_limit`. `PUBLIC` has no `CONNECT` or `TEMPORARY` on `postgres` and `template1`, and the `postgres` role's password is `NULL`: nobody can log in as a superuser over the network (local peer access from inside the container only: `docker exec <postgres> psql -h /run/manyforge-pg -U postgres`). The password is applied at **every** start, so changing `MF_PG_ADMIN_PASSWORD` and redeploying rotates it.
+
+**`pg_hba.conf`** (baked into the image, PostgreSQL 16+ regular expressions; a pattern is everything after its leading slash, with no closing slash): `mf_admin` over the socket into `postgres` and the `mfa_`, `mfd_` and `mfp_` databases; a project's `mfa_<h>_rt` into its own `mfa_<h>`; `mfp_<h>` and `mfp_<h>_pv` into the database of their own name (`sameuser`), **from the gate's address only**; everything else rejected. Tenant roles never log in from anywhere else.
+
+**Connection budget.** `max_connections = 110`, `superuser_reserved_connections = 3`: 107 ordinary connections for the 103 ManyForge's startup check requires (auth 85 + app databases 18: 16 through the gate and 2 of the provisioner). With ManyForge Data on the requirement is 184 and does not fit; keep Data off. The check runs at startup and, while PostgreSQL cannot be reached yet, **retries in the background until it answers** (a server that answers and is too small refuses to start, as before).
+
+**First start in Coolify.** Set `MF_PG_ADMIN_PASSWORD` and `MANYFORGE_AUTH_KEY` (both "Literal") and, for app databases, `MANYFORGE_APP_DATABASE_ADDRESS=10.250.47.2` (needs `artifact-hosting` mode and `MANYFORGE_SECRETS_KEY`). Redeploy. The volumes `manyforge-pg` (the cluster) and `manyforge-pg-socket` are new: **back up `manyforge-pg`** (a logical dump through the socket, or a volume snapshot with the database stopped); nothing here takes backups (issue #17).
+
+**Checks.** `scripts/smoke-pg-gate.sh` brings up `postgres` and `pg-gate` locally with the real networks and checks the whole matrix: the admin only over the socket, a tenant only in its own database and only through the gate, no direct path to PostgreSQL from the tenant network, the cap of 16 connections, and the empty-password behaviour. `bun run test:pg:socket` builds the image and runs the auth and app-database suites against it over the unix socket.
 
 ## Custom domains (Cloudflare for SaaS)
 

@@ -4,11 +4,11 @@ Implements [ADR 0008](adr/0008-project-auth-and-data-baas.md) (package `@manyfor
 
 ## Configuration
 
-`loadAuthConfig(env)` is all-or-nothing. With neither `MANYFORGE_AUTH_DATABASE_URL` nor `MANYFORGE_AUTH_KEY` set, auth stays off. If either is set, both must be valid. Unknown `MANYFORGE_AUTH_*` names are rejected, and error messages never contain values.
+`loadAuthConfig(env)` is all-or-nothing. With neither `MANYFORGE_AUTH_DATABASE_URL` nor `MANYFORGE_AUTH_KEY` set, auth stays off. If either is set, both must be valid. **An empty value means unset** (for these two and for `MANYFORGE_TRUSTED_PROXIES`): a deployment platform that passes every declared variable hands over empty strings, and the compose file builds the URL from the PostgreSQL password, which is empty when PostgreSQL is not in use. Unknown `MANYFORGE_AUTH_*` names are rejected, and error messages never contain values.
 
 | Variable | Meaning |
 | --- | --- |
-| `MANYFORGE_AUTH_DATABASE_URL` | `postgres://` URL of the platform admin role (see the admin role rules below). Requires PostgreSQL 16 or newer. Only `sslmode` is accepted as a query parameter. **A host that is not loopback (`localhost`, `127.0.0.0/8`, `::1`) requires `sslmode=verify-full`**: the link carries the admin credentials and every tenant secret, so it must be encrypted and authenticated. Loopback may omit it. |
+| `MANYFORGE_AUTH_DATABASE_URL` | `postgres://` URL of the platform admin role (see the admin role rules below). Requires PostgreSQL 16 or newer. Only `sslmode` is accepted as a query parameter. **A host that is not loopback (`localhost`, `127.0.0.0/8`, `::1`) requires `sslmode=verify-full`**: the link carries the admin credentials and every tenant secret, so it must be encrypted and authenticated. Loopback may omit it. **A unix socket is local too**: the host is the percent-encoded absolute socket directory (`postgres://mf_admin:<password>@%2Frun%2Fmanyforge-pg/postgres`; a plain normalized path of `[A-Za-z0-9._-]` segments, written encoded so it cannot pass for a DNS name), and `sslmode` must then be absent or `disable`. The production compose file uses this ([ADR 0014](adr/0014-app-databases.md)). |
 | `MANYFORGE_AUTH_KEY` | Hex, at least 32 bytes. See key management. |
 | `MANYFORGE_TRUSTED_PROXIES` | Optional. Comma-separated IP literals of reverse proxies whose forwarded client address may be trusted. Customer exposure requires it (ADR 0008). Alone it does not turn auth on. |
 
@@ -51,7 +51,7 @@ Control-plane state lives in SQLite migration `0005_project_auth` (`project_auth
 ### PostgreSQL operator notes
 
 - Roles created by `CREATEROLE` are not given `SET`/`INHERIT` on themselves; the provisioner grants the admin `SET` (no inheritance) on each owner role to create databases and run migrations as it.
-- `PUBLIC` keeps `CONNECT` on the maintenance database (`postgres`) and `template1` unless you revoke it. A runtime role can connect there but sees no tenant data. Revoking `CONNECT` on those databases from `PUBLIC` is recommended hardening.
+- `PUBLIC` keeps `CONNECT` on the maintenance database (`postgres`) and `template1` on a stock server; a runtime role can connect there but sees no tenant data. Revoking `CONNECT` on those databases from `PUBLIC` is recommended hardening, and is what the platform image of [ADR 0014](adr/0014-app-databases.md) (`deploy/postgres`) does (it grants `CONNECT` on `postgres` to `mf_admin` only).
 - Per-project connection and request quotas are required before customer exposure (ADR 0008).
 - The platform PostgreSQL needs its own backup, restore and upgrade policy: see issue #17.
 

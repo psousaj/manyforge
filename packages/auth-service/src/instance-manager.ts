@@ -33,6 +33,17 @@ const OPERATOR_HEADROOM = 5;
 export const MIN_AVAILABLE_CONNECTIONS =
   MAX_INSTANCES * POOL_MAX + ADMIN_POOL_CONNECTIONS + PROVISION_EXTRA_CONNECTIONS + OPERATOR_HEADROOM;
 /**
+ * What per-project app databases (ADR 0014) add to a server's requirement: the database gate lets at most 16 tenant connections through at
+ * once (HAProxy `maxconn` of the backend), and the app-database provisioner holds at most 2 admin connections (the lock session and the
+ * project-database session). 16 + 2 = 18; auth + app databases = 85 + 18 = 103, which the platform PostgreSQL's `max_connections = 110`
+ * (with 3 superuser-reserved) covers.
+ */
+export const APP_DATABASE_GATE_CONNECTIONS = 16;
+export const APP_DATABASE_ADMIN_CONNECTIONS = 2;
+export const APP_DATABASE_ADDITIONAL_CONNECTIONS = APP_DATABASE_GATE_CONNECTIONS + APP_DATABASE_ADMIN_CONNECTIONS;
+export const MIN_AVAILABLE_CONNECTIONS_WITH_APP_DATABASES = MIN_AVAILABLE_CONNECTIONS + APP_DATABASE_ADDITIONAL_CONNECTIONS;
+
+/**
  * The `max_connections` PostgreSQL needs for that: the connections above plus the ones the server
  * keeps back for superusers (`superuser_reserved_connections`) and for `pg_use_reserved_connections`
  * members (`reserved_connections`), neither of which an ordinary role can use. Both are read from

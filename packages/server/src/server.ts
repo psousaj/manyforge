@@ -18,18 +18,9 @@ import { chmod, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DEFAULT_ARTIFACT_LIMITS, type AnyArtifactStore, type ArtifactLimits } from "@manyforge/artifacts";
 import { openConfiguredArtifactStore } from "./blob-store";
-import {
-  AuthCapacityError,
-  AuthInstanceManager,
-  AuthProvisioner,
-  createAuthCrypto,
-  verifyConnectionCapacity,
-} from "@manyforge/auth-service";
-import {
-  DataCapacityError,
-  DataProvisioner,
-  verifyDataConnectionCapacity,
-} from "@manyforge/data-service";
+import { AuthInstanceManager, AuthProvisioner, createAuthCrypto } from "@manyforge/auth-service";
+import { DataProvisioner } from "@manyforge/data-service";
+import { capacityCheckFor, startCapacityWatch, type CapacityWatch } from "./pg-capacity";
 import {
   canonicalIp,
   createDynamicHosting,
@@ -504,6 +495,8 @@ async function prepareDataRoot(dataRoot: string): Promise<string> {
 type AuthRuntime = {
   readonly manager: AuthInstanceManager;
   readonly admin: AuthAdmin;
+  /** The startup capacity check of the platform PostgreSQL, retried in the background while it cannot be reached. */
+  readonly capacity: CapacityWatch;
   readonly reconcileInBackground: () => void;
   readonly close: () => Promise<void>;
 };
@@ -520,16 +513,12 @@ async function startAuth(
   storage: Storage,
   customOrigin: (projectId: string) => string | undefined,
 ): Promise<AuthRuntime> {
-  try {
-    // With Data on, one check covers both: auth's requirement plus what data adds.
-    if (config.dataEnabled === true) await verifyDataConnectionCapacity(auth.databaseUrl);
-    else await verifyConnectionCapacity(auth.databaseUrl);
-  } catch (error) {
-    if (error instanceof AuthCapacityError || error instanceof DataCapacityError) {
-      throw new Error(error.message);
-    }
-    console.error("manyforge-auth: PostgreSQL is not reachable at startup; auth requests answer 503 until it is");
-  }
+  // One check covers auth plus whatever is on (Data, app databases). Too few connections refuses to start; an unreachable PostgreSQL does not,
+  // and is retried in the background until it answers.
+  const capacity = await startCapacityWatch({
+    ...capacityCheckFor(auth.databaseUrl, { data: config.dataEnabled === true, appDatabases: config.appDatabase !== undefined }),
+    log: (line) => console.error(line),
+  });
   if (auth.trustedProxies.length === 0) {
     console.error(
       "manyforge-auth: MANYFORGE_TRUSTED_PROXIES is not set; rate limits use the connecting address, which is a proxy's behind one (required before customer exposure)",
@@ -558,11 +547,13 @@ async function startAuth(
       },
     });
   } catch (error) {
+    capacity.stop();
     await provisioner.close();
     throw error;
   }
   return {
     manager,
+    capacity,
     admin: { store, provisioner, crypto, retire: (projectId) => manager.retire(projectId) },
     reconcileInBackground: () => {
       provisioner.reconcile().then(
@@ -575,6 +566,7 @@ async function startAuth(
       );
     },
     close: async () => {
+      capacity.stop();
       await manager.close();
       await provisioner.close();
     },
