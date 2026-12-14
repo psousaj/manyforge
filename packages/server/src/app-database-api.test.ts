@@ -109,6 +109,38 @@ describe("app databases not configured", () => {
 });
 
 describe("provisioning", () => {
+  test("new allocations are refused unless PostgreSQL capacity is healthy", async () => {
+    const env = await make();
+    const project = await createProject(env);
+    (env.appDatabase as unknown as { capacityState: () => string }).capacityState = () => "pending";
+
+    const reply = await db(env, project.id, project.token, "POST");
+
+    expect(reply.status).toBe(409);
+    expect(reply.json.error.code).toBe("app_database_capacity");
+    expect(reply.json.error.details.reason).toBe("postgres_connections");
+    expect(env.appDatabase?.store.list(project.id)).toEqual([]);
+  });
+
+  test("DATABASE_URL reservation is atomic against a concurrent environment update", async () => {
+    const env = await make();
+    const project = await createProject(env);
+    const hold = env.appDatabase!.holdProvisioning();
+    const creating = db(env, project.id, project.token, "POST");
+    await hold.entered;
+    const updating = api(env.server, `/v1/projects/${project.id}/env`, project.token, "PATCH", {
+      scope: "production",
+      set: { DATABASE_URL: "postgres://tenant-owned" },
+      unset: [],
+    });
+    hold.release();
+
+    const [created, updated] = await Promise.all([creating, updating]);
+    expect(created.status).toBe(200);
+    expect(updated.status).toBe(409);
+    expect(updated.json.error.code).toBe("env_name_managed");
+  });
+
   test("provisions both scopes, idempotently, with fixed fields and a redacted URL", async () => {
     const env = await make();
     const project = await createProject(env);
@@ -236,6 +268,43 @@ describe("provisioning", () => {
 });
 
 describe("rotation", () => {
+  test("does not report rotation success until production has converged to the rotated credential", async () => {
+    const env = await make({ hosting: {} });
+    const project = await provisioned(env);
+    let enter!: () => void;
+    let finish!: (outcome: { ok: true; changed: boolean; release: undefined; rolloutId: undefined }) => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const held = new Promise<{ ok: true; changed: boolean; release: undefined; rolloutId: undefined }>((resolve) => (finish = resolve));
+    env.hosting!.supervisor.recycleProduction = async () => {
+      enter();
+      return held;
+    };
+    let settled = false;
+    const rotating = db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate").then((reply) => {
+      settled = true;
+      return reply;
+    });
+
+    await entered;
+    await Bun.sleep(10);
+    expect(settled).toBe(false);
+    finish({ ok: true, changed: true, release: undefined, rolloutId: undefined });
+    expect((await rotating).status).toBe(200);
+  });
+
+  test("reports convergence failure after rotation rather than a false success", async () => {
+    const env = await make({ hosting: {} });
+    const project = await provisioned(env);
+    env.hosting!.supervisor.recycleProduction = async () => ({ ok: false, reason: "closed" });
+
+    const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
+
+    expect(reply.status).toBe(503);
+    expect(reply.json.error.code).toBe("app_database_workload_convergence_failed");
+    expect(reply.headers.get("retry-after")).toBe("5");
+    expect(env.appDatabase!.store.get(project.id, "production")!.secretVersion).toBe(2);
+  });
+
   test("rotates one scope, bumps secret_version, and returns the same fixed view", async () => {
     const env = await make();
     const project = await provisioned(env);

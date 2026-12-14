@@ -5,7 +5,7 @@ import { DEFAULT_DATABASE_QUOTA_BYTES, QUOTA_WARN_RATIO } from "./limits";
 import { AppDatabaseQuotaWatcher } from "./quota-watcher";
 
 const projectId = "prj_00000000-0000-4000-8000-000000000001";
-const row = (quotaBytes = DEFAULT_DATABASE_QUOTA_BYTES, sizeBytes: number | null = null, state: "ready" | "suspended" = "ready") => ({
+const row = (quotaBytes = DEFAULT_DATABASE_QUOTA_BYTES, sizeBytes: number | null = null, state: "ready" | "suspended" | "failed" = "ready") => ({
   projectId,
   scope: "production" as const,
   dbName: "mfp_00000000000040008000000000000001",
@@ -47,12 +47,17 @@ function fixture(initial = row()) {
     totals: () => ({ count: 1, quotaBytes: current.quotaBytes, sizeBytes: current.sizeBytes ?? 0 }),
   };
   const statements: string[] = [];
+  let roleLogin = initial.state !== "suspended";
   const pool = {
     query: async (text: string, values?: unknown[]) => {
       statements.push(`${text.trim()} ${JSON.stringify(values ?? [])}`);
       if (text.includes("pg_database_size")) return { rows: [{ size_bytes: String(current.sizeBytes ?? 0) }] };
-      return { rows: [] };
-    },
+      if (text.includes("ALTER ROLE") && text.includes("NOLOGIN")) roleLogin = false;
+      if (text.includes("ALTER ROLE") && text.includes("LOGIN")) roleLogin = true;
+      if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: roleLogin }] };
+        if (text.includes("count(*)::text")) return { rows: [{ count: "0" }] };
+        return { rows: [] };
+      },
   };
   return {
     watcher: new AppDatabaseQuotaWatcher({
@@ -66,6 +71,91 @@ function fixture(initial = row()) {
 }
 
 describe("app database quota watcher", () => {
+  test("a failed measurement for one database does not prevent checking the next database", async () => {
+    const first = row();
+    const second = { ...row(), projectId: "prj_00000000-0000-4000-8000-000000000002", scope: "preview" as const, dbName: "mfp_second" };
+    const measured: string[] = [];
+    const errors: unknown[] = [];
+    const store = {
+      listAll: () => [first, second],
+      get: (id: string) => id === first.projectId ? first : second,
+      recordSize: () => true,
+      suspend: () => true,
+      resume: () => true,
+      setQuota: () => undefined,
+      totals: () => ({ count: 2, quotaBytes: first.quotaBytes + second.quotaBytes, sizeBytes: 0 }),
+    };
+    const pool = {
+      query: async (text: string, values?: unknown[]) => {
+        if (!text.includes("pg_database_size")) {
+          if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: true }] };
+          return { rows: [] };
+        }
+        const database = String(values?.[0]);
+        measured.push(database);
+        if (database === first.dbName) throw new Error("permission denied");
+        return { rows: [{ size_bytes: "12" }] };
+      },
+    };
+    const watcher = new AppDatabaseQuotaWatcher({
+      store: store as never,
+      pool: pool as never,
+      onError: (error) => errors.push(error),
+    });
+
+    await watcher.checkOnce();
+
+    expect(measured).toEqual([first.dbName, second.dbName]);
+    expect(errors).toHaveLength(1);
+    await watcher.close();
+  });
+
+  test("a failed reconciliation does not poison a concurrent operator update or the next pass", async () => {
+    let current = row(DEFAULT_DATABASE_QUOTA_BYTES, 2, "suspended");
+    let failList = true;
+    let measured = 0;
+    let roleLogin = false;
+    const store = {
+      listAll: () => {
+        if (failList) {
+          failList = false;
+          throw new Error("transient pass failure");
+        }
+        return [current];
+      },
+      get: () => current,
+      recordSize: () => true,
+      suspend: () => true,
+      resume: () => true,
+      setQuota: (_project: string, _scope: string, quotaBytes: number) => {
+        current = { ...current, quotaBytes };
+        return current;
+      },
+      totals: () => ({ count: 1, quotaBytes: current.quotaBytes, sizeBytes: current.sizeBytes ?? 0 }),
+    };
+    const pool = {
+      query: async (text: string) => {
+        if (text.includes("pg_database_size")) {
+          measured += 1;
+          return { rows: [{ size_bytes: "2" }] };
+        }
+        if (text.includes("ALTER ROLE") && text.includes("LOGIN") && !text.includes("NOLOGIN")) roleLogin = true;
+        if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: roleLogin }] };
+        if (text.includes("count(*)::text")) return { rows: [{ count: "0" }] };
+        return { rows: [] };
+      },
+    };
+    const watcher = new AppDatabaseQuotaWatcher({ store: store as never, pool: pool as never });
+    const failedPass = watcher.checkOnce();
+    const update = watcher.setQuota(projectId, "production", DEFAULT_DATABASE_QUOTA_BYTES * 2);
+
+    await expect(failedPass).rejects.toThrow("transient pass failure");
+    await expect(update).resolves.toMatchObject({ quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 });
+    await expect(watcher.checkOnce()).resolves.toBeUndefined();
+    expect(measured).toBe(2);
+    await watcher.close();
+  });
+
   test("records database size and flags at 80% without disabling the role", async () => {
     const warningSize = Math.floor(DEFAULT_DATABASE_QUOTA_BYTES * QUOTA_WARN_RATIO);
     const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, warningSize));
@@ -80,6 +170,15 @@ describe("app database quota watcher", () => {
     const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES));
     await f.watcher.checkOnce();
     expect(f.events).toContain("suspended");
+    expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
+    expect(f.statements.some((statement) => statement.includes("pg_terminate_backend"))).toBe(true);
+    await f.watcher.close();
+  });
+
+  test("still closes and meters a writable database when its lifecycle state is failed", async () => {
+    const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES, "failed"));
+    await f.watcher.checkOnce();
+    expect(f.store.get().sizeBytes).toBe(DEFAULT_DATABASE_QUOTA_BYTES);
     expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
     expect(f.statements.some((statement) => statement.includes("pg_terminate_backend"))).toBe(true);
     await f.watcher.close();

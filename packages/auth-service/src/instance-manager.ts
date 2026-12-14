@@ -137,8 +137,13 @@ function sessionTokenFromCookie(header: string | null): string | undefined {
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
     if (eq !== -1 && part.slice(0, eq).trim() === SESSION_TOKEN_COOKIE_NAME) {
-      const value = part.slice(eq + 1).trim();
-      return value === "" ? undefined : value;
+      const raw = part.slice(eq + 1).trim();
+      if (raw === "") return undefined;
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
     }
   }
   return undefined;
@@ -237,6 +242,7 @@ export class AuthInstanceManager implements AuthRoutes {
   readonly #clientBuckets: TokenBuckets;
   /** Per-project session-resolution cache (ADR 0014 B6): `projectId -> sha256(token) -> {at, value}`, capped and TTL'd. */
   readonly #sessionCache = new Map<string, Map<string, { readonly at: number; readonly value: SessionResolution }>>();
+  readonly #sessionGeneration = new Map<string, number>();
   readonly #maxInstances: number;
   readonly #idleEvictMs: number;
   readonly #clock: () => number;
@@ -364,18 +370,22 @@ export class AuthInstanceManager implements AuthRoutes {
    * - A cache miss charges the project's token bucket; an empty bucket answers `unavailable` (fail closed).
    * - Otherwise Better Auth's `getSession` resolves the token; a null answer is `anonymous`.
    */
-  async resolveSession(projectId: string, cookieHeader: string | null, surface: "site" | "preview"): Promise<SessionResolution> {
+  async resolveSession(projectId: string, cookieHeader: string | null, surface: "site" | "preview", clientIp?: string): Promise<SessionResolution> {
     void surface;
     if (this.#closed) return "unavailable";
     const row = this.#options.store.get(projectId);
     if (row === undefined || !row.enabled || row.state !== "ready") return "disabled";
     const token = sessionTokenFromCookie(cookieHeader);
     if (token === undefined) return "anonymous";
+    // The gateway-derived client address is charged before the project bucket to preserve per-client fairness.
+    const client = clientBucketKey(clientIp ?? null);
+    if (!this.#clientBuckets.take(`${projectId}|${client}`)) return "unavailable";
     const hash = createHash("sha256").update(token).digest("hex");
     let cache = this.#sessionCache.get(projectId);
     if (cache !== undefined) {
       const hit = cache.get(hash);
-      if (hit !== undefined && this.#clock() - hit.at < SESSION_CACHE_TTL_MS) {
+      const expiresAt = typeof hit?.value === "object" ? Date.parse(hit.value.expiresAt) : Number.POSITIVE_INFINITY;
+      if (hit !== undefined && this.#clock() - hit.at < SESSION_CACHE_TTL_MS && expiresAt > this.#clock()) {
         // Bump recency: it is the most recently used entry.
         cache.delete(hash);
         cache.set(hash, hit);
@@ -384,13 +394,17 @@ export class AuthInstanceManager implements AuthRoutes {
     }
     if (!this.#buckets.take(projectId)) return "unavailable";
 
+    const generation = this.#sessionGeneration.get(projectId) ?? 0;
     let resolution: SessionResolution;
+    let leased: Entry | undefined;
     try {
       const headers = new Headers({ cookie: cookieHeader ?? "" });
       const lookup = this.#options.sessionLookup;
-      const entry = lookup === undefined ? await this.#acquire(projectId, row) : undefined;
-      const result = lookup !== undefined ? await lookup(projectId, headers) : await (entry as Entry).auth.api.getSession({ headers });
+      leased = lookup === undefined ? await this.#acquire(projectId, row) : undefined;
+      if (leased !== undefined) leased.inFlight++;
+      const result = lookup !== undefined ? await lookup(projectId, headers) : await (leased as Entry).auth.api.getSession({ headers });
       if (result === null) resolution = "anonymous";
+      else if (new Date(result.session.expiresAt).getTime() <= this.#clock()) resolution = "anonymous";
       else {
         resolution = {
           userId: result.user.id,
@@ -403,9 +417,13 @@ export class AuthInstanceManager implements AuthRoutes {
       }
     } catch {
       resolution = "unavailable";
+    } finally {
+      if (leased !== undefined) this.#settled(leased);
     }
     cache = this.#sessionCache.get(projectId) ?? new Map();
-    cache.set(hash, { at: this.#clock(), value: resolution });
+    if ((this.#sessionGeneration.get(projectId) ?? 0) === generation) {
+      cache.set(hash, { at: this.#clock(), value: resolution });
+    }
     while (cache.size > SESSION_CACHE_MAX) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
@@ -419,6 +437,7 @@ export class AuthInstanceManager implements AuthRoutes {
   #evictSession(projectId: string, token: string): void {
     const hash = createHash("sha256").update(token).digest("hex");
     this.#sessionCache.get(projectId)?.delete(hash);
+    this.#sessionGeneration.set(projectId, (this.#sessionGeneration.get(projectId) ?? 0) + 1);
   }
 
   /**

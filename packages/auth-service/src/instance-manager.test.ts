@@ -90,7 +90,7 @@ describe("connection requirement", () => {
 
 describe("resolveSession (ADR 0014 B6)", () => {
   const USER = { id: "u1", email: "a@example.com", name: "Ada", emailVerified: true };
-  const resolved = (manager: AuthInstanceManager, token: string) => manager.resolveSession(PROJECT, cookieWith(token), "site");
+  const resolved = (manager: AuthInstanceManager, token: string, clientIp?: string) => manager.resolveSession(PROJECT, cookieWith(token), "site", clientIp);
 
   test("auth not enabled or ready for the project is disabled", async () => {
     const manager = resolveManager(async () => null, () => undefined);
@@ -133,6 +133,37 @@ describe("resolveSession (ADR 0014 B6)", () => {
     await manager.close();
   });
 
+  test("a cached session is not returned after its own expiresAt", async () => {
+    let now = 1_000_000;
+    let looked = 0;
+    const manager = resolveManager(
+      async () => {
+        looked += 1;
+        if (now >= 1_001_000) return null;
+        return { session: { id: "s1", expiresAt: new Date(1_001_000) }, user: USER };
+      },
+      () => READY_ROW,
+      () => now,
+    );
+    expect(await resolved(manager, "expiring-token")).toMatchObject({ userId: "u1" });
+    now += 1_001;
+    expect(await resolved(manager, "expiring-token")).toBe("anonymous");
+    expect(looked).toBe(2);
+    await manager.close();
+  });
+
+  test("percent-encoded cookie values use the same canonical token cache key as Better Auth", async () => {
+    let looked = 0;
+    const manager = resolveManager(async () => {
+      looked += 1;
+      return { session: { id: "s1", expiresAt: new Date(Date.now() + 60_000) }, user: USER };
+    });
+    await manager.resolveSession(PROJECT, cookieWith("a%2Fb"), "site");
+    await manager.resolveSession(PROJECT, cookieWith("a/b"), "site");
+    expect(looked).toBe(1);
+    await manager.close();
+  });
+
   test("a null lookup is anonymous (and cached)", async () => {
     let looked = 0;
     const manager = resolveManager(async () => {
@@ -149,13 +180,27 @@ describe("resolveSession (ADR 0014 B6)", () => {
     let looked = 0;
     const manager = resolveManager(async () => {
       looked += 1;
-      return { session: { id: "s", expiresAt: new Date() }, user: USER };
+      return { session: { id: "s", expiresAt: new Date(Date.now() + 60_000) }, user: USER };
     });
     // The project budget is 50 requests per second: 50 distinct tokens drain it; the 51st is refused.
-    for (let i = 0; i < 50; i++) expect(await resolved(manager, `token-${i}`)).toMatchObject({ userId: "u1" });
+    for (let i = 0; i < 50; i++) expect(await resolved(manager, `token-${i}`, `203.0.${Math.floor(i / 256)}.${i % 256}`)).toMatchObject({ userId: "u1" });
     expect(looked).toBe(50);
-    expect(await resolved(manager, "token-51")).toBe("unavailable");
+    expect(await resolved(manager, "token-51", "203.0.1.51")).toBe("unavailable");
     expect(looked).toBe(50); // nothing was looked up
+    await manager.close();
+  });
+
+  test("session lookups charge the gateway-derived client bucket before the project bucket", async () => {
+    let looked = 0;
+    const manager = resolveManager(async () => {
+      looked += 1;
+      return { session: { id: "s", expiresAt: new Date(Date.now() + 60_000) }, user: USER };
+    });
+    for (let i = 0; i < 10; i++) {
+      expect(await manager.resolveSession(PROJECT, cookieWith(`client-${i}`), "site", "203.0.113.41")).toMatchObject({ userId: "u1" });
+    }
+    expect(await manager.resolveSession(PROJECT, cookieWith("client-over-limit"), "site", "203.0.113.41")).toBe("unavailable");
+    expect(looked).toBe(10);
     await manager.close();
   });
 });

@@ -106,7 +106,7 @@ export type CreateServerOptions = TuningOptions & {
    * Resolves the signed-in user for SSR apps (ADR 0014 B6). Present exactly when `auth` is configured; the dynamic
    * proxy sets `x-manyforge-auth-state`/`x-manyforge-auth-user` on every proxied request.
    */
-  readonly resolveSession?: (projectId: string, cookieHeader: string | null, surface: "site" | "preview") => Promise<SessionLookup>;
+  readonly resolveSession?: (projectId: string, cookieHeader: string | null, surface: "site" | "preview", clientIp: string | undefined) => Promise<SessionLookup>;
   /** The management API's side of ManyForge Auth (enable, providers). Without it those routes answer `503 auth_unavailable`. */
   readonly authAdmin?: AuthAdmin;
   /** The management API's side of the per-project app databases (ADR 0014). Without it those routes answer `503 app_database_unavailable`. */
@@ -630,12 +630,15 @@ function startData(auth: NonNullable<ServerConfig["auth"]>, storage: Storage): D
  */
 /** The environment variable a workload receives for its app database (ADR 0014). */
 const APP_DATABASE_ENV_NAME = "DATABASE_URL";
+/** Read-only mount of the PostgreSQL data volume. Only statfs is called; the platform never reads database files. */
+const APP_DATABASE_DATA_VOLUME_PATH = "/run/manyforge-pgdata";
 
 type AppDatabaseRuntime = {
   readonly admin: AppDatabaseAdmin;
   readonly managed: ManagedEnvSource;
-  readonly reconcileInBackground: () => void;
+  readonly reconcileBeforeHosting: () => Promise<void>;
   readonly startQuotaWatcher: () => void;
+  readonly setCapacityWatch: (watch: CapacityWatch) => void;
   readonly close: () => Promise<void>;
 };
 
@@ -665,8 +668,12 @@ function startAppDatabase(
   const quotaWatcher = new AppDatabaseQuotaWatcher({
     store,
     pool: provisioner.adminPool,
+    withScopeLock: (projectId, scope, work) => provisioner.withScopeLock(projectId, scope, work),
     onError: () => console.error("manyforge-appdb: quota check failed"),
+    onMeasurementFailure: (row) =>
+      console.error(`manyforge-appdb: ALERT quota measurement stale for ${row.projectId}/${row.scope}`),
   });
+  let capacityWatch: CapacityWatch | undefined;
   // The password never leaves the supervisor's frame: it is handed to the guest process and fed to the log redactor, nothing stores or returns it.
   const managed: ManagedEnvSource = {
     forScope(projectId, scope) {
@@ -687,22 +694,22 @@ function startAppDatabase(
       envName: APP_DATABASE_ENV_NAME,
       setQuota: (projectId, scope, quotaBytes) => quotaWatcher.setQuota(projectId, scope, quotaBytes),
       diskCapacity: () => {
-        const fs = statfsSync(config.dataRoot);
+        const fs = statfsSync(APP_DATABASE_DATA_VOLUME_PATH);
         return { freeBytes: Number(fs.bavail) * Number(fs.bsize), floorBytes: config.runtime!.hosting.minFreeDiskBytes };
       },
+      capacityState: () => capacityWatch?.state() ?? "pending",
     },
     managed,
-    reconcileInBackground: () => {
-      provisioner.reconcile().then(
-        (report) => {
-          if (report.attempted > 0) {
-            console.error(`manyforge-appdb: reconciled ${report.attempted} database(s), ${report.failed.length} failed`);
-          }
-        },
-        () => console.error("manyforge-appdb: reconcile failed"),
-      );
+    reconcileBeforeHosting: async () => {
+      const report = await provisioner.reconcile();
+      if (report.attempted > 0) {
+        console.error(`manyforge-appdb: reconciled ${report.attempted} database(s), ${report.failed.length} failed`);
+      }
     },
     startQuotaWatcher: () => quotaWatcher.start(),
+    setCapacityWatch: (watch) => {
+      capacityWatch = watch;
+    },
     close: async () => {
       await quotaWatcher.close();
       await provisioner.close();
@@ -758,6 +765,12 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
           ? startAppDatabase(config, config.auth, config.appDatabase, config.secretsKey, storage)
           : undefined;
       appDatabaseRuntime = appDatabase;
+    }
+    if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage, (projectId) => domainsService?.primaryOrigin(projectId));
+    if (authRuntime !== undefined) appDatabaseRuntime?.setCapacityWatch(authRuntime.capacity);
+    // Resolve pending credentials before the hosting adapter or supervisor can restore persisted production instances.
+    await appDatabaseRuntime?.reconcileBeforeHosting();
+    if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && envBox !== undefined) {
       // Opens the adapter (its lock, the SDK, KVM) before anything is bound: a failure here is a refusal to start.
       const { startHostingRuntime } = await import("./hosting-runtime");
       hostingRuntime = await startHostingRuntime({
@@ -766,10 +779,9 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
         storage,
         artifacts,
         envBox,
-        ...(appDatabase !== undefined ? { managed: appDatabase.managed } : {}),
+        ...(appDatabaseRuntime !== undefined ? { managed: appDatabaseRuntime.managed } : {}),
       });
     }
-    if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage, (projectId) => domainsService?.primaryOrigin(projectId));
     if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
     const domains: DomainsSetup | undefined =
       config.domains === undefined
@@ -797,8 +809,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
         ? {
             auth: authRuntime.manager,
             authAdmin: authRuntime.admin,
-            resolveSession: async (projectId, cookieHeader, surface): Promise<SessionLookup> => {
-              const resolution = await authRuntime!.manager.resolveSession(projectId, cookieHeader, surface);
+            resolveSession: async (projectId, cookieHeader, surface, clientIp): Promise<SessionLookup> => {
+              const resolution = await authRuntime!.manager.resolveSession(projectId, cookieHeader, surface, clientIp);
               if (typeof resolution === "string") return { state: resolution };
               return {
                 state: "authenticated",
@@ -853,7 +865,6 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     }
     authRuntime?.reconcileInBackground();
     dataRuntime?.reconcileInBackground();
-    appDatabaseRuntime?.reconcileInBackground();
     appDatabaseRuntime?.startQuotaWatcher();
     // Lists the provider's hostnames once (reporting orphans), then checks due domains every minute.
     domainReconciler?.start();

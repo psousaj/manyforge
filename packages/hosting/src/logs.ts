@@ -32,11 +32,10 @@ export class CompiledRedaction {
   readonly longest: number;
   readonly multiline: boolean;
 
-  constructor(values: Readonly<Record<string, string>>) {
+  constructor(values: Readonly<Record<string, string>> | ReadonlyArray<{ readonly name: string; readonly value: string }>) {
     redactionStats.compiled += 1;
-    this.secrets = Object.entries(values)
-      .filter(([, value]) => value.length >= MIN_REDACTED_VALUE_LENGTH)
-      .map(([name, value]) => ({ name, value }))
+    this.secrets = (Array.isArray(values) ? [...values] : Object.entries(values).map(([name, value]) => ({ name, value })))
+      .filter(({ value }) => value.length >= MIN_REDACTED_VALUE_LENGTH)
       .sort((a, b) => b.value.length - a.value.length || (a.name < b.name ? -1 : 1));
     this.source = this.secrets.length === 0 ? undefined : this.secrets.map((secret) => escapeRegex(secret.value)).join("|");
     this.longest = this.secrets.length === 0 ? 0 : (this.secrets[0] as { value: string }).value.length;
@@ -44,7 +43,9 @@ export class CompiledRedaction {
   }
 }
 
-export const compileRedaction = (values: Readonly<Record<string, string>>): CompiledRedaction => new CompiledRedaction(values);
+export const compileRedaction = (
+  values: Readonly<Record<string, string>> | ReadonlyArray<{ readonly name: string; readonly value: string }>,
+): CompiledRedaction => new CompiledRedaction(values);
 
 /**
  * Replaces every occurrence of an environment value of at least four characters with `[REDACTED:NAME]` in a
@@ -65,7 +66,7 @@ export class Redactor {
   readonly #multiline: boolean;
   #held = "";
 
-  constructor(values: Readonly<Record<string, string>> | CompiledRedaction) {
+  constructor(values: Readonly<Record<string, string>> | ReadonlyArray<{ readonly name: string; readonly value: string }> | CompiledRedaction) {
     const compiled = values instanceof CompiledRedaction ? values : new CompiledRedaction(values);
     this.#secrets = compiled.secrets;
     // One regular expression object per redactor (it carries `lastIndex`); the compilation work is the shared part.

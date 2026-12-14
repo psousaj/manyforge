@@ -50,17 +50,26 @@ describe("the PostgreSQL image", () => {
     expect(harness).toContain(`"17": "${image}"`);
   });
 
-  test("runs as uid 999 and starts through the clean-environment entrypoint", () => {
+  test("runs as uid 999 and starts through an unconditional clean-environment wrapper", () => {
     const dockerfile = read("deploy/postgres/Dockerfile");
     expect(dockerfile).toContain("USER 999:999");
     expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/mf-entrypoint"]');
     const entry = read("deploy/postgres/mf-entrypoint.sh");
-    const clean = /exec env -i([\s\S]*?)"\$0"/.exec(entry)?.[1] ?? "";
-    // Exactly these variables survive (plus the guard that stops the re-exec from looping).
-    expect([...clean.matchAll(/^\s*([A-Z_]+)=/gm)].map((m) => m[1])).toEqual(["PATH", "LANG", "PGDATA", "MF_PG_ADMIN_PASSWORD", "MF_ENTRYPOINT_CLEAN"]);
-    expect(entry).toContain("unset MF_PG_ADMIN_PASSWORD");
-    expect(entry).toContain("--locale-provider=builtin");
-    expect(entry).toContain("--builtin-locale=C.UTF-8");
+    expect(entry).toContain("exec /usr/bin/env -i");
+    expect(entry).toContain("/usr/local/bin/mf-postgres-start");
+    expect(entry).not.toContain("MF_ENTRYPOINT_CLEAN");
+    const impl = read("deploy/postgres/mf-postgres-start.sh");
+    expect(impl).toContain("unset MF_PG_ADMIN_PASSWORD");
+    expect(impl).toContain("--locale-provider=builtin");
+    expect(impl).toContain("--builtin-locale=C.UTF-8");
+  });
+
+  test("clears Coolify's environment before either HAProxy or PostgreSQL starts", () => {
+    const dockerfile = read("deploy/pg-gate/Dockerfile");
+    expect(dockerfile).toContain('ENTRYPOINT ["/usr/bin/env", "-i"');
+    expect(dockerfile).toContain('"haproxy"');
+    expect(read("deploy/postgres/mf-entrypoint.sh")).toContain("exec /usr/bin/env -i");
+    expect(read("deploy/postgres/mf-entrypoint.sh")).not.toContain("MF_ENTRYPOINT_CLEAN");
   });
 
   test("init.sql creates the least-privilege admin the preflight accepts and removes every other way in", () => {
@@ -70,10 +79,12 @@ describe("the PostgreSQL image", () => {
     expect(sql).toContain("REVOKE CONNECT, TEMPORARY ON DATABASE template1 FROM PUBLIC");
     expect(sql).toContain("GRANT CONNECT ON DATABASE postgres TO mf_admin");
     expect(sql).toContain("GRANT pg_signal_backend TO mf_admin");
+    expect(sql).toContain("GRANT pg_read_all_stats TO mf_admin");
     expect(sql).toContain("GRANT SET ON PARAMETER temp_file_limit TO mf_admin");
     expect(sql).toContain("ALTER ROLE postgres PASSWORD NULL");
-    // The password comes from the environment, never from a literal or the command line.
+    expect(sql).toContain("PASSWORD :'admin_password'");
     expect(sql).toContain("\\getenv admin_password MF_PG_ADMIN_PASSWORD");
+    expect(read("deploy/postgres/mf-postgres-start.sh")).not.toContain("admin_password=$MF_PG_ADMIN_PASSWORD");
     expect(sql).not.toMatch(/PASSWORD\s+'[^']/);
   });
 
@@ -89,6 +100,7 @@ describe("the PostgreSQL image", () => {
     expect(max).toBe(110);
     expect(max - 3).toBeGreaterThanOrEqual(MIN_AVAILABLE_CONNECTIONS + APP_DATABASE_ADDITIONAL_CONNECTIONS);
     expect(setting(pgConf, "log_statement")).toBe("none");
+    expect(setting(pgConf, "log_min_error_statement")).toBe("panic");
     expect(setting(pgConf, "ssl")).toBe("off");
   });
 
@@ -183,6 +195,7 @@ describe("docker-compose.coolify.yml", () => {
 
   test("the socket volume is read-only in manyforge and read-write in postgres; the start order never waits for health", () => {
     expect(manyforge?.volumes).toContain("manyforge-pg-socket:/run/manyforge-pg:ro");
+    expect(manyforge?.volumes).toContain("manyforge-pg:/run/manyforge-pgdata:ro");
     expect(postgres?.volumes).toContain("manyforge-pg-socket:/run/manyforge-pg");
     expect(postgres?.volumes).toContain("manyforge-pg:/var/lib/postgresql/data");
     expect(manyforge?.depends_on).toEqual({ postgres: { condition: "service_started" } });
@@ -196,8 +209,10 @@ describe("docker-compose.coolify.yml", () => {
     expect(env.MANYFORGE_APP_DATABASE_ADDRESS).toBe("${MANYFORGE_APP_DATABASE_ADDRESS:-}");
     // The password itself goes to postgres only, and no non-ManyForge variable carries the MANYFORGE_ prefix.
     expect(Object.keys(env)).not.toContain("MF_PG_ADMIN_PASSWORD");
-    expect(Object.keys(postgres?.environment ?? {})).toEqual(["MF_PG_ADMIN_PASSWORD"]);
+    expect(Object.keys(postgres?.environment ?? {}).sort()).toEqual(["MF_PG_ADMIN_PASSWORD", "MF_SMOKE_CANARY"]);
     expect(postgres?.environment?.MF_PG_ADMIN_PASSWORD).toBe("${MF_PG_ADMIN_PASSWORD:-}");
+    expect(postgres?.environment?.MF_SMOKE_CANARY).toBe("${MF_SMOKE_CANARY:-}");
+    expect(compose.services["pg-gate"]?.environment?.MF_SMOKE_CANARY).toBe("${MF_SMOKE_CANARY:-}");
     for (const key of Object.keys(postgres?.environment ?? {})) expect(key.startsWith("MANYFORGE_")).toBe(false);
   });
 

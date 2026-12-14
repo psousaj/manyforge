@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { ManagedEnvSource } from "./managed-env";
 import { liveProduction, settle, startPreview } from "./test-helpers";
 import { harness, type Harness } from "./testing/harness";
+import { Redactor } from "./logs";
 
 const GATE = "10.250.47.2";
 const PASSWORD = "managed-password-9f3a1b2c";
@@ -85,6 +86,20 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     expect(text).toContain("[REDACTED:DATABASE_URL]");
     expect(text).toContain("[REDACTED:DATABASE_PASSWORD]");
     expect(text).not.toContain(PASSWORD);
+  });
+
+  test("redacts tenant and managed passwords with the same label", () => {
+    const tenantPassword = "tenant-pass-9d4a";
+    const managedPassword = "managed-pass-7c2b";
+    const redactor = new Redactor([
+      { name: "DATABASE_PASSWORD", value: tenantPassword },
+      { name: "DATABASE_PASSWORD", value: managedPassword },
+    ]);
+
+    const text = redactor.push(`${tenantPassword} ${managedPassword}`) + redactor.flush();
+    expect(text).not.toContain(tenantPassword);
+    expect(text).not.toContain(managedPassword);
+    expect(text).toContain("[REDACTED:DATABASE_PASSWORD]");
   });
 
   test("a rotation recycles production onto the new credentials", async () => {

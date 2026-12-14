@@ -69,8 +69,10 @@ function isUsableDatabaseUrl(value: string): boolean {
   }
   if (database === "" || database.includes("/")) return false;
   // Only sslmode is understood; any other parameter could silently change connection behaviour.
+  const seen = new Set<string>();
   for (const [key, val] of url.searchParams) {
-    if (key !== "sslmode" || !["disable", "require", "verify-ca", "verify-full"].includes(val)) return false;
+    if (key !== "sslmode" || seen.has(key) || !["disable", "require", "verify-ca", "verify-full"].includes(val)) return false;
+    seen.add(key);
   }
   // A unix socket never leaves the machine, so TLS is neither needed nor possible there: sslmode must then be absent or `disable`.
   if (socketDirectoryOf(url.hostname) !== undefined) {

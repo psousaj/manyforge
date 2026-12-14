@@ -734,7 +734,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "rotate_database_password",
       title: "Rotate database password",
       description:
-        "DESTRUCTIVE to running workloads: replaces one scope's database password with a fresh random one (the old one stops working) and rolls the running instances forward: production is recycled and previews are restarted so none keeps the old password. The password is never returned. Call it when a credential leaked, or on a schedule. Errors: app_database_provisioning_failed/timeout, app_database_busy.",
+        "DESTRUCTIVE to running workloads: replaces one scope's database password with a fresh random one (the old one stops working) and waits for recycling of production/preview instances. app_database_workload_convergence_failed means the credential changed but restart failed; retry after Retry-After. The password is never returned. Call it when a credential leaked, or on a schedule. Errors: app_database_provisioning_failed/timeout, app_database_busy.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID, scope: APP_DATABASE_SCOPE.describe("Which scope's password to rotate") }),
       outputSchema: appDatabaseShape,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },

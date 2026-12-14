@@ -134,7 +134,7 @@ export class AppDatabaseProvisioner {
   readonly #lockWaitMs: number;
   readonly #probe: (connectionString: string) => Promise<boolean>;
   readonly #pool: Pool;
-  readonly #inflight = new Map<string, Promise<AppDatabaseProvisionResult>>();
+  readonly #inflight = new Map<string, { readonly operation: "provision" | "rotate"; readonly promise: Promise<AppDatabaseProvisionResult> }>();
   #queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: AppDatabaseProvisionerOptions) {
@@ -169,6 +169,30 @@ export class AppDatabaseProvisioner {
 
   async close(): Promise<void> {
     await this.#pool.end();
+  }
+
+  /** Runs quota control under exactly the same PostgreSQL advisory lock as provisioning and password rotation. */
+  async withScopeLock<T>(projectId: string, scope: AppDatabaseScope, work: () => Promise<T>): Promise<T> {
+    deriveAppDatabaseNames(projectId, scope);
+    const session: AdminSession = { client: await acquireTrusted(this.#pool, true), broken: false };
+    const lockKey = `manyforge-appdb:${projectId}:${scope}`;
+    let locked = false;
+    try {
+      locked = await this.#acquireLock(session, lockKey);
+      return await work();
+    } finally {
+      if (locked) {
+        try {
+          await session.client.query(
+            "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1::pg_catalog.text, 0::pg_catalog.int8))",
+            [lockKey],
+          );
+        } catch {
+          session.broken = true;
+        }
+      }
+      session.client.release(session.broken ? true : undefined);
+    }
   }
 
   /** The admin pool, for the quota watcher (its second connection). */
@@ -212,12 +236,21 @@ export class AppDatabaseProvisioner {
     return `${projectId}/${scope}`;
   }
 
-  #shared(projectId: string, scope: AppDatabaseScope, work: () => Promise<AppDatabaseProvisionResult>): Promise<AppDatabaseProvisionResult> {
+  #shared(
+    projectId: string,
+    scope: AppDatabaseScope,
+    operation: "provision" | "rotate",
+    work: () => Promise<AppDatabaseProvisionResult>,
+  ): Promise<AppDatabaseProvisionResult> {
     const key = this.#key(projectId, scope);
     const running = this.#inflight.get(key);
-    if (running) return running;
+    if (running) {
+      return running.operation === operation
+        ? running.promise
+        : Promise.resolve({ ok: false, error: { code: "busy" } });
+    }
     const run = work().finally(() => this.#inflight.delete(key));
-    this.#inflight.set(key, run);
+    this.#inflight.set(key, { operation, promise: run });
     return run;
   }
 
@@ -239,7 +272,7 @@ export class AppDatabaseProvisioner {
       if (current.state === "ready") return Promise.resolve({ ok: true, projectId, scope, alreadyReady: true });
       if (current.state === "suspended") return Promise.resolve({ ok: false, error: { code: "suspended" } });
     }
-    return this.#shared(projectId, scope, () =>
+    return this.#shared(projectId, scope, "provision", () =>
       this.#serial(async (): Promise<AppDatabaseProvisionResult> => {
         const unsafe = await this.#preflight();
         if (unsafe !== undefined) return { ok: false, error: unsafe };
@@ -276,7 +309,7 @@ export class AppDatabaseProvisioner {
       if (error instanceof InvalidProjectIdError) return Promise.resolve({ ok: false, error: { code: "invalid_project_id" } });
       throw error;
     }
-    return this.#shared(projectId, scope, () =>
+    return this.#shared(projectId, scope, "rotate", () =>
       this.#serial(async (): Promise<AppDatabaseProvisionResult> => {
         const current = this.#store.get(projectId, scope);
         if (current === undefined || current.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
@@ -308,7 +341,7 @@ export class AppDatabaseProvisioner {
   }
 
   #forced(projectId: string, scope: AppDatabaseScope): Promise<AppDatabaseProvisionResult> {
-    return this.#shared(projectId, scope, () =>
+    return this.#shared(projectId, scope, "provision", () =>
       this.#serial(async (): Promise<AppDatabaseProvisionResult> => {
         const row = this.#store.get(projectId, scope);
         if (row === undefined || row.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
@@ -583,18 +616,14 @@ export class AppDatabaseProvisioner {
     });
   }
 
-  /** Takes the admin's `SET` (and `INHERIT`) on the tenant role back. Best effort here; the stage after it verifies the outcome. */
+  /** Removes the temporary `SET` and `INHERIT` membership; errors fail the run, and reconciliation retries cleanup. */
   async #revokeSet(session: AdminSession, role: string): Promise<void> {
     try {
       await session.client.query(`REVOKE SET OPTION FOR ${quoteAppIdentifier(role)} FROM CURRENT_USER`);
       await session.client.query(`REVOKE INHERIT OPTION FOR ${quoteAppIdentifier(role)} FROM CURRENT_USER`);
-    } catch {
-      // A failed revoke leaves the grant in place; the next run grants and revokes it again, and the stage after this one refuses to go on with it.
-      try {
-        await session.client.query("ROLLBACK");
-      } catch {
-        session.broken = true;
-      }
+    } catch (error) {
+      await rollback(session);
+      throw new StageError("settings_failed", errorCode(error));
     }
   }
 

@@ -10,4 +10,6 @@ COPY --chmod=0644 haproxy.cfg /usr/local/etc/haproxy/haproxy.cfg
 # The base image runs as the unprivileged `haproxy` user (uid 99); the ports are above 1023.
 USER 99:99
 EXPOSE 5432
+# env -i is the fixed, shell-free allowlist: only PATH reaches HAProxy, never variables injected by Coolify.
+ENTRYPOINT ["/usr/bin/env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "haproxy", "-W", "-db", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 CMD ["haproxy", "-c", "-q", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]

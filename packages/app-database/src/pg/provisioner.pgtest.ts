@@ -273,6 +273,26 @@ describe("provisioning", () => {
 });
 
 describe("quota enforcement", () => {
+  test("measures and enforces a second database after the first owner revokes CONNECT", async () => {
+    if (!REAL_HBA) return;
+    const id = newProject();
+    const p = provisioner();
+    await p.ensureBoth(id);
+    const names = deriveAppDatabaseNames(id, "production");
+    await asSuperuser((c) => c.query(`REVOKE CONNECT ON DATABASE ${quoteAppIdentifier(names.database)} FROM ${quoteAppIdentifier(names.role)}`));
+    const preview = store.get(id, "preview");
+    if (preview === undefined) throw new Error("preview row missing");
+    store.setQuota(id, "preview", 1024 * 1024);
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool });
+    quotaWatchers.push(watcher);
+
+    await watcher.checkOnce();
+
+    expect(store.get(id, "production")?.sizeCheckedAt).not.toBeNull();
+    expect(store.get(id, "preview")?.sizeCheckedAt).not.toBeNull();
+    expect(store.get(id, "preview")?.state).toBe("suspended");
+  });
+
   test("suspends an over-quota role and resumes it after an admin raises the quota", async () => {
     const id = newProject();
     const p = provisioner();
@@ -423,6 +443,7 @@ describe("rotation", () => {
     await p.ensureProvisioned(id, "production");
     const before = p.connectionFor(id, "production");
     if (before === undefined) throw new Error("not ready");
+    expect(store.get(id, "production")?.secretVersion).toBe(1);
     const result = await p.rotate(id, "production");
     expect(result).toMatchObject({ ok: true, alreadyReady: false });
     const after = p.connectionFor(id, "production");
@@ -431,6 +452,21 @@ describe("rotation", () => {
     await withClient(after?.url as string, (c) => c.query("SELECT 1"));
     expect(await messageOf(withClient(before.url, (c) => c.query("SELECT 1")))).toMatch(/password authentication failed/);
     expect(store.get(id, "production")).toMatchObject({ state: "ready", secretVersion: 2 });
+  });
+
+  test("rotation does not join an incompatible provisioning operation", async () => {
+    const id = newProject();
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const p = provisioner({ loginProbe: async () => { enter(); await held; return true; } });
+    const provisioning = p.ensureProvisioned(id, "production");
+    await entered;
+
+    expect(await p.rotate(id, "production")).toEqual({ ok: false, error: { code: "busy" } });
+    release();
+    expect((await provisioning).ok).toBe(true);
   });
 
   test("a rotation that fails to verify leaves the intent stored; the next run applies exactly that password", async () => {

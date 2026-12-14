@@ -46,8 +46,11 @@ Egress is denied by default and never relies on an SDK default (the SDK default 
 | `public_internet` | `allowNet` = CIDR complement of the non-public IPv4 ranges (`0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.0.0/24`, documentation ranges, `192.168/16`, `198.18/15`, `224/3`) and of **every address of the host**, discovered from the interfaces at startup plus `extraExcludedAddresses` |
 | `none`, no `ports`, with `privateAddresses` | `outbound: enabled`, `allowNet` = the addresses as `/32`s. The guest needs an interface to reach them, so this is **not** `disabled` |
 | `none`, with `ports` and `privateAddresses` | `allowNet` = the addresses as `/32`s (replaces the sink; an empty list keeps it) |
+
 | `public_internet` with `privateAddresses` | the complement above followed by the addresses as `/32`s (the complement never contains RFC 1918 space, so they cannot overlap) |
 | `allowlist` | rejected with `unsupported_capability` |
+
+`allowNet` authorizes egress to every port on each listed address; it is not a port-level rule. The app-database address is therefore exclusive to the database gate and must never be reused for another service.
 
 `privateAddresses` is validated twice. The contract (`validateSandboxSpec`) accepts only canonical dotted-quad RFC 1918 literals, at most 4, without duplicates (`invalid_destination` per entry, `invalid_network` for the list). The adapter additionally refuses an address that is one of this process's own addresses (discovered interfaces plus `extraExcludedAddresses`) or lies in `192.168.127.0/24`, gvproxy's virtual network inside every guest (its gateway, DNS and the `.254` alias of the host), as `invalid_spec`. Evidence that a gate address is reachable on its one port and nothing else is: [appdb-network-ovh-kvm.md](validation/appdb-network-ovh-kvm.md). Known limits there: every port of the address is reachable (the gate must be the only listener and must filter), and a `none` sandbox that has a private address now has an interface and so the gateway DNS channel described below, which `none` without ports and without private addresses does not.
 

@@ -159,7 +159,7 @@ An Astro SSR or Elysia app that keeps state can use a per-project PostgreSQL dat
 - **The app reads `process.env.DATABASE_URL`.** The agent never sees or sets a password: the platform injects `DATABASE_URL` into the workload in memory and `list_env` shows it as `managed` (it cannot be set with `update_env`, and the database cannot be created while the project has its own `DATABASE_URL`). `get_database` shows the redacted URL.
 - **Migrate at boot, with expand/contract migrations.** A rollback restores an earlier *artifact*, not an earlier schema: the database is never rolled back. Write migrations that add before use and remove only after no release uses them, and run them when the app starts. Keep the connection pool **at most 4** (the database's role limit is 5, and one connection is left for a migration or an operator).
 - **Previews have their own database.** Never point a preview at production's connection string; the platform already gives each scope its own.
-- `rotate_database_password` replaces a scope's password and rolls the running instances forward; call it when a credential leaked. `get_database` (read-only) reports each scope's state; `suspended` means the database is over its quota and an operator must raise it.
+- `rotate_database_password` replaces a scope's password and waits for running-instance recycling. `app_database_workload_convergence_failed` means the credential has changed but restart failed; retry after the server's `Retry-After` delay. `get_database` (read-only) reports each scope's state; `suspended` means the database is over its quota and an operator must raise it.
 
 ## When something fails
 

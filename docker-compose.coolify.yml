@@ -35,11 +35,16 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "127.0.0.1:3080:8080"
     volumes:
       - manyforge-data:/data
       - manyforge-pg-socket:/run/manyforge-pg:ro
+      - manyforge-pg:/run/manyforge-pgdata:ro
     # Only a start order: PostgreSQL being down never blocks hosting (auth answers 503 until it is up).
     depends_on:
       postgres:
@@ -102,6 +107,10 @@ services:
     build:
       context: deploy/postgres
     restart: unless-stopped
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     user: "999:999"
     read_only: true
     tmpfs:
@@ -115,6 +124,7 @@ services:
     stop_grace_period: 30s
     environment:
       MF_PG_ADMIN_PASSWORD: "${MF_PG_ADMIN_PASSWORD:-}"
+      MF_SMOKE_CANARY: "${MF_SMOKE_CANARY:-}"
     volumes:
       - manyforge-pg:/var/lib/postgresql/data
       - manyforge-pg-socket:/run/manyforge-pg
@@ -126,6 +136,10 @@ services:
     build:
       context: deploy/pg-gate
     restart: unless-stopped
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     read_only: true
     cap_drop:
       - ALL
@@ -133,6 +147,8 @@ services:
       - no-new-privileges:true
     mem_limit: 48m
     pids_limit: 64
+    environment:
+      MF_SMOKE_CANARY: "${MF_SMOKE_CANARY:-}"
     networks:
       mf-tenantdb:
         ipv4_address: 10.250.47.2

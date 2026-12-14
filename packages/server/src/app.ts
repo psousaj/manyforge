@@ -134,6 +134,8 @@ export type AppDatabaseAdmin = {
   readonly provisioner: Pick<AppDatabaseProvisioner, "ensureBoth" | "rotate" | "defaultQuotaBytes" | "gate">;
   readonly setQuota: (projectId: string, scope: AppDatabaseScope, quotaBytes: number) => Promise<AppDatabaseRow | undefined>;
   readonly diskCapacity?: () => { readonly freeBytes: number; readonly floorBytes: number };
+  /** Live capacity-watch state; allocations fail closed unless PostgreSQL's budget is verified. */
+  readonly capacityState?: () => "pending" | "ok" | "insufficient";
   /** The environment variable a workload receives, and the name the env API refuses while a database exists. */
   readonly envName: "DATABASE_URL";
   /** Defaults to {@link DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS}. */
@@ -501,11 +503,31 @@ export function createManagementApp(deps: ManagementDeps) {
     const existing = appDatabaseCreates.get(projectId);
     if (existing !== undefined) return existing;
     const run = withAppDatabaseCapacityLock(async () => {
+      if (deps.env !== undefined) {
+        const view = deps.env.view(projectId);
+        for (const scope of ENV_SCOPES) {
+          if (view[scope].names.includes(admin.envName)) {
+            throw new ApiError(409, "env_name_conflict", `${admin.envName} is already set in the environment; unset it before creating a database`);
+          }
+        }
+      }
       const totals = admin.store.totals();
       const rows = admin.store.list(projectId);
       const scopes = new Set(rows.filter((row) => row.deletedAt === null).map((row) => row.scope));
       const missingScopes = (["production", "preview"] as const).filter((scope) => !scopes.has(scope)).length;
-      const disk = admin.diskCapacity?.();
+      if (missingScopes > 0 && admin.capacityState?.() !== "ok") {
+        throw new ApiError(409, "app_database_capacity", "PostgreSQL connection capacity has not been verified", {
+          details: { reason: "postgres_connections" },
+        });
+      }
+      let disk: { readonly freeBytes: number; readonly floorBytes: number } | undefined;
+      try {
+        disk = admin.diskCapacity?.();
+      } catch {
+        throw new ApiError(409, "app_database_capacity", "the PostgreSQL data-volume free space cannot be measured", {
+          details: { reason: "disk_unavailable" },
+        });
+      }
       const refusal =
         missingScopes === 0
           ? undefined
@@ -610,6 +632,7 @@ export function createManagementApp(deps: ManagementDeps) {
         names: { database: row.dbName, role: row.roleName },
       }),
       sizeBytes: row.sizeBytes,
+      measurementStale: row.sizeCheckedAt === null || (deps.now ?? Date.now)() - row.sizeCheckedAt > 10 * 60_000,
       quotaBytes: row.quotaBytes,
       quotaWarning: row.sizeBytes !== null && row.sizeBytes >= row.quotaBytes * QUOTA_WARN_RATIO,
       connectionLimit: ROLE_CONNECTION_LIMIT,
@@ -1366,23 +1389,25 @@ export function createManagementApp(deps: ManagementDeps) {
         const store = envStore();
         const body = await readJsonObject(request, ["scope", "set", "unset", "expectedRevision", "apply"], ENV_BODY_LIMIT);
         const change = parseEnvChange(body);
-        // `DATABASE_URL` is managed while a database exists: an agent can neither set nor unset it (`409 env_name_managed`).
+        // The same queue covers database admission and env writes, so a name cannot be set between reservation and intent creation.
         const dbAdmin = deps.appDatabase;
-        if (dbAdmin !== undefined) {
-          const touchesManaged = [...Object.keys(change.set), ...change.unset].includes(dbAdmin.envName);
-          const hasDatabase = dbAdmin.store.list(params.id).some((row) => row.deletedAt === null);
-          if (touchesManaged && hasDatabase) {
-            throw new ApiError(409, "env_name_managed", `${dbAdmin.envName} is managed by ManyForge while a database exists; it cannot be set or unset`);
-          }
-        }
         const managed = managedEnvNames(params.id);
         let view: EnvView;
         try {
-          view = store.update(params.id, {
-            scopes: change.scopes,
-            set: change.set,
-            unset: change.unset,
-            ...(change.expectedRevision !== undefined ? { expectedRevision: change.expectedRevision } : {}),
+          view = await withAppDatabaseCapacityLock(async () => {
+            if (dbAdmin !== undefined) {
+              const touchesManaged = [...Object.keys(change.set), ...change.unset].includes(dbAdmin.envName);
+              const hasDatabase = dbAdmin.store.list(params.id).some((row) => row.deletedAt === null);
+              if (touchesManaged && hasDatabase) {
+                throw new ApiError(409, "env_name_managed", `${dbAdmin.envName} is managed by ManyForge while a database exists; it cannot be set or unset`);
+              }
+            }
+            return store.update(params.id, {
+              scopes: change.scopes,
+              set: change.set,
+              unset: change.unset,
+              ...(change.expectedRevision !== undefined ? { expectedRevision: change.expectedRevision } : {}),
+            });
           });
         } catch (error) {
           throw envFailure(error);
@@ -1544,15 +1569,6 @@ export function createManagementApp(deps: ManagementDeps) {
       async ({ request, params }) => {
         authorizeProject(request, params.id);
         const admin = appDatabaseAdmin();
-        // `DATABASE_URL` is reserved for the managed connection string: a project that already set it itself must unset it first.
-        if (deps.env !== undefined) {
-          const view = deps.env.view(params.id);
-          for (const scope of ENV_SCOPES) {
-            if (view[scope].names.includes(admin.envName)) {
-              throw new ApiError(409, "env_name_conflict", `${admin.envName} is already set in the environment; unset it before creating a database`);
-            }
-          }
-        }
         const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS;
         const result = await withDeadline(createAppDatabasesWithinCapacity(admin, params.id), timeoutMs);
         if (result === TIMED_OUT) {
@@ -1595,19 +1611,31 @@ export function createManagementApp(deps: ManagementDeps) {
           });
         }
         if (!result.ok) throw appDatabaseProvisionError(result.error);
-        // The new password is applied and stored. Whatever still runs holds the old one: roll it forward in the background.
+        // The database credential is already changed; do not report success until current workloads have adopted it.
         if (deps.hosting !== undefined) {
-          if (scope === "production") {
-            deps.hosting.supervisor.recycleProduction({ projectId: params.id }).then(
-              (outcome) => {
-                if (!outcome.ok && outcome.reason !== "no_production") {
-                  deps.onInternalError(new Error(`production recycle after database rotation refused (${outcome.reason})`));
-                }
-              },
-              deps.onInternalError,
+          try {
+            if (scope === "production") {
+              const outcome = await deps.hosting.supervisor.recycleProduction({ projectId: params.id });
+              if (!outcome.ok && outcome.reason !== "no_production") {
+                throw new ApiError(
+                  503,
+                  "app_database_workload_convergence_failed",
+                  "the database password rotated, but the production workload has not converged; retry the rotation",
+                  { details: { reason: outcome.reason }, headers: { "Retry-After": "5" } },
+                );
+              }
+            } else {
+              await deps.hosting.supervisor.restartProjectPreviews(params.id);
+            }
+          } catch (error) {
+            if (error instanceof ApiError) throw error;
+            deps.onInternalError(error);
+            throw new ApiError(
+              503,
+              "app_database_workload_convergence_failed",
+              "the database password rotated, but workload convergence failed; retry the rotation",
+              { details: { reason: "restart_failed" }, headers: { "Retry-After": "5" } },
             );
-          } else {
-            deps.hosting.supervisor.restartProjectPreviews(params.id).then(() => undefined, deps.onInternalError);
           }
         }
         return json(200, databaseView(admin, params.id));

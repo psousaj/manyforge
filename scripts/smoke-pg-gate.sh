@@ -19,6 +19,8 @@ cd "$ROOT"
 
 PROJECT="mfpgsmoke$(openssl rand -hex 3)"
 PASSWORD="$(openssl rand -hex 24)"
+CANARY="non-secret-smoke-canary-$(openssl rand -hex 8)"
+export MF_SMOKE_CANARY="$CANARY"
 BASE_IMAGE="$(sed -n 's/^FROM \(postgres@sha256:[0-9a-f]\{64\}\)$/\1/p' deploy/postgres/Dockerfile)"
 [ -n "$BASE_IMAGE" ] || { echo "cannot read the postgres digest from deploy/postgres/Dockerfile" >&2; exit 2; }
 TENANTDB_NET="${PROJECT}_mf-tenantdb"
@@ -74,11 +76,13 @@ pass "postgres and pg-gate are healthy"
 
 echo "== the server's own posture"
 env_dump="$(docker exec "${PROJECT}-postgres-1" sh -c 'tr "\0" "\n" </proc/1/environ')"
-if echo "$env_dump" | grep -Eq '^(MF_PG_ADMIN_PASSWORD|MANYFORGE_)'; then fail "the postgres process has no secret in its environment" "$(echo "$env_dump" | cut -d= -f1 | tr '\n' ' ')"; else pass "the postgres process has no secret in its environment"; fi
+if echo "$env_dump" | grep -Eq "^(MF_PG_ADMIN_PASSWORD|MF_SMOKE_CANARY|MANYFORGE_)"; then fail "the postgres process has a forbidden environment variable" "$(echo "$env_dump" | cut -d= -f1 | tr '\n' ' ')"; else pass "postgres environment is scrubbed"; fi
+gate_env_dump="$(docker exec "${PROJECT}-pg-gate-1" sh -c 'tr "\0" "\n" </proc/1/environ')"
+if echo "$gate_env_dump" | grep -Fq "$CANARY"; then fail "the HAProxy process received the canary environment variable"; else pass "HAProxy environment is scrubbed"; fi
 roles="$(docker exec "${PROJECT}-postgres-1" psql -X -At -h /run/manyforge-pg -U postgres -d postgres -c "SELECT rolname || ':' || (rolpassword IS NULL) || ':' || rolsuper || ':' || rolbypassrls || ':' || rolreplication || ':' || rolcreatedb || ':' || rolcreaterole FROM pg_authid WHERE rolname IN ('postgres','mf_admin') ORDER BY 1")"
 [ "$roles" = $'mf_admin:false:false:false:false:true:true\npostgres:true:true:true:true:true:true' ] && pass "mf_admin is CREATEDB CREATEROLE and nothing more; the postgres role has no password" || fail "role attributes" "$roles"
 [ "$(docker exec "${PROJECT}-postgres-1" psql -X -At -h /run/manyforge-pg -U postgres -d postgres -c "SELECT count(*) FROM pg_database WHERE datname IN ('postgres','template1') AND has_database_privilege('public', datname, 'CONNECT')")" = 0 ] && pass "PUBLIC cannot connect to postgres or template1" || fail "PUBLIC CONNECT on the maintenance databases"
-[ "$(docker exec "${PROJECT}-postgres-1" psql -X -At -h /run/manyforge-pg -U postgres -d postgres -c "SELECT pg_has_role('mf_admin','pg_signal_backend','MEMBER') AND has_parameter_privilege('mf_admin','temp_file_limit','SET')")" = t ] && pass "mf_admin may signal backends and set temp_file_limit" || fail "mf_admin grants"
+[ "$(docker exec "${PROJECT}-postgres-1" psql -X -At -h /run/manyforge-pg -U postgres -d postgres -c "SELECT pg_has_role('mf_admin','pg_signal_backend','MEMBER') AND pg_has_role('mf_admin','pg_read_all_stats','MEMBER') AND has_parameter_privilege('mf_admin','temp_file_limit','SET')")" = t ] && pass "mf_admin may monitor statistics, signal backends and set temp_file_limit" || fail "mf_admin grants"
 
 echo "== a stand-in for ManyForge: uid 65532, the socket volume read-only"
 expect_ok "the admin connects over the read-only socket mount, as a local (not network) client" \

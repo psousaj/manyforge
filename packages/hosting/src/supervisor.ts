@@ -324,7 +324,11 @@ export function createSupervisor(deps: SupervisorDeps) {
     const key = `${projectId}/${kind}/${revision}/m${managed?.version ?? 0}`;
     const cached = redactionCache.get(key);
     if (cached !== undefined) return cached;
-    const compiled = compileRedaction({ ...values, ...(managed?.values ?? {}), ...(managed?.extraSecrets ?? {}) });
+    const compiled = compileRedaction([
+      ...Object.entries(values).map(([name, value]) => ({ name, value })),
+      ...Object.entries(managed?.values ?? {}).map(([name, value]) => ({ name, value })),
+      ...Object.entries(managed?.extraSecrets ?? {}).map(([name, value]) => ({ name, value })),
+    ]);
     redactionCache.set(key, compiled);
     while (redactionCache.size > 64) redactionCache.delete(redactionCache.keys().next().value as string);
     return compiled;

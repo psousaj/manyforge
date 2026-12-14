@@ -90,7 +90,7 @@ export type DynamicHostingOptions = {
    * Resolves the signed-in user of a request for an SSR app (ADR 0014 B6). Absent: auth is off, and the app gets
    * `x-manyforge-auth-state: disabled`. The result never contains a session token.
    */
-  readonly resolveSession?: (projectId: string, cookieHeader: string | null, surface: "site" | "preview") => Promise<SessionLookup>;
+  readonly resolveSession?: (projectId: string, cookieHeader: string | null, surface: "site" | "preview", clientIp: string | undefined) => Promise<SessionLookup>;
   /** For tests: the HTTP agent that dials the instance. */
   readonly agent?: Agent;
 };
@@ -266,9 +266,9 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
   const base64url = (text: string) => Buffer.from(text, "utf8").toString("base64url");
 
   /** The `x-manyforge-auth-*` headers the instance receives (ADR 0014 B6): the state, and the user only when signed in. */
-  async function resolveAuthHeaders(input: ProxyInput): Promise<Record<string, string>> {
+  async function resolveAuthHeaders(input: ProxyInput, clientIp: string | undefined): Promise<Record<string, string>> {
     if (options.resolveSession === undefined) return { "x-manyforge-auth-state": "disabled" };
-    const resolution = await options.resolveSession(input.projectId, input.request.headers.get("cookie"), input.surface);
+    const resolution = await options.resolveSession(input.projectId, input.request.headers.get("cookie"), input.surface, clientIp);
     if (resolution.state === "authenticated") {
       return {
         "x-manyforge-auth-state": "authenticated",
@@ -349,7 +349,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
       } catch {
         // not a Bun server (tests)
       }
-      const authHeaders = await resolveAuthHeaders(input);
+      const authHeaders = await resolveAuthHeaders(input, clientIp);
       const headers = { ...buildUpstreamHeaders(request, target.authority, clientIp), ...authHeaders };
       const hasBody = request.body !== null && request.method !== "GET" && request.method !== "HEAD";
       // A length goes upstream only when the pump counts exactly that many bytes; without a declared one the body is chunked.

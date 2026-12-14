@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Client } from "pg";
 import { AuthConfigError, loadAuthConfig, socketDirectoryOf } from "./config";
 
 const URL_OK = "postgres://mf_admin:s3cr3t-pw@db.internal:5432/postgres?sslmode=verify-full";
@@ -60,6 +61,17 @@ describe("loadAuthConfig", () => {
       expect(problems({ MANYFORGE_AUTH_DATABASE_URL: url, MANYFORGE_AUTH_KEY: KEY_OK })).toHaveLength(1);
     }
     expect(loadAuthConfig({ MANYFORGE_AUTH_DATABASE_URL: URL_OK, MANYFORGE_AUTH_KEY: KEY_OK })).toBeDefined();
+  });
+
+  test("rejects duplicate sslmode parameters", () => {
+    const duplicate = "postgres://u:p@127.0.0.1/postgres?sslmode=disable&sslmode=require";
+    // The effective pg-connection-string parser collapses repeated keys; this can silently change TLS behavior.
+    const effective = new Client({ connectionString: duplicate }) as Client & { readonly connectionParameters: { readonly ssl: unknown } };
+    expect(effective.connectionParameters.ssl).toEqual({});
+    expect(problems({
+      MANYFORGE_AUTH_DATABASE_URL: duplicate,
+      MANYFORGE_AUTH_KEY: KEY_OK,
+    })).toHaveLength(1);
   });
 
   test("a non-loopback host requires sslmode=verify-full; loopback does not", () => {
