@@ -36,13 +36,14 @@ import {
   type AuthProvisioner,
   type ProvisionError,
 } from "@manyforge/auth-service";
-import { createPreviewAccessToken, previewHostname, projectSiteLabel, type HostLayout } from "@manyforge/gateway";
+import { previewHostname, projectSiteLabel, type HostLayout } from "@manyforge/gateway";
 import {
   AUTH_PROVIDERS,
   MAX_HISTORY_LIMIT,
   MAX_PREVIEW_TTL_MS,
   EnvError,
   ENV_SCOPES,
+  isPreviewId,
   type ArtifactRuntimeStore,
   type AuthProvider,
   type EnvScope,
@@ -94,7 +95,6 @@ import type { DomainService } from "./domains/service";
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ROLLOUT_ID = /^rol_[A-Za-z0-9_-]{1,36}$/;
-const PREVIEW_ID = /^[0-9a-f]{32}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const JSON_BODY_LIMIT = 16 * 1024;
 /** 64 values of up to 32 KiB each, plus JSON overhead and some escaping. Only the env route reads this much JSON. */
@@ -130,7 +130,7 @@ export type ManagementDeps = {
   readonly storage: Pick<Storage, "sqlite">;
   readonly projects: Pick<DeploymentStore, "createProject" | "projectExists">;
   readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken">;
-  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "resolve">;
+  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "resolve" | "createAccessCode" | "revokeAccessCodes">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
   readonly artifacts: Pick<AnyArtifactStore, "commit" | "lookup">;
   /** The validated runtime descriptors of dynamic artifacts (ADR 0012), recorded when an artifact is accepted. */
@@ -645,17 +645,29 @@ export function createManagementApp(deps: ManagementDeps) {
 
   /** The preview of this project, or 404: an unknown, expired, deleted or foreign preview look the same. */
   function ownPreview(projectId: string, previewId: string) {
-    const resolved = PREVIEW_ID.test(previewId) ? previews.resolve(previewId) : undefined;
+    const resolved = isPreviewId(previewId) ? previews.resolve(previewId) : undefined;
     if (resolved === undefined || resolved.projectId !== projectId) {
       throw new ApiError(404, "preview_not_found", "preview not found");
     }
     return resolved;
   }
 
-  function previewUrls(previewId: string, expiresAt: number) {
+  /** The public URL and the `?k=` access link of a preview whose short access code is `code`. */
+  function previewUrls(previewId: string, code: string) {
     const url = `https://${previewHostname(previewId, deps.previewBaseDomain, deps.hostLayout)}/`;
-    const token = createPreviewAccessToken({ secret: deps.previewSecret, previewId, expiresAt });
-    return { url, accessUrl: `${url}?mf_token=${token}` };
+    return { url, accessUrl: `${url}?k=${code}` };
+  }
+
+  /** Maps a slug failure from the preview store to the fixed API error. */
+  function previewCreateError(
+    error: Extract<Extract<ReturnType<PreviewStore["create"]>, { ok: false }>["error"], { code: "slug_invalid" | "slug_taken" }>,
+  ): ApiError {
+    if (error.code === "slug_taken") {
+      return new ApiError(409, "preview_slug_taken", "this slug is already taken by a live preview");
+    }
+    return error.reason === "reserved"
+      ? new ApiError(422, "preview_slug_reserved", "this slug is reserved for the platform")
+      : new ApiError(422, "preview_slug_invalid", "the slug is not valid");
   }
 
   /** The error for a preview whose instance could not be started. Fixed codes and the names the descriptor requires. */
@@ -882,7 +894,7 @@ export function createManagementApp(deps: ManagementDeps) {
       async ({ request, params }) => {
         authorizeProject(request, params.id);
         requireEnabled();
-        const body = await readJsonObject(request, ["digest", "ttlSeconds"]);
+        const body = await readJsonObject(request, ["digest", "ttlSeconds", "slug"]);
         const digest = digestField(body, "digest");
         const ttl = body.ttlSeconds;
         if (
@@ -893,12 +905,21 @@ export function createManagementApp(deps: ManagementDeps) {
         ) {
           throw new ApiError(400, "invalid_request", "ttlSeconds must be an integer from 1 to 604800");
         }
+        if (body.slug !== undefined && typeof body.slug !== "string") {
+          throw new ApiError(400, "invalid_request", "slug must be a string");
+        }
+        const slug = body.slug as string | undefined;
         await requireArtifact(params.id, digest);
         const dynamic = await isDynamic(params.id, digest);
         if (dynamic && deps.hosting === undefined) throw runtimeUnavailable();
-        const created = previews.create({ projectId: params.id, digest, ttlMs: ttl * 1000 });
-        if (!created.ok) throw notFound();
-        const urls = previewUrls(created.previewId, created.expiresAt);
+        const created = previews.create({ projectId: params.id, digest, ttlMs: ttl * 1000, ...(slug !== undefined ? { slug } : {}) });
+        if (!created.ok) {
+          if (created.error.code === "project_not_found") throw notFound();
+          throw previewCreateError(created.error);
+        }
+        const code = previews.createAccessCode(created.previewId);
+        if (code === undefined) throw new ApiError(500, "internal_error", "internal error");
+        const urls = previewUrls(created.previewId, code);
         let instance: { state: PreviewInstanceState } = { state: "static" };
         if (deps.hosting !== undefined) {
           const started = await deps.hosting.supervisor.previewCreated({
@@ -932,7 +953,9 @@ export function createManagementApp(deps: ManagementDeps) {
       ({ request, params }) => {
         authorizeProject(request, params.id);
         const resolved = ownPreview(params.id, params.previewId);
-        const urls = previewUrls(params.previewId, resolved.expiresAt);
+        const code = previews.createAccessCode(params.previewId);
+        if (code === undefined) throw new ApiError(500, "internal_error", "internal error");
+        const urls = previewUrls(params.previewId, code);
         return json(200, {
           previewId: params.previewId,
           digest: resolved.digest,
@@ -941,6 +964,17 @@ export function createManagementApp(deps: ManagementDeps) {
           expiresAt: iso(resolved.expiresAt),
           instance: { state: previewInstanceState(deps.hosting, params.previewId) },
         });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/:id/previews/:previewId/revoke-access",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        ownPreview(params.id, params.previewId);
+        previews.revokeAccessCodes(params.previewId);
+        return json(200, { previewId: params.previewId, revoked: true });
       },
       { parse: "none" },
     )

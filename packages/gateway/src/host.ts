@@ -1,4 +1,5 @@
-const PREVIEW_ID_LABEL = /^[0-9a-f]{32}$/;
+import { isPreviewId } from "@manyforge/storage";
+
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const PORT_SUFFIX = /:([0-9]{1,5})$/;
 
@@ -15,13 +16,16 @@ export function normalizeBaseDomain(baseDomain: string): string {
 /**
  * How hosts are laid out under the configured base domains.
  *
- * - `nested` (default): previews are `<32 hex>.preview.<previewBase>`, sites are
+ * - `nested` (default): previews are `<id>.preview.<previewBase>`, sites are
  *   `prj-<uuid>.<siteBase>`, and the management host lives on its own domain.
  * - `flat`: one shared base domain and every host is exactly ONE label under it, for operators
  *   whose only certificate is a single-level wildcard (`*.<base>`). Sites are `prj-<uuid>.<base>`,
- *   previews are `pv-<32 hex>.<base>` and management is one other label that starts with neither
+ *   previews are `pv-<id>.<base>` and management is one other label that starts with neither
  *   prefix. The patterns are disjoint by construction, so routing by exact pattern can never serve
  *   a host as the wrong surface.
+ *
+ * The preview id is one of: a legacy 32-hex id, a 12-character short id, or an agent-chosen slug
+ * (see `isPreviewId` in `@manyforge/storage`).
  */
 export type HostLayout = "nested" | "flat";
 
@@ -30,12 +34,10 @@ export const FLAT_PREVIEW_PREFIX = "pv-";
 /** Label prefix of a site host (both layouts; see `projectSiteLabel`). */
 export const SITE_LABEL_PREFIX = "prj-";
 
-const FLAT_PREVIEW_LABEL = /^pv-([0-9a-f]{32})$/;
-
 /** The full host name of a preview, in the given layout. `baseDomain` must already be normalized. */
 export function previewHostname(previewId: string, baseDomain: string, layout: HostLayout = "nested"): string {
-  if (typeof previewId !== "string" || !PREVIEW_ID_LABEL.test(previewId)) {
-    throw new TypeError("previewId must be 32 lowercase hex characters");
+  if (!isPreviewId(previewId)) {
+    throw new TypeError("previewId must be a legacy 32-hex id, a 12-character id, or a slug");
   }
   return layout === "flat"
     ? `${FLAT_PREVIEW_PREFIX}${previewId}.${baseDomain}`
@@ -63,13 +65,15 @@ export function parsePreviewHost(
   if (layout === "flat") {
     const suffix = `.${baseDomain}`;
     if (!host.endsWith(suffix)) return undefined;
-    const match = FLAT_PREVIEW_LABEL.exec(host.slice(0, host.length - suffix.length));
-    return match ? (match[1] as string) : undefined;
+    const label = host.slice(0, host.length - suffix.length);
+    return label.startsWith(FLAT_PREVIEW_PREFIX) && isPreviewId(label.slice(FLAT_PREVIEW_PREFIX.length))
+      ? label.slice(FLAT_PREVIEW_PREFIX.length)
+      : undefined;
   }
   const suffix = `.preview.${baseDomain}`;
   if (!host.endsWith(suffix)) return undefined;
   const label = host.slice(0, host.length - suffix.length);
-  return PREVIEW_ID_LABEL.test(label) ? label : undefined;
+  return isPreviewId(label) ? label : undefined;
 }
 
 // Canonical project ids are `prj_<lowercase uuid>` (what `DeploymentStore.createProject` issues).

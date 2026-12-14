@@ -88,7 +88,7 @@ function setup(over: Partial<DynamicHostingOptions> = {}, layout: "nested" | "fl
     baseDomain: layout === "flat" ? SITE_BASE : PREVIEW_BASE,
     layout,
     secret: SECRET,
-    previews: { resolve: (id: string) => (id === PREVIEW ? { projectId: PROJECT, digest: DIGEST, expiresAt: NOW + 3_600_000 } : undefined) },
+    previews: { resolve: (id: string) => (id === PREVIEW ? { projectId: PROJECT, digest: DIGEST, expiresAt: NOW + 3_600_000 } : undefined), verifyAccessCode: () => undefined },
     artifacts: { lookup: async () => undefined, open: async () => { throw new Error("static path must not be used"); } },
     dynamic,
     now: () => NOW,

@@ -92,13 +92,13 @@ describe("previews of dynamic artifacts", () => {
     const digest = await uploadSite(e, id, token, site("v1"));
     const preview = await approvedPreview(e, id, token, digest, 172_800); // two days: longer than an instance's 24 hours
     expect(preview.instance).toEqual({ state: "starting" });
-    expect(preview.accessUrl).toContain("mf_token=");
+    expect(preview.accessUrl).toContain("?k=");
 
     await waitFor(e, async () => ((await previewState(e, id, token, preview.previewId)) === "ready" ? true : undefined));
     const ready = await api(e.server, `/v1/projects/${id}/previews/${preview.previewId}`, token);
     expect(ready.status).toBe(200);
     expect(ready.json).toMatchObject({ previewId: preview.previewId, digest, instance: { state: "ready" } });
-    expect(ready.json.accessUrl).toContain("mf_token=");
+    expect(ready.json.accessUrl).toContain("?k=");
 
     // another project's token, and no token at all, learn nothing
     const other = await createProject(e);
@@ -391,7 +391,7 @@ describe("runtime, logs and rollouts", () => {
   test("invalid log queries are 400, a flood is cut to 64 KiB with truncated, and since narrows", async () => {
     const e = await start();
     const { id, token } = await liveRelease(e);
-    for (const query of ["tail=0", "tail=1001", "tail=abc", "tail=-1", "since=yesterday", "since=2026-13-45", "target=other", "target=preview:xyz", "target=production,preview", "tail=1.5"]) {
+    for (const query of ["tail=0", "tail=1001", "tail=abc", "tail=-1", "since=yesterday", "since=2026-13-45", "target=other", "target=preview:xyz--abc", "target=production,preview", "tail=1.5"]) {
       const reply = await api(e.server, `/v1/projects/${id}/logs?${query}`, token);
       expect([query, reply.status, reply.json.error.code]).toEqual([query, 400, "invalid_request"]);
     }

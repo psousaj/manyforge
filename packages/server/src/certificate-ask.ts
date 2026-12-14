@@ -7,8 +7,8 @@
  * Approved:
  * - the management host;
  * - `prj-<uuid>.<siteBaseDomain>` for a project that exists;
- * - `<32 hex>.preview.<previewBaseDomain>` for a preview that is live (known, unexpired, not deleted);
- *   in the flat layout `pv-<32 hex>.<base>`;
+ * - `<preview id>.preview.<previewBaseDomain>` for a live preview (legacy 32-hex id, 12-character id or slug);
+ *   in the flat layout `pv-<preview id>.<base>`;
  * - a customer's own domain (issue #15) whose owner proved control of it (state `verifying` or `active`), and only when
  *   ManyForge's own Caddy issues the certificates (`MANYFORGE_DOMAIN_PROVIDER=caddy`). With Cloudflare for SaaS the edge holds
  *   the certificate and Caddy is never asked.
@@ -29,7 +29,7 @@ export type CertificateDecision =
 
 export type CertificateDeciderOptions = {
   readonly managementHost: string;
-  /** Defaults to `nested`; `flat` approves `pv-<32 hex>.<base>` instead of `<32 hex>.preview.<base>`. */
+  /** Defaults to `nested`; `flat` approves `pv-<preview id>.<base>` instead of `<preview id>.preview.<base>`. */
   readonly hostLayout?: HostLayout;
   readonly previewBaseDomain: string;
   readonly siteBaseDomain: string;

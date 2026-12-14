@@ -33,11 +33,13 @@ describe("rolloutFailure", () => {
 });
 
 describe("parseLogTarget", () => {
-  test("production by default, a preview by its 32-hex id, nothing else", () => {
+  test("production by default, a preview by a legacy 32-hex id, a short id or a slug, nothing else", () => {
     expect(parseLogTarget(null)).toEqual({ kind: "production" });
     expect(parseLogTarget("production")).toEqual({ kind: "production" });
     expect(parseLogTarget(`preview:${"ab".repeat(16)}`)).toEqual({ kind: "preview", previewId: "ab".repeat(16) });
-    for (const bad of ["", "Production", "preview:", "preview:ABC", `preview:${"a".repeat(31)}`, `preview:${"a".repeat(33)}`, "preview:../x", "site", "production:1"]) {
+    expect(parseLogTarget("preview:k3m9x2q7ht5w")).toEqual({ kind: "preview", previewId: "k3m9x2q7ht5w" });
+    expect(parseLogTarget("preview:loja-do-ze")).toEqual({ kind: "preview", previewId: "loja-do-ze" });
+    for (const bad of ["", "Production", "preview:", "preview:ABC", "preview:a--b", "preview:-abc", `preview:${"a".repeat(41)}`, "preview:../x", "site", "production:1"]) {
       expect(() => parseLogTarget(bad)).toThrow();
     }
   });

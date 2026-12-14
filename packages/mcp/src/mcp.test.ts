@@ -31,6 +31,7 @@ const TOOL_NAMES = [
   "remove_auth_provider",
   "remove_domain",
   "restart_preview",
+  "revoke_preview_access",
   "rollback",
   "set_auth_enabled",
   "set_auth_provider",
@@ -135,7 +136,8 @@ describe("agent journey through MCP tools", () => {
     expect(JSON.parse(created.content[0]?.text as string)).toEqual(created.structuredContent);
 
     const v1 = await tree(SITE_V1);
-    const d1 = (await use("deploy_preview", { project_id: projectId, directory: v1.dist, ttl_seconds: 600 })).structuredContent;
+    const d1 = (await use("deploy_preview", { project_id: projectId, directory: v1.dist, ttl_seconds: 600, slug: "first-review" })).structuredContent;
+    expect(d1.previewId).toBe("first-review");
     expect(d1).toMatchObject({ projectId, created: true, fileCount: 3 });
     expect(d1.digest).toMatch(/^[0-9a-f]{64}$/);
     expect(d1.url).toBe(`https://${d1.previewId}.preview.forge-previews.example/`);

@@ -12,6 +12,7 @@ export {
   type ClientOptions,
   type CreatedPreview,
   type CreatedProject,
+  type CreatePreviewOptions,
   type DnsInstruction,
   type DomainFailureReason,
   type DomainInfo,

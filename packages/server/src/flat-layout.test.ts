@@ -115,8 +115,8 @@ describe("flat layout: routing is by exact pattern only", () => {
       `www.${FLAT_BASE}`,
       `${HEX}.preview.${FLAT_BASE}`, // nested preview shape
       `${HEX}.${FLAT_BASE}`, // missing pv- prefix
-      `pv-${HEX.slice(1)}.${FLAT_BASE}`,
-      `pv-${HEX}0.${FLAT_BASE}`,
+      `pv-a--b.${FLAT_BASE}`, // a double-hyphen slug is not a valid id
+      `pv-${"a".repeat(41)}.${FLAT_BASE}`, // longer than a slug
       `pv-${HEX}.x.${FLAT_BASE}`,
       `x.pv-${HEX}.${FLAT_BASE}`,
       `prj-not-a-uuid.${FLAT_BASE}`,
@@ -161,31 +161,31 @@ describe("flat layout: routing is by exact pattern only", () => {
     await api(`/v1/projects/${id}/publish`, token, "POST", { digest, expectedCurrentDigest: null });
 
     const previewHost = `pv-${p.previewId}.${FLAT_BASE}`;
-    const accessToken = new URL(p.accessUrl).searchParams.get("mf_token") as string;
-    // The preview token is meaningless on the site host: it is served as production (no cookie set,
+    const accessCode = new URL(p.accessUrl).searchParams.get("k") as string;
+    // The preview code is meaningless on the site host: it is served as production (no cookie set,
     // the query string is not interpreted).
-    const tokenOnSite = await call(env.server, siteHost(id), `/?mf_token=${accessToken}`);
-    expect(tokenOnSite.status).toBe(200);
-    expect(tokenOnSite.headers.get("set-cookie")).toBeNull();
+    const codeOnSite = await call(env.server, siteHost(id), `/?k=${accessCode}`);
+    expect(codeOnSite.status).toBe(200);
+    expect(codeOnSite.headers.get("set-cookie")).toBeNull();
     // The preview host does not serve the published site, and the production pointer is irrelevant to it.
     expect((await call(env.server, previewHost, "/")).status).toBe(404);
-    // The preview id as a site label (and the project label as a preview) answers nothing.
+    // The preview id as a site label (and a project uuid as a preview label, an unknown slug) answers nothing.
     expect((await call(env.server, `prj-${p.previewId}.${FLAT_BASE}`, "/")).status).toBe(404);
-    expect((await call(env.server, `pv-${id.slice(4)}.${FLAT_BASE}`, "/?mf_token=" + accessToken)).status).toBe(404);
+    expect((await call(env.server, `pv-${id.slice(4)}.${FLAT_BASE}`, `/?k=${accessCode}`)).status).toBe(404);
     // Management serves no tenant content.
     expect((await call(env.server, FLAT_MGMT, "/")).json.error.code).toBe("not_found");
   });
 
-  test("a preview token and cookie stay bound to their own preview host", async () => {
+  test("a preview access code and cookie stay bound to their own preview host", async () => {
     const { id, token } = await createProject();
     const digest = await upload(id, token, V1);
     const a = await preview(id, token, digest);
     const b = await preview(id, token, digest);
     const hostA = new URL(a.accessUrl).host;
     const hostB = new URL(b.accessUrl).host;
-    const tokenA = new URL(a.accessUrl).searchParams.get("mf_token") as string;
-    expect((await call(env.server, hostB, `/?mf_token=${tokenA}`)).status).toBe(404);
-    const exchange = await call(env.server, hostA, `/?mf_token=${tokenA}`);
+    const codeA = new URL(a.accessUrl).searchParams.get("k") as string;
+    expect((await call(env.server, hostB, `/?k=${codeA}`)).status).toBe(404);
+    const exchange = await call(env.server, hostA, `/?k=${codeA}`);
     const cookie = (exchange.headers.get("set-cookie") as string).split(";")[0] as string;
     expect((await call(env.server, hostB, "/", { headers: { cookie } })).status).toBe(404);
     expect((await call(env.server, siteHost(id), "/", { headers: { cookie } })).status).toBe(404);

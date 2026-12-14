@@ -21,8 +21,9 @@
  */
 import type { AnyArtifactStore } from "@manyforge/artifacts";
 import type { PreviewStore } from "@manyforge/storage";
+import { clientBucketKey, ProcessRateLimiter } from "@manyforge/auth-service/rate-limit";
 import { assertSecret, PREVIEW_COOKIE_NAME, signAccess, verifyAccess } from "./access";
-import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
+import { classifyAuthPath, forwardAuth, selectClientIp, type AuthRoutes, type PeerInfo } from "./auth-route";
 import {
   assertFlatLayout,
   assertManagementHostSeparate,
@@ -30,14 +31,20 @@ import {
   parsePreviewHost,
   type HostLayout,
 } from "./host";
-import { parseServePath, splitRequestTarget } from "./path";
+import { parseServePath, splitRequestTarget, type RequestTarget } from "./path";
 import type { DynamicHosting } from "./proxy";
 import { bare, createDescriptorCache, loadOr503, serveArtifactPath, type ServePolicy } from "./serve";
 
 export { CACHE_MAX_ARTIFACTS, CACHE_MAX_ENTRIES } from "./serve";
 
 export const TOKEN_PARAM = "mf_token";
+/** Query parameter of a short access code (`?k=<code>`); exchanged like `mf_token` for the cookie. */
+export const ACCESS_CODE_PARAM = "k";
 export const COOKIE_NAME = PREVIEW_COOKIE_NAME;
+
+/** Failed `?k=` attempts are rate-limited per client IP and per preview (fixed windows). */
+const FAILED_CODE_PER_IP = { window: 60, max: 10 } as const;
+const FAILED_CODE_PER_PREVIEW = { window: 60, max: 30 } as const;
 
 export type PreviewGatewayOptions = {
   /**
@@ -49,7 +56,7 @@ export type PreviewGatewayOptions = {
   readonly layout?: HostLayout;
   /** HMAC key for access tokens and cookies; at least 32 bytes, from trusted configuration. */
   readonly secret: Uint8Array;
-  readonly previews: Pick<PreviewStore, "resolve">;
+  readonly previews: Pick<PreviewStore, "resolve" | "verifyAccessCode">;
   readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
   /**
    * Host of the management interface, if the gateway's operator wants it checked. Nested layout:
@@ -109,11 +116,57 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
   const { load } = createDescriptorCache(artifacts);
 
   const trustedProxies = options.trustedProxies ?? new Set<string>();
+  // Bounded, process-wide counters for failed `?k=` attempts (one per client IP bucket, one per preview).
+  const failedCodeByIp = new ProcessRateLimiter({ clock: now });
+  const failedCodeByPreview = new ProcessRateLimiter({ clock: now });
 
   function cookieAuthorizes(request: Request, previewId: string, nowMs: number): boolean {
     return cookieValues(request.headers.get("cookie"), COOKIE_NAME).some(
       (value) => verifyAccess("cookie", secret, previewId, value, nowMs) !== undefined,
     );
+  }
+
+  /** `?k=` exchange: a valid code sets the cookie and 303s to the clean URL; a failed one is rate-limited. */
+  function exchangeAccessCode(
+    request: Request,
+    target: RequestTarget,
+    previewId: string,
+    code: string,
+    queryParts: string[],
+    nowMs: number,
+    peer: PeerInfo | undefined,
+  ): Response {
+    const expiry = previews.verifyAccessCode(previewId, code);
+    if (expiry === undefined || expiry <= nowMs) {
+      // A failed attempt: count it per client IP and per preview, and refuse once either window is full.
+      const clientIp = selectClientIp(
+        peer?.requestIP(request)?.address,
+        request.headers.get("x-forwarded-for"),
+        trustedProxies,
+      );
+      const byIp = failedCodeByIp.consume("", clientBucketKey(clientIp ?? null), FAILED_CODE_PER_IP);
+      const byPreview = failedCodeByPreview.consume("", previewId, FAILED_CODE_PER_PREVIEW);
+      if (!byIp.allowed || !byPreview.allowed) {
+        const retryAfter = Math.max(1, byIp.retryAfter ?? 60, byPreview.retryAfter ?? 60);
+        return bare(429, { "Retry-After": String(retryAfter) });
+      }
+      return bare(404);
+    }
+    // Strip the code (and any legacy token) from the URL. The cookie never outlives the preview.
+    const rest = queryParts
+      .filter((part) => {
+        const name = part.split("=", 1)[0];
+        return name !== ACCESS_CODE_PARAM && name !== TOKEN_PARAM;
+      })
+      .join("&");
+    if (/[\u0000- \u007f]/.test(rest)) return bare(400);
+    const maxAge = Math.ceil((expiry - nowMs) / 1000);
+    const cookie = signAccess("cookie", secret, previewId, expiry);
+    return bare(303, {
+      Location: rest ? `${target.rawPath}?${rest}` : target.rawPath,
+      "Set-Cookie": `${COOKIE_NAME}=${cookie}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`,
+      "Referrer-Policy": "no-referrer",
+    });
   }
 
   async function handle(request: Request, peer: PeerInfo | undefined): Promise<Response> {
@@ -163,6 +216,19 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
 
     const nowMs = now();
     const queryParts = target.rawQuery === undefined ? [] : target.rawQuery.split("&");
+
+    // Short access code (`?k=`): a stored, reusable credential exchanged for the cookie exactly like
+    // `mf_token`. It is checked first, so a URL with both params resolves through the code. A code that
+    // does not exchange (wrong, revoked, expired, or a deleted/unknown preview) is a failed attempt and
+    // is rate-limited; a successful exchange never reaches that limiter.
+    const codeParts = queryParts.filter((part) => part.split("=", 1)[0] === ACCESS_CODE_PARAM);
+    const codeValue = codeParts.length === 1 ? (codeParts[0] as string).slice(ACCESS_CODE_PARAM.length + 1) : undefined;
+    if (codeParts.length > 0) {
+      // Presence of `k` always takes the exchange path. Duplicate/malformed parameters must not
+      // fall through to a previously issued cookie and leave a credential in the browser URL.
+      return exchangeAccessCode(request, target, previewId, codeValue ?? "", queryParts, nowMs, peer);
+    }
+
     const tokens = queryParts.filter((part) => part.split("=", 1)[0] === TOKEN_PARAM);
     const tokenValue = tokens.length === 1 ? (tokens[0] as string).slice(TOKEN_PARAM.length + 1) : undefined;
     const tokenExpiry =

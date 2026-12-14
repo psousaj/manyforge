@@ -170,7 +170,7 @@ describe("flat layout over a real socket (env -> loadConfig -> startServer)", ()
         body: JSON.stringify({ digest: encoded.digest, ttlSeconds: 60 }),
       });
       const access = new URL(((await pv.json()) as { accessUrl: string }).accessUrl);
-      expect(access.host).toMatch(/^pv-[0-9a-f]{32}\.example\.com\.br$/);
+      expect(access.host).toMatch(/^pv-[a-z0-9]{12}\.example\.com\.br$/);
       const exchange = await via(access.host, `${access.pathname}${access.search}`);
       expect(exchange.status).toBe(303);
       const cookie = (exchange.headers.get("set-cookie") as string).split(";")[0] as string;

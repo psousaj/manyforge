@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openArtifactStore, type ArtifactDescriptor, type ArtifactStore } from "@manyforge/artifacts";
-import { DeploymentStore, openStorage, PreviewStore, type Storage } from "@manyforge/storage";
+import { DeploymentStore, hashPreviewId, openStorage, PreviewStore, type Storage } from "@manyforge/storage";
 import { createPreviewAccessToken, createPreviewGateway, parsePreviewHost, type PreviewGateway } from "./index";
 import { CACHE_MAX_ARTIFACTS, CACHE_MAX_ENTRIES } from "./gateway";
 import { parseServePath } from "./path";
@@ -109,11 +109,15 @@ async function authedGet(id: string, path: string, init: RequestInit = {}, cooki
 
 describe("host parsing", () => {
   const id = "0123456789abcdef0123456789abcdef";
-  test("accepts exactly one id label under the base domain, case-insensitively, port stripped", () => {
+  test("accepts a legacy 32-hex id, a 12-char short id and a slug, case-insensitively, port stripped", () => {
     expect(parsePreviewHost(`${id}.preview.example.com`, BASE)).toBe(id);
     expect(parsePreviewHost(`${id.toUpperCase()}.PREVIEW.Example.COM`, BASE)).toBe(id);
     expect(parsePreviewHost(`${id}.preview.example.com:8443`, BASE)).toBe(id);
     expect(parsePreviewHost(`${id}.preview.example.com:80`, BASE)).toBe(id);
+    expect(parsePreviewHost("k3m9x2q7ht5w.preview.example.com", BASE)).toBe("k3m9x2q7ht5w");
+    expect(parsePreviewHost("loja-do-ze.preview.example.com", BASE)).toBe("loja-do-ze");
+    expect(parsePreviewHost("a.preview.example.com", BASE)).toBe("a");
+    expect(parsePreviewHost(`${id.slice(1)}.preview.example.com`, BASE)).toBe(id.slice(1)); // any slug-shaped length
   });
 
   test("rejects everything else", () => {
@@ -133,9 +137,6 @@ describe("host parsing", () => {
       `${id}.preview.example.com:80:80`,
       `user@${id}.preview.example.com`,
       `${id}.preview.example.com@evil.test`,
-      `${id.slice(1)}.preview.example.com`,
-      `${id}0.preview.example.com`,
-      `${"g".repeat(32)}.preview.example.com`,
       `${id}_.preview.example.com`,
       `[::1]:8080`,
       `${id}.preview.example.com\u0000`,
@@ -143,6 +144,11 @@ describe("host parsing", () => {
       `xn--${id}.preview.example.com`,
       `${id}%2epreview.example.com`,
       `${id}.preview.example.com/`,
+      `-abc.preview.example.com`, // leading hyphen
+      `abc-.preview.example.com`, // trailing hyphen
+      `a--b.preview.example.com`, // double hyphen
+      `${"a".repeat(41)}.preview.example.com`, // longer than a slug
+      `a.b.preview.example.com`, // an extra label, not a slug
     ];
     for (const host of bad) expect(parsePreviewHost(host, BASE)).toBeUndefined();
   });
@@ -155,7 +161,8 @@ describe("host parsing", () => {
       `https://${previewId}.example.com/`,
       `https://x.${previewId}.preview.example.com/`,
       `https://${previewId}.preview.example.com.evil.test/`,
-      `https://${"f".repeat(31)}.preview.example.com/`,
+      `https://${"a".repeat(41)}.preview.example.com/`,
+      `https://a--b.preview.example.com/`,
     ]) {
       for (const method of ["GET", "POST"]) {
         const res = await gateway.fetch(new Request(url, { method }));
@@ -344,6 +351,108 @@ describe("access token and cookie", () => {
     const cookie = await cookieFor(previewId);
     const res = await authedGet(previewId, "/?mf_token=garbage", {}, cookie);
     expect(res.status).toBe(200);
+  });
+});
+
+describe("short access code (?k=)", () => {
+  async function codeFor(id: string): Promise<string> {
+    const code = previews.createAccessCode(id);
+    if (!code) throw new Error("no access code");
+    return code;
+  }
+
+  test("a valid code is exchanged for the cookie and stripped from the URL (no code in the Location)", async () => {
+    const { previewId } = await publish();
+    const code = await codeFor(previewId);
+    const res = await gateway.fetch(new Request(urlOf(previewId, `/about/?a=1&k=${code}&b=2`)));
+    expect(res.status).toBe(303);
+    const location = res.headers.get("location");
+    expect(location).toBe("/about/?a=1&b=2");
+    expect(location).not.toContain(code);
+    expect(location).not.toContain("k=");
+    const set = res.headers.get("set-cookie") as string;
+    expect(set).toMatch(/^__Host-mf_preview=c1\.\d+\.[A-Za-z0-9_-]{43}; /);
+    expect(set.toLowerCase()).not.toContain("domain=");
+    expect(set).toContain("HttpOnly");
+    expect(set).toContain("Secure");
+    // The cookie grants access to the content.
+    const page = await authedGet(previewId, "/about/", {}, (set.split(";")[0] as string));
+    expect(page.status).toBe(200);
+    expect(await page.text()).toBe("<h1>about</h1>");
+    const duplicate = await authedGet(previewId, `/about/?k=${code}&k=${code}`, {}, (set.split(";")[0] as string));
+    expect(duplicate.status).toBe(404);
+  });
+
+  test("a code is reusable until it expires, then it stops working", async () => {
+    const { previewId } = await publish(SITE, 60_000);
+    const code = await codeFor(previewId);
+    const first = await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`)));
+    expect(first.status).toBe(303);
+    const second = await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`)));
+    expect(second.status).toBe(303);
+    now += 60_001;
+    const expired = await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`)));
+    expect(expired.status).toBe(404);
+  });
+
+  test("a wrong code is 404 and indistinguishable from an unknown preview, and a revoked code stops working", async () => {
+    const { previewId } = await publish();
+    const code = await codeFor(previewId);
+    for (const bogus of ["0".repeat(10), "ABCDEFGHIJ", "short", ""]) {
+      const res = await gateway.fetch(new Request(urlOf(previewId, `/?k=${bogus}`)));
+      expect(res.status).toBe(404);
+      expect(await res.text()).toBe("");
+      expect(res.headers.get("set-cookie")).toBeNull();
+    }
+    const unknown = await gateway.fetch(new Request(urlOf("zzzzzzzzzzzz", "/?k=0000000000")));
+    expect(unknown.status).toBe(404);
+    // Revoke invalidates it immediately.
+    expect((await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`)))).status).toBe(303);
+    previews.revokeAccessCodes(previewId);
+    const revoked = await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`)));
+    expect(revoked.status).toBe(404);
+  });
+
+  test("deleting the preview invalidates its codes", async () => {
+    const { previewId } = await publish();
+    const code = await codeFor(previewId);
+    expect(previews.delete(previewId)).toBe(true);
+    expect((await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`)))).status).toBe(404);
+  });
+
+  test("failed attempts are rate-limited per client IP (and per preview)", async () => {
+    const { previewId } = await publish();
+    const code = "0".repeat(10); // always wrong
+    for (let i = 0; i < 10; i++) {
+      expect((await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`)))).status).toBe(404);
+    }
+    const limited = await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`)));
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBeDefined();
+    expect(await limited.text()).toBe("");
+    // A correct code still works: only failed attempts are rate-limited.
+    const good = await codeFor(previewId);
+    expect((await gateway.fetch(new Request(urlOf(previewId, `/?k=${good}`)))).status).toBe(303);
+  });
+
+  test("a valid mf_token keeps working alongside the new ?k= mechanism", async () => {
+    const { previewId } = await publish();
+    expect((await gateway.fetch(new Request(urlOf(previewId, `/?mf_token=${token(previewId)}`)))).status).toBe(303);
+  });
+});
+
+describe("legacy 32-hex previews", () => {
+  test("a legacy 32-hex id still resolves and serves", async () => {
+    const legacy = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+    // Insert a legacy-id preview directly (older builds minted these; the store no longer does).
+    storage.sqlite
+      .query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+      .run(hashPreviewId(legacy), projectId, (await publish()).artifact.digest, now - 1000, now + 60_000);
+    const viaToken = await gateway.fetch(new Request(urlOf(legacy, `/?mf_token=${token(legacy)}`)));
+    expect(viaToken.status).toBe(303);
+    const cookie = (viaToken.headers.get("set-cookie") as string).split(";")[0] as string;
+    const page = await authedGet(legacy, "/", {}, cookie);
+    expect(page.status).toBe(200);
   });
 });
 

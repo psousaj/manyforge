@@ -1364,6 +1364,123 @@ END;
 ALTER TABLE release_history ADD COLUMN source TEXT NOT NULL DEFAULT 'preview' CHECK (source IN ('preview', 'direct'));
 `,
   },
+  {
+    id: "0017_preview_slugs_and_access_codes",
+    // Appended (0000-0016 are untouched). Short preview ids, optional slugs and short `?k=` access codes.
+    //
+    // `previews` is rebuilt so a slug can be REUSED: the preview id (a slug, a 12-char short id, or a legacy 32-hex id)
+    // is still stored only as its SHA-256 (`id_hash`), but `id_hash` is no longer the primary key. When a slug-based
+    // preview is deleted or expired, its `id_hash` (sha256 of the slug) may be inserted again. At most one LIVE row ever
+    // holds a given `id_hash` (the store enforces live-slug uniqueness with a checked transaction inside the same
+    // immediate transaction that inserts; generated ids are random and never reused), and the rowid-based `id` gives
+    // `preview_access_codes` a stable, unique foreign-key target. A partial unique index cannot express "unique among
+    // live previews" because expiry is time-dependent, so the checked transaction is the enforcer, exactly as the
+    // owner-approved spec allows.
+    //
+    // `preview_access_codes` holds the short access codes issued for a preview. Only the code's SHA-256 is stored, bound
+    // to the preview row; a code expires with the preview and is revoked (soft) by `revoke-access`. Rows are never
+    // deleted or replaced and only revocation may be recorded.
+    sql: `
+CREATE TABLE previews_v2 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id_hash TEXT NOT NULL CHECK (length(id_hash) = 64 AND id_hash NOT GLOB '*[^0-9a-f]*'),
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  expires_at INTEGER NOT NULL,
+  deleted_at INTEGER CHECK (deleted_at IS NULL OR deleted_at >= 0),
+  slug TEXT CHECK (
+    slug IS NULL OR (
+      length(slug) BETWEEN 1 AND 40
+      AND slug NOT GLOB '*[^a-z0-9-]*'
+      AND substr(slug, 1, 1) <> '-'
+      AND substr(slug, -1, 1) <> '-'
+      AND instr(slug, '--') = 0
+    )
+  ),
+  CHECK (expires_at > created_at AND expires_at - created_at <= 604800000),
+  CHECK (expires_at - created_at >= 1000),
+  CHECK (deleted_at IS NULL OR deleted_at >= created_at)
+) STRICT;
+
+INSERT INTO previews_v2 (id_hash, project_id, digest, created_at, expires_at, deleted_at)
+  SELECT id_hash, project_id, digest, created_at, expires_at, deleted_at FROM previews ORDER BY rowid;
+
+DROP TABLE previews;
+ALTER TABLE previews_v2 RENAME TO previews;
+
+CREATE INDEX previews_artifact ON previews (project_id, digest);
+CREATE INDEX previews_id_hash ON previews (id_hash);
+CREATE INDEX previews_slug ON previews (slug) WHERE slug IS NOT NULL;
+
+CREATE TRIGGER previews_no_replace
+BEFORE INSERT ON previews
+WHEN EXISTS (
+  SELECT 1 FROM previews
+  WHERE id_hash = NEW.id_hash
+    AND deleted_at IS NULL
+    AND expires_at > NEW.created_at
+)
+BEGIN
+  SELECT RAISE(ABORT, 'previews: a live id cannot be replaced');
+END;
+
+CREATE TRIGGER previews_no_delete
+BEFORE DELETE ON previews
+BEGIN
+  SELECT RAISE(ABORT, 'previews rows are never deleted');
+END;
+
+CREATE TRIGGER previews_guard_update
+BEFORE UPDATE ON previews
+WHEN OLD.deleted_at IS NOT NULL
+  OR NEW.id <> OLD.id
+  OR NEW.id_hash <> OLD.id_hash
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.digest <> OLD.digest
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+  OR NEW.slug IS NOT OLD.slug
+BEGIN
+  SELECT RAISE(ABORT, 'previews: only deletion may be recorded');
+END;
+
+CREATE TABLE preview_access_codes (
+  code_hash TEXT PRIMARY KEY NOT NULL CHECK (length(code_hash) = 64 AND code_hash NOT GLOB '*[^0-9a-f]*'),
+  preview_id INTEGER NOT NULL REFERENCES previews (id) ON DELETE RESTRICT,
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+  revoked_at INTEGER CHECK (revoked_at IS NULL OR revoked_at >= created_at)
+) STRICT;
+
+CREATE INDEX preview_access_codes_preview ON preview_access_codes (preview_id);
+
+CREATE TRIGGER preview_access_codes_no_replace
+BEFORE INSERT ON preview_access_codes
+WHEN EXISTS (SELECT 1 FROM preview_access_codes WHERE code_hash = NEW.code_hash)
+BEGIN
+  SELECT RAISE(ABORT, 'preview_access_codes rows are never replaced');
+END;
+
+CREATE TRIGGER preview_access_codes_no_delete
+BEFORE DELETE ON preview_access_codes
+BEGIN
+  SELECT RAISE(ABORT, 'preview_access_codes rows are never deleted');
+END;
+
+CREATE TRIGGER preview_access_codes_guard_update
+BEFORE UPDATE ON preview_access_codes
+WHEN OLD.revoked_at IS NOT NULL
+  OR NEW.code_hash <> OLD.code_hash
+  OR NEW.preview_id <> OLD.preview_id
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+  OR NEW.revoked_at IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'preview_access_codes: only revocation may be recorded');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {
