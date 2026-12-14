@@ -14,11 +14,12 @@
  * URLs handed out are `https://` and the preview cookie is `Secure`. Customer exposure remains
  * unapproved under ADR 0007; binding beyond loopback is the operator's decision.
  */
+import { statfsSync } from "node:fs";
 import { chmod, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DEFAULT_ARTIFACT_LIMITS, type AnyArtifactStore, type ArtifactLimits } from "@manyforge/artifacts";
 import { openConfiguredArtifactStore } from "./blob-store";
-import { AppDatabaseProvisioner, createAppDatabaseCrypto } from "@manyforge/app-database";
+import { AppDatabaseProvisioner, AppDatabaseQuotaWatcher, createAppDatabaseCrypto } from "@manyforge/app-database";
 import { AuthInstanceManager, AuthProvisioner, createAuthCrypto } from "@manyforge/auth-service";
 import { DataProvisioner } from "@manyforge/data-service";
 import { capacityCheckFor, startCapacityWatch, type CapacityWatch } from "./pg-capacity";
@@ -634,6 +635,7 @@ type AppDatabaseRuntime = {
   readonly admin: AppDatabaseAdmin;
   readonly managed: ManagedEnvSource;
   readonly reconcileInBackground: () => void;
+  readonly startQuotaWatcher: () => void;
   readonly close: () => Promise<void>;
 };
 
@@ -660,6 +662,11 @@ function startAppDatabase(
     onFailure: (report) =>
       console.error(`manyforge-appdb: provisioning failed (${report.reason}${report.code !== undefined ? ` ${report.code}` : ""})`),
   });
+  const quotaWatcher = new AppDatabaseQuotaWatcher({
+    store,
+    pool: provisioner.adminPool,
+    onError: () => console.error("manyforge-appdb: quota check failed"),
+  });
   // The password never leaves the supervisor's frame: it is handed to the guest process and fed to the log redactor, nothing stores or returns it.
   const managed: ManagedEnvSource = {
     forScope(projectId, scope) {
@@ -674,7 +681,16 @@ function startAppDatabase(
     },
   };
   return {
-    admin: { store, provisioner, envName: APP_DATABASE_ENV_NAME },
+    admin: {
+      store,
+      provisioner,
+      envName: APP_DATABASE_ENV_NAME,
+      setQuota: (projectId, scope, quotaBytes) => quotaWatcher.setQuota(projectId, scope, quotaBytes),
+      diskCapacity: () => {
+        const fs = statfsSync(config.dataRoot);
+        return { freeBytes: Number(fs.bavail) * Number(fs.bsize), floorBytes: config.runtime!.hosting.minFreeDiskBytes };
+      },
+    },
     managed,
     reconcileInBackground: () => {
       provisioner.reconcile().then(
@@ -686,7 +702,11 @@ function startAppDatabase(
         () => console.error("manyforge-appdb: reconcile failed"),
       );
     },
-    close: () => provisioner.close(),
+    startQuotaWatcher: () => quotaWatcher.start(),
+    close: async () => {
+      await quotaWatcher.close();
+      await provisioner.close();
+    },
   };
 }
 
@@ -834,6 +854,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     authRuntime?.reconcileInBackground();
     dataRuntime?.reconcileInBackground();
     appDatabaseRuntime?.reconcileInBackground();
+    appDatabaseRuntime?.startQuotaWatcher();
     // Lists the provider's hostnames once (reporting orphans), then checks due domains every minute.
     domainReconciler?.start();
     // Production and previews are recreated from SQLite in the background; until an instance is ready the gateways answer 503.

@@ -10,6 +10,7 @@ import { createAppDatabaseCrypto, type AppDatabaseCrypto } from "../crypto";
 import { appDatabaseUrl } from "../connection";
 import { deriveAppDatabaseNames, quoteAppIdentifier } from "../names";
 import { AppDatabaseProvisioner, appDatabaseMarker, type AppDatabaseFailureReport, type AppDatabaseProvisionerOptions } from "../provisioner";
+import { AppDatabaseQuotaWatcher } from "../quota-watcher";
 
 const ADMIN_URL = process.env.MANYFORGE_TEST_PG_ADMIN_URL;
 const SUPERUSER_URL = process.env.MANYFORGE_TEST_PG_SUPERUSER_URL;
@@ -24,14 +25,17 @@ let storage: Storage;
 let store: ProjectAppDatabaseStore;
 let crypto: AppDatabaseCrypto;
 let provisioners: AppDatabaseProvisioner[];
+let quotaWatchers: AppDatabaseQuotaWatcher[];
 
 beforeEach(() => {
   storage = openStorage(":memory:");
   store = new ProjectAppDatabaseStore(storage.db);
   crypto = createAppDatabaseCrypto({ masterKey: randomBytes(32) });
   provisioners = [];
+  quotaWatchers = [];
 });
 afterEach(async () => {
+  await Promise.all(quotaWatchers.map((watcher) => watcher.close()));
   await Promise.all(provisioners.map((p) => p.close()));
   storage.close();
 });
@@ -265,6 +269,33 @@ describe("provisioning", () => {
     const p = provisioner();
     expect(await p.ensureProvisioned("prj_00000000-0000-4000-8000-000000000000", "production")).toEqual({ ok: false, error: { code: "project_not_found" } });
     expect(await exists("mfp_00000000000040008000000000000000", "role")).toBe(false);
+  });
+});
+
+describe("quota enforcement", () => {
+  test("suspends an over-quota role and resumes it after an admin raises the quota", async () => {
+    const id = newProject();
+    const p = provisioner();
+    expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true });
+    const names = deriveAppDatabaseNames(id, "production");
+    store.setQuota(id, "production", 1024 * 1024);
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool });
+    quotaWatchers.push(watcher);
+
+    await watcher.checkOnce();
+    expect(store.get(id, "production")?.state).toBe("suspended");
+    expect(
+      await asSuperuser(async (c) => (await c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin),
+    ).toBe(false);
+
+    const measuredSize = store.get(id, "production")?.sizeBytes;
+    expect(measuredSize).toBeGreaterThan(1024 * 1024);
+    await watcher.setQuota(id, "production", (measuredSize as number) + 1024 * 1024);
+    expect(store.get(id, "production")?.state).toBe("ready");
+    expect(
+      await asSuperuser(async (c) => (await c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin),
+    ).toBe(true);
+    expect(await withClient(tenantUrl(p, id, "production"), (c) => c.query("SELECT 1"))).toBeDefined();
   });
 });
 

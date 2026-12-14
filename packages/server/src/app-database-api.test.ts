@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   DEFAULT_DATABASE_QUOTA_BYTES,
   DEFAULT_TOTAL_QUOTA_BYTES,
+  deriveAppDatabaseNames,
 } from "@manyforge/app-database";
 import {
   FAKE_APP_DATABASE_PASSWORD,
@@ -152,6 +153,68 @@ describe("provisioning", () => {
     expect(reply.json.error.details.reason).toBe("total");
     // Nothing was written for the refused project.
     expect(env.appDatabase?.store.list(over.id)).toEqual([]);
+  });
+
+  test("create reserves quota for both scopes when the project has no database rows yet", async () => {
+    const env = await make();
+    for (let i = 0; i < 4; i++) {
+      const project = await createProject(env);
+      expect((await db(env, project.id, project.token, "POST")).status).toBe(200);
+    }
+    const partial = await createProject(env);
+    const partialNames = deriveAppDatabaseNames(partial.id, "production");
+    env.appDatabase!.store.ensureIntent(partial.id, "production", () => ({
+      dbName: partialNames.database,
+      roleName: partialNames.role,
+      passwordEnc: env.appDatabase!.crypto.seal("x".repeat(43), { projectId: partial.id, scope: "production" }),
+      keyVersion: 1,
+      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES,
+    }));
+    const target = await createProject(env);
+    const reply = await db(env, target.id, target.token, "POST");
+    expect(reply.status).toBe(409);
+    expect(reply.json.error.details.reason).toBe("total");
+    expect(env.appDatabase!.store.list(target.id)).toEqual([]);
+  });
+
+  test("concurrent creates cannot over-allocate the shared 10 GiB budget", async () => {
+    const env = await make();
+    for (let i = 0; i < 4; i++) {
+      const project = await createProject(env);
+      expect((await db(env, project.id, project.token, "POST")).status).toBe(200);
+    }
+    const a = await createProject(env);
+    const b = await createProject(env);
+    const replies = await Promise.all([db(env, a.id, a.token, "POST"), db(env, b.id, b.token, "POST")]);
+    expect(replies.map((reply) => reply.status).sort()).toEqual([200, 409]);
+    expect(env.appDatabase!.store.totals().quotaBytes).toBe(DEFAULT_TOTAL_QUOTA_BYTES);
+  });
+
+  test("only an admin can change a database quota and the updated quota is returned", async () => {
+    const env = await make();
+    const project = await provisioned(env);
+    const projectAttempt = await db(env, project.id, project.token, "POST", { scope: "production", quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 }, "/quota");
+    expect(projectAttempt.status).toBe(403);
+    const updated = await db(
+      env,
+      project.id,
+      env.adminToken,
+      "POST",
+      { scope: "production", quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 },
+      "/quota",
+    );
+    expect(updated.status).toBe(200);
+    expect(updated.json.production.quotaBytes).toBe(DEFAULT_DATABASE_QUOTA_BYTES * 2);
+  });
+
+  test("get_database reports whether the last measured size reached the 80% warning threshold", async () => {
+    const env = await make();
+    const project = await provisioned(env);
+    env.appDatabase!.store.recordSize(project.id, "production", Math.ceil(DEFAULT_DATABASE_QUOTA_BYTES * 0.8));
+    env.appDatabase!.store.recordSize(project.id, "preview", Math.ceil(DEFAULT_DATABASE_QUOTA_BYTES * 0.8) - 1);
+    const reply = await db(env, project.id, project.token);
+    expect(reply.json.production.quotaWarning).toBe(true);
+    expect(reply.json.preview.quotaWarning).toBe(false);
   });
 
   test("a failed provisioning is 502 with a fixed reason; a held run answers after release", async () => {

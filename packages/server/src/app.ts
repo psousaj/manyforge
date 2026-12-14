@@ -63,8 +63,14 @@ import {
   type TokenScope,
   type TokenStore,
 } from "@manyforge/storage";
-import { ROLE_CONNECTION_LIMIT, appDatabaseRedactedUrl, checkProvisionCapacity } from "@manyforge/app-database";
-import type { AppDatabaseProvisioner, AppDatabaseProvisionError } from "@manyforge/app-database";
+import {
+  DEFAULT_TOTAL_QUOTA_BYTES,
+  QUOTA_WARN_RATIO,
+  ROLE_CONNECTION_LIMIT,
+  appDatabaseRedactedUrl,
+  checkProvisionCapacity,
+} from "@manyforge/app-database";
+import type { AppDatabaseProvisioner, AppDatabaseProvisionError, AppDatabaseProvisionResult } from "@manyforge/app-database";
 import { Elysia } from "elysia";
 import type { ServerMode } from "./config";
 import { listClientViews } from "./oauth/views";
@@ -126,6 +132,8 @@ export type AuthAdmin = {
 export type AppDatabaseAdmin = {
   readonly store: Pick<ProjectAppDatabaseStore, "get" | "list" | "totals" | "setQuota">;
   readonly provisioner: Pick<AppDatabaseProvisioner, "ensureBoth" | "rotate" | "defaultQuotaBytes" | "gate">;
+  readonly setQuota: (projectId: string, scope: AppDatabaseScope, quotaBytes: number) => Promise<AppDatabaseRow | undefined>;
+  readonly diskCapacity?: () => { readonly freeBytes: number; readonly floorBytes: number };
   /** The environment variable a workload receives, and the name the env API refuses while a database exists. */
   readonly envName: "DATABASE_URL";
   /** Defaults to {@link DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS}. */
@@ -476,6 +484,51 @@ export function createManagementApp(deps: ManagementDeps) {
   let uploadsTotal = 0;
   /** The latest enable run per project, so a disable can wait for a first enable that has no row yet. */
   const provisioning = new Map<string, Promise<unknown>>();
+  /** Serializes quota admission and keeps it held until the database intent rows have been provisioned. */
+  let appDatabaseCapacityQueue: Promise<unknown> = Promise.resolve();
+  const appDatabaseCreates = new Map<string, Promise<Readonly<Record<AppDatabaseScope, AppDatabaseProvisionResult>>>>();
+
+  function withAppDatabaseCapacityLock<T>(work: () => Promise<T>): Promise<T> {
+    const run = appDatabaseCapacityQueue.then(work, work);
+    appDatabaseCapacityQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  function createAppDatabasesWithinCapacity(admin: AppDatabaseAdmin, projectId: string): Promise<Readonly<Record<AppDatabaseScope, AppDatabaseProvisionResult>>> {
+    const existing = appDatabaseCreates.get(projectId);
+    if (existing !== undefined) return existing;
+    const run = withAppDatabaseCapacityLock(async () => {
+      const totals = admin.store.totals();
+      const rows = admin.store.list(projectId);
+      const scopes = new Set(rows.filter((row) => row.deletedAt === null).map((row) => row.scope));
+      const missingScopes = (["production", "preview"] as const).filter((scope) => !scopes.has(scope)).length;
+      const disk = admin.diskCapacity?.();
+      const refusal =
+        missingScopes === 0
+          ? undefined
+          : checkProvisionCapacity({
+              currentQuotaBytes: totals.quotaBytes,
+              newQuotaBytes: admin.provisioner.defaultQuotaBytes * missingScopes,
+              currentSizeBytes: totals.sizeBytes,
+              ...(disk !== undefined ? { freeDiskBytes: disk.freeBytes, freeDiskFloorBytes: disk.floorBytes } : {}),
+            });
+      if (refusal !== undefined) {
+        throw new ApiError(409, "app_database_capacity", "the database quota budget is exhausted; an operator can raise the total", {
+          details: { reason: refusal },
+        });
+      }
+      return admin.provisioner.ensureBoth(projectId);
+    });
+    appDatabaseCreates.set(projectId, run);
+    run.then(
+      () => appDatabaseCreates.delete(projectId),
+      () => appDatabaseCreates.delete(projectId),
+    );
+    return run;
+  }
 
   /** Maps the env store's typed failures to fixed API errors: no value and no name from the request. */
   function envFailure(error: unknown): unknown {
@@ -558,6 +611,7 @@ export function createManagementApp(deps: ManagementDeps) {
       }),
       sizeBytes: row.sizeBytes,
       quotaBytes: row.quotaBytes,
+      quotaWarning: row.sizeBytes !== null && row.sizeBytes >= row.quotaBytes * QUOTA_WARN_RATIO,
       connectionLimit: ROLE_CONNECTION_LIMIT,
       envName: admin.envName,
     };
@@ -1201,6 +1255,7 @@ export function createManagementApp(deps: ManagementDeps) {
         const live = current === undefined ? undefined : mine.find((instance) => instance.kind === "production" && instance.digest === current.digest);
         const last = hosting.rollouts.list(params.id, 1)[0];
         return json(200, {
+          databases: deps.appDatabase === undefined ? null : databaseView(deps.appDatabase, params.id),
           egress: hosting.projectRuntime.egress(params.id),
           production:
             current === undefined
@@ -1498,16 +1553,8 @@ export function createManagementApp(deps: ManagementDeps) {
             }
           }
         }
-        // The capacity gate (ADR 0014): a new 1 GiB database must fit the 10 GiB total.
-        const totals = admin.store.totals();
-        const refusal = checkProvisionCapacity({ currentQuotaBytes: totals.quotaBytes, newQuotaBytes: admin.provisioner.defaultQuotaBytes });
-        if (refusal !== undefined) {
-          throw new ApiError(409, "app_database_capacity", "the database quota budget is exhausted; an operator can raise the total", {
-            details: { reason: refusal },
-          });
-        }
         const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS;
-        const result = await withDeadline(admin.provisioner.ensureBoth(params.id), timeoutMs);
+        const result = await withDeadline(createAppDatabasesWithinCapacity(admin, params.id), timeoutMs);
         if (result === TIMED_OUT) {
           throw new ApiError(504, "app_database_provisioning_timeout", "app database provisioning is still running; repeat the same request to wait for it", {
             headers: { "Retry-After": "5" },
@@ -1563,6 +1610,34 @@ export function createManagementApp(deps: ManagementDeps) {
             deps.hosting.supervisor.restartProjectPreviews(params.id).then(() => undefined, deps.onInternalError);
           }
         }
+        return json(200, databaseView(admin, params.id));
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/:id/database/quota",
+      async ({ request, params }) => {
+        authenticateOperator(request);
+        const admin = appDatabaseAdmin();
+        if (!PROJECT_ID.test(params.id) || !projects.projectExists(params.id)) throw notFound();
+        const body = await readJsonObject(request, ["scope", "quotaBytes"]);
+        if ((body.scope !== "production" && body.scope !== "preview") || !Number.isSafeInteger(body.quotaBytes) || (body.quotaBytes as number) < 1024 * 1024) {
+          throw new ApiError(400, "invalid_request", "scope must be production or preview and quotaBytes must be an integer of at least 1 MiB");
+        }
+        const scope = body.scope as AppDatabaseScope;
+        const quotaBytes = body.quotaBytes as number;
+        await withAppDatabaseCapacityLock(async () => {
+          const current = admin.store.get(params.id, scope);
+          if (current === undefined || current.deletedAt !== null) throw notFound();
+          const totals = admin.store.totals();
+          if (totals.quotaBytes - current.quotaBytes + quotaBytes > DEFAULT_TOTAL_QUOTA_BYTES) {
+            throw new ApiError(409, "app_database_capacity", "the database quota budget would exceed the server total", {
+              details: { reason: "total" },
+            });
+          }
+          await admin.setQuota(params.id, scope, quotaBytes);
+        });
         return json(200, databaseView(admin, params.id));
       },
       { parse: "none" },

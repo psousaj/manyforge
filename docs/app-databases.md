@@ -29,8 +29,14 @@ Primary key `(project_id, scope)`. The row is the **intent**: it exists, with it
 
 **Nothing here drops a database or a role.** A failed run records a fixed code and a later run (or `reconcile()` at startup) converges. Runs are serialised in a process (one admin connection; the second admin connection is the quota watcher's), concurrent calls for one database share a run, and across processes the advisory lock serialises them.
 
+## Quotas
+
+The defaults are 1 GiB per database and 10 GiB total. Creation reserves the quota for every missing scope and is refused if that would exceed the total or if free space on the data volume is below the configured runtime free-disk floor. Every five minutes the watcher records `pg_database_size`; `quotaWarning` is true at 80%. At the quota, it alters the role to `NOLOGIN`, terminates its active backends, then compare-and-set transitions the row to `suspended`. Only an operator can raise the quota. If the measured size is then strictly below the raised quota, the watcher sets `LOGIN` and returns the row to `ready`; otherwise it remains suspended.
+
+`POST /v1/projects/:id/database/quota` is an operator-only route with `{scope, quotaBytes}`; the SDK exposes `setDatabaseQuota`. `get_database` and the project runtime status carry `quotaWarning`.
+
 **Rotation** (`rotate`) is intent-first too: the new sealed password is stored (`secret_version + 1`, state `provisioning`), then applied and verified. If it fails or the process dies, the stored password is the one the next run applies. Only a `ready` or `failed` database can be rotated.
 
 ## Tests
 
-`bun test packages/app-database packages/storage` (unit). `bun run test:pg app-database` (stock PostgreSQL) and `bun run test:pg:socket` (the real `deploy/postgres` image and its `pg_hba.conf`) run `packages/app-database/src/pg/provisioner.pgtest.ts`: attributes, idempotency, concurrency, PUBLIC revoked, dirty-state refusal with nothing dropped, rotation, the canary (the password is in no result, report, SQLite column or `pg_authid`), and, on the platform image, `sameuser` denial.
+`bun test packages/app-database packages/storage` (unit). `bun run test:pg app-database` (stock PostgreSQL) and `bun run test:pg:socket` (the real `deploy/postgres` image and its `pg_hba.conf`) run `packages/app-database/src/pg/provisioner.pgtest.ts`: attributes, idempotency, concurrency, quota suspend/resume, PUBLIC revoked, dirty-state refusal with nothing dropped, rotation, the canary (the password is in no result, report, SQLite column or `pg_authid`), and, on the platform image, `sameuser` denial.

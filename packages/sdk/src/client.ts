@@ -248,6 +248,7 @@ export type AppDatabaseScopeInfo = {
   url: string;
   sizeBytes: number | null;
   quotaBytes: number;
+  quotaWarning: boolean;
   connectionLimit: number;
   envName: string;
 };
@@ -409,6 +410,7 @@ function appDatabaseScopeInfo(value: unknown): AppDatabaseScopeInfo {
     url: str(o, "url"),
     sizeBytes: o.sizeBytes === null ? null : int(o, "sizeBytes"),
     quotaBytes: int(o, "quotaBytes"),
+    quotaWarning: o.quotaWarning === undefined ? false : bool(o, "quotaWarning"),
     connectionLimit: int(o, "connectionLimit"),
     envName: str(o, "envName"),
   };
@@ -1108,6 +1110,14 @@ export function createClient(options: ClientOptions) {
       const segment = projectSegment(projectId);
       if (scope !== "production" && scope !== "preview") invalidArgument("scope must be production or preview");
       return appDatabaseView((await json("POST", `/v1/projects/${segment}/database/rotate`, { scope }, opts)).json);
+    },
+
+    /** Operator-only: change one scope's storage quota. Raising a suspended database above its measured size resumes it. */
+    async setDatabaseQuota(projectId: string, scope: AppDatabaseScopeName, quotaBytes: number, opts?: RequestOptions): Promise<AppDatabaseView> {
+      const segment = projectSegment(projectId);
+      if (scope !== "production" && scope !== "preview") invalidArgument("scope must be production or preview");
+      if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 1024 * 1024) invalidArgument("quotaBytes must be an integer of at least 1 MiB");
+      return appDatabaseView((await json("POST", `/v1/projects/${segment}/database/quota`, { scope, quotaBytes }, opts)).json);
     },
 
     /**

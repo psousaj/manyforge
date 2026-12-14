@@ -270,6 +270,7 @@ export function fakeAppDatabaseAdmin(storage: Storage, options: { provisionTimeo
     failWith: undefined,
     ...(options.provisionTimeoutMs !== undefined ? { provisionTimeoutMs: options.provisionTimeoutMs } : {}),
     envName: "DATABASE_URL",
+    setQuota: async (projectId, scope, quotaBytes) => store.setQuota(projectId, scope, quotaBytes),
     holdProvisioning() {
       let release!: () => void;
       let enter!: () => void;

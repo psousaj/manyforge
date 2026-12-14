@@ -15,6 +15,10 @@ export type AppDatabaseCapacityInput = {
   readonly currentSizeBytes?: number;
   /** The total the server may hand out; defaults to {@link DEFAULT_TOTAL_QUOTA_BYTES}. */
   readonly totalQuotaBytes?: number;
+  /** Current free bytes on the data volume, when available. */
+  readonly freeDiskBytes?: number;
+  /** The configured minimum free-space floor for the data volume. */
+  readonly freeDiskFloorBytes?: number;
 };
 
 /**
@@ -32,5 +36,16 @@ export function checkProvisionCapacity(input: AppDatabaseCapacityInput): AppData
   const total = input.totalQuotaBytes ?? DEFAULT_TOTAL_QUOTA_BYTES;
   if (input.currentQuotaBytes + input.newQuotaBytes > total) return "total";
   if (input.currentSizeBytes !== undefined && input.currentSizeBytes + input.newQuotaBytes > total) return "disk";
+  if (input.freeDiskBytes !== undefined || input.freeDiskFloorBytes !== undefined) {
+    if (
+      !Number.isSafeInteger(input.freeDiskBytes) ||
+      (input.freeDiskBytes as number) < 0 ||
+      !Number.isSafeInteger(input.freeDiskFloorBytes) ||
+      (input.freeDiskFloorBytes as number) < 0
+    ) {
+      throw new RangeError("freeDiskBytes and freeDiskFloorBytes must be non-negative safe integers");
+    }
+    if ((input.freeDiskBytes as number) < (input.freeDiskFloorBytes as number)) return "disk";
+  }
   return undefined;
 }

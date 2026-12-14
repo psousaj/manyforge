@@ -124,14 +124,16 @@ The body of `GET` (and the answer of `POST` and `POST .../rotate`) is `{producti
   "url": "postgres://mfp_<h>:****@<gate>:5432/mfp_<h>?sslmode=disable",
   "sizeBytes": null,
   "quotaBytes": 1073741824,
+  "quotaWarning": false,
   "connectionLimit": 5,
   "envName": "DATABASE_URL"
 }
 ```
 
-`state` is `provisioning`, `ready`, `failed` or `suspended` (over quota; an operator must raise it). `url` is redacted: the password is `****`. `sizeBytes` is the size the quota watcher last measured (null until it runs).
+`state` is `provisioning`, `ready`, `failed` or `suspended` (over quota; an operator must raise it). `url` is redacted: the password is `****`. `sizeBytes` is the size the quota watcher last measured (null until it runs). `quotaWarning` becomes true at 80% of the scope quota.
 
-- **Create** (`POST`) is idempotent and safe to repeat or run concurrently: both scopes are provisioned, production first, and a partial state is converged. `DATABASE_URL` is reserved for the managed connection string: a project that already set it itself gets `409 env_name_conflict` (unset it first), and the environment API refuses to set or unset it while a database exists (`409 env_name_managed`). Creation is refused when the quota budget is exhausted (`409 app_database_capacity`). Failures: `502 app_database_provisioning_failed` with `details.reason` a fixed code, `504 app_database_provisioning_timeout` (`Retry-After: 5`, the run continues and repeating the request waits for it), `503 app_database_unavailable`.
+- **Create** (`POST`) is idempotent and safe to repeat or run concurrently: both scopes are provisioned, production first, and a partial state is converged. `DATABASE_URL` is reserved for the managed connection string: a project that already set it itself gets `409 env_name_conflict` (unset it first), and the environment API refuses to set or unset it while a database exists (`409 env_name_managed`). Creation is refused when allocating both missing scopes would exceed the 10 GiB total or the data-volume free-space floor (`409 app_database_capacity`). Failures: `502 app_database_provisioning_failed` with `details.reason` a fixed code, `504 app_database_provisioning_timeout` (`Retry-After: 5`, the run continues and repeating the request waits for it), `503 app_database_unavailable`.
+- **Change quota** (operator only, `POST /v1/projects/:id/database/quota`, `{ "scope": "production", "quotaBytes": 2147483648 }`) changes one scope's quota. It must be at least 1 MiB and the sum of configured quotas cannot exceed 10 GiB. Raising a suspended database above its measured size re-enables its role and returns it to `ready`.
 - **Rotate** (`POST .../rotate {"scope"}`) seals a fresh password, applies it to PostgreSQL and verifies a login, then rolls the running instances forward: production is recycled and previews are restarted, so none keeps the old password. Only a `ready` or `failed` scope can be rotated.
 - **There is no DELETE.** A database and its role are never dropped (see the ADR).
 

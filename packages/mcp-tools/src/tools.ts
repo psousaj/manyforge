@@ -93,6 +93,7 @@ const APP_DATABASE_SCOPE_VIEW = z.object({
   url: z.string().describe("The connection URL with the password redacted (:****@): give the app nothing else, it reads DATABASE_URL itself"),
   sizeBytes: z.number().int().nullable().describe("Size last measured by the quota watcher; null until it runs"),
   quotaBytes: z.number().int(),
+  quotaWarning: z.boolean().describe("True when the last measured size is at least 80% of the quota"),
   connectionLimit: z.number().int().describe("The role's connection limit; keep the app's pool at most 4"),
   envName: z.literal("DATABASE_URL").describe("The environment variable the workload receives"),
 });
@@ -551,10 +552,14 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "get_runtime_status",
       title: "Get runtime status",
       description:
-        "Read-only. For a dynamic app (an artifact with a runtime descriptor): what is running. With project_id: the project's egress policy (none or public_internet), what production runs (digest, whether it is dynamic, state, and its instance: env revision, exits in the last 15 minutes, expiry), the latest rollout and every instance of the project. Without project_id (needs an admin grant, else 403): the whole server's capacity (instances, memory), host headroom (free memory and disk) and every instance and unfinished rollout. 503 runtime_unavailable on a server without dynamic hosting. For one preview use create_preview's instance state, or restart_preview.",
+        "Read-only. For a dynamic app (an artifact with a runtime descriptor): what is running. With project_id: the project's egress policy (none or public_internet), what production runs (digest, whether it is dynamic, state, and its instance: env revision, exits in the last 15 minutes, expiry), the latest rollout, every instance and app database quota status (including the 80% warning flag). Without project_id (needs an admin grant, else 403): the whole server's capacity (instances, memory), host headroom (free memory and disk) and every instance and unfinished rollout. 503 runtime_unavailable on a server without dynamic hosting. For one preview use create_preview's instance state, or restart_preview.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID.optional().describe("Omit for the server-wide view (admin only)") }),
       outputSchema: {
         projectId: z.string().optional(),
+        databases: z
+          .object({ production: APP_DATABASE_SCOPE_VIEW.nullable(), preview: APP_DATABASE_SCOPE_VIEW.nullable() })
+          .nullable()
+          .optional(),
         egress: z.enum(["none", "public_internet"]).optional(),
         production: z
           .object({ digest: DIGEST, dynamic: z.boolean(), state: INSTANCE_STATE, instance: INSTANCE_INFO.nullable() })
@@ -719,7 +724,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "get_database",
       title: "Get app database",
       description:
-        "Read-only. The project's app databases per scope (production and preview): name, state, the redacted URL, the size last measured, the quota, the connection limit and the environment variable name. Never a password. Use it to check whether the database is ready before deploying.",
+        "Read-only. The project's app databases per scope (production and preview): name, state, the redacted URL, the size last measured, the quota, whether size has reached 80%, the connection limit and the environment variable name. Never a password. Use it to check whether the database is ready before deploying.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID }),
       outputSchema: appDatabaseShape,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
