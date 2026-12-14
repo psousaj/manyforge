@@ -101,6 +101,7 @@ async function makeEnv(options: { maxInstances?: number } = {}): Promise<Env> {
       });
       return manager.handle(projectId, request, opts);
     },
+    resolveSession: (projectId, cookieHeader, surface) => manager.resolveSession(projectId, cookieHeader, surface),
   };
   const server = createServer({
     config: {
@@ -356,6 +357,30 @@ describe("sign-up, sessions and cookies on the site host", () => {
     const long = await postJson(env, siteHost(a), "/api/auth/sign-up/email", { email: "l@example.com", password: "x".repeat(129), name: "L" });
     expect(long.status).toBe(400);
     expect(await emailsIn(a)).toEqual([]);
+  });
+});
+
+describe("resolveSession for SSR apps (ADR 0014 B6)", () => {
+  test("resolves the signed-in user, caches it, and sign-out evicts it", async () => {
+    const env = await makeEnv();
+    const a = await newProvisionedProject(env);
+    const up = await signUp(env, siteHost(a), "resolve@example.com");
+    const cookie = sessionCookie(up);
+
+    const resolution = await env.manager.resolveSession(a, cookie, "site");
+    expect(resolution).toMatchObject({ email: "resolve@example.com", name: "Test User", emailVerified: false });
+    expect(resolution).toHaveProperty("userId");
+    expect(resolution).toHaveProperty("sessionId");
+    expect(resolution).toHaveProperty("expiresAt");
+
+    // No cookie: anonymous (no lookup). Unknown project: disabled.
+    expect(await env.manager.resolveSession(a, null, "site")).toBe("anonymous");
+    expect(await env.manager.resolveSession("prj_00000000-0000-4000-8000-000000000000", cookie, "site")).toBe("disabled");
+
+    // Sign-out ends the session: the same token is anonymous right away (the cached entry was evicted).
+    const out = await postJson(env, siteHost(a), "/api/auth/sign-out", {}, { headers: { cookie } });
+    expect(out.status).toBe(200);
+    expect(await env.manager.resolveSession(a, cookie, "site")).toBe("anonymous");
   });
 });
 

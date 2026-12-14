@@ -57,6 +57,23 @@ export type DynamicRouter = {
 
 export type DynamicRuntimes = { get(projectId: string, digest: string): unknown };
 
+/** The signed-in user of one session, as the SSR app receives it (ADR 0014 B6). Fixed fields, no token. */
+export type SessionUserView = {
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string;
+  readonly emailVerified: boolean;
+  readonly sessionId: string;
+  readonly expiresAt: string;
+};
+
+export type SessionState = "authenticated" | "anonymous" | "unavailable" | "disabled";
+
+/** What `resolveSession` answers: the user (only when `authenticated`), else a fixed state. */
+export type SessionLookup =
+  | { readonly state: "authenticated"; readonly user: SessionUserView }
+  | { readonly state: Exclude<SessionState, "authenticated"> };
+
 export type DynamicHostingOptions = {
   readonly router: DynamicRouter;
   /** `artifact_runtimes`: a row means the digest is a dynamic artifact. */
@@ -69,6 +86,11 @@ export type DynamicHostingOptions = {
   readonly maxInflightPerInstance?: number;
   readonly maxInflightTotal?: number;
   readonly maxInflightPerClient?: number;
+  /**
+   * Resolves the signed-in user of a request for an SSR app (ADR 0014 B6). Absent: auth is off, and the app gets
+   * `x-manyforge-auth-state: disabled`. The result never contains a session token.
+   */
+  readonly resolveSession?: (projectId: string, cookieHeader: string | null, surface: "site" | "preview") => Promise<SessionLookup>;
   /** For tests: the HTTP agent that dials the instance. */
   readonly agent?: Agent;
 };
@@ -125,13 +147,20 @@ function namedInConnection(value: string | null | undefined): Set<string> {
   return names;
 }
 
-/** `Cookie` without the gateway's own preview access cookie. */
-export function cookieWithoutPreviewCookie(header: string | null): string | undefined {
+/**
+ * `Cookie` without the gateway's own credentials: the preview access cookie and the ManyForge Auth session cookies
+ * (`__Host-mf_auth.*`). An SSR app must never receive the visitor's session token, or the preview's access cookie.
+ */
+export function cookieWithoutGatewayCookies(header: string | null): string | undefined {
   if (header === null) return undefined;
   const kept = header
     .split(";")
     .map((part) => part.trim())
-    .filter((part) => part !== "" && part.slice(0, Math.max(part.indexOf("="), 0)).trim() !== PREVIEW_COOKIE_NAME);
+    .filter((part) => {
+      if (part === "") return false;
+      const name = part.slice(0, Math.max(part.indexOf("="), 0)).trim();
+      return name !== PREVIEW_COOKIE_NAME && !name.startsWith(AUTH_COOKIE_NAME_PREFIX) && !name.startsWith(LEGACY_AUTH_COOKIE_NAME_PREFIX);
+    });
   return kept.length === 0 ? undefined : kept.join("; ");
 }
 
@@ -152,7 +181,7 @@ export function buildUpstreamHeaders(request: Request, authority: string, client
   out["x-forwarded-host"] = authority;
   out["x-forwarded-proto"] = "https";
   if (clientIp !== undefined) out["x-forwarded-for"] = clientIp;
-  const cookie = cookieWithoutPreviewCookie(request.headers.get("cookie"));
+  const cookie = cookieWithoutGatewayCookies(request.headers.get("cookie"));
   if (cookie !== undefined) out.cookie = cookie;
   return out;
 }
@@ -234,6 +263,21 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
     return true;
   }
 
+  const base64url = (text: string) => Buffer.from(text, "utf8").toString("base64url");
+
+  /** The `x-manyforge-auth-*` headers the instance receives (ADR 0014 B6): the state, and the user only when signed in. */
+  async function resolveAuthHeaders(input: ProxyInput): Promise<Record<string, string>> {
+    if (options.resolveSession === undefined) return { "x-manyforge-auth-state": "disabled" };
+    const resolution = await options.resolveSession(input.projectId, input.request.headers.get("cookie"), input.surface);
+    if (resolution.state === "authenticated") {
+      return {
+        "x-manyforge-auth-state": "authenticated",
+        "x-manyforge-auth-user": base64url(JSON.stringify(resolution.user)),
+      };
+    }
+    return { "x-manyforge-auth-state": resolution.state };
+  }
+
   async function handle(input: ProxyInput): Promise<Response> {
     const { request, target, surface } = input;
     const preview = surface === "preview";
@@ -305,7 +349,8 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
       } catch {
         // not a Bun server (tests)
       }
-      const headers = buildUpstreamHeaders(request, target.authority, clientIp);
+      const authHeaders = await resolveAuthHeaders(input);
+      const headers = { ...buildUpstreamHeaders(request, target.authority, clientIp), ...authHeaders };
       const hasBody = request.body !== null && request.method !== "GET" && request.method !== "HEAD";
       // A length goes upstream only when the pump counts exactly that many bytes; without a declared one the body is chunked.
       // Nothing is declared for a request without a body.

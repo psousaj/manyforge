@@ -34,6 +34,7 @@ import {
   type AuthRoutes,
   type HostLayout,
   type PeerInfo,
+  type SessionLookup,
 } from "@manyforge/gateway";
 import {
   ArtifactRuntimeStore,
@@ -100,6 +101,11 @@ export type CreateServerOptions = TuningOptions & {
   readonly artifacts: AnyArtifactStore;
   /** ManyForge Auth, mounted at `/api/auth` on site and preview hosts. Without it those paths are 404. */
   readonly auth?: AuthRoutes;
+  /**
+   * Resolves the signed-in user for SSR apps (ADR 0014 B6). Present exactly when `auth` is configured; the dynamic
+   * proxy sets `x-manyforge-auth-state`/`x-manyforge-auth-user` on every proxied request.
+   */
+  readonly resolveSession?: (projectId: string, cookieHeader: string | null, surface: "site" | "preview") => Promise<SessionLookup>;
   /** The management API's side of ManyForge Auth (enable, providers). Without it those routes answer `503 auth_unavailable`. */
   readonly authAdmin?: AuthAdmin;
   /** The management API's side of the per-project app databases (ADR 0014). Without it those routes answer `503 app_database_unavailable`. */
@@ -233,6 +239,7 @@ export function createServer(options: CreateServerOptions): Server {
           router: options.hosting.supervisor,
           runtimes,
           ...(options.hosting.maxRequestBytes !== undefined ? { maxRequestBytes: options.hosting.maxRequestBytes } : {}),
+          ...(options.resolveSession !== undefined ? { resolveSession: options.resolveSession } : {}),
         });
 
   const onInternalError = options.onInternalError ?? ((error: unknown) => console.error("internal error:", error));
@@ -766,7 +773,27 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       artifacts,
       limits,
       trustedProxies: config.trustedProxies,
-      ...(authRuntime !== undefined ? { auth: authRuntime.manager, authAdmin: authRuntime.admin } : {}),
+      ...(authRuntime !== undefined
+        ? {
+            auth: authRuntime.manager,
+            authAdmin: authRuntime.admin,
+            resolveSession: async (projectId, cookieHeader, surface): Promise<SessionLookup> => {
+              const resolution = await authRuntime!.manager.resolveSession(projectId, cookieHeader, surface);
+              if (typeof resolution === "string") return { state: resolution };
+              return {
+                state: "authenticated",
+                user: {
+                  userId: resolution.userId,
+                  email: resolution.email,
+                  name: resolution.name,
+                  emailVerified: resolution.emailVerified,
+                  sessionId: resolution.sessionId,
+                  expiresAt: resolution.expiresAt,
+                },
+              };
+            },
+          }
+        : {}),
       ...(appDatabaseRuntime !== undefined ? { appDatabaseAdmin: appDatabaseRuntime.admin } : {}),
       ...(envBox !== undefined ? { envBox } : {}),
       ...(hostingRuntime !== undefined ? { hosting: hostingRuntime.backend } : {}),

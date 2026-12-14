@@ -123,6 +123,8 @@ You were given either full access or access to one project. A project you may no
 
 `get_auth_config` reads a project's sign-in configuration (read only). `set_auth_enabled` turns sign-in on or off for the project's site; enabling can take several seconds. `set_auth_provider` adds Google or GitHub sign-in (register the callback URL from `get_auth_config` with the provider first). `remove_auth_provider` removes a provider's credentials.
 
+Sign-in, sign-up and sign-out always happen in the browser on `/api/auth` with `@manyforge/auth`; the agent never handles them server-side. An SSR app that wants to know who is signed in does **not** parse cookies or call the auth service: the gateway resolves the session and adds two headers to every request — `x-manyforge-auth-state` (`authenticated`, `anonymous`, `unavailable` or `disabled`) and `x-manyforge-auth-user` (base64url of `{userId, email, name, emailVerified, sessionId, expiresAt}`, present only when `authenticated`). The app's server code just reads those headers; they are safe to trust because clients cannot set `x-manyforge-*` headers and the session cookie never reaches the app.
+
 ## Custom domains
 
 A customer can serve the published site on their own domain (for example `www.example.com.br`). The flow is **add, give the customer the DNS records, verify until active, then tell them**:

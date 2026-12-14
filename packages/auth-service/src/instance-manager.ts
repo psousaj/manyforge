@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { betterAuth } from "better-auth";
 import { PostgresDialect } from "kysely";
 import { Pool } from "pg";
@@ -5,6 +6,7 @@ import type { ProjectAuthRow, ProjectAuthStore } from "@manyforge/storage";
 import {
   assertSafeBetterAuthEnvironment,
   AUTH_BASE_PATH,
+  AUTH_COOKIE_NAME_PREFIX,
   CLIENT_IP_HEADER,
   runtimeOptions,
   type RuntimeProvider,
@@ -64,9 +66,33 @@ export const PROJECT_REQUESTS_PER_SECOND = 50;
 /** Per (project, client address), so that one client cannot use up the project's allowance. */
 export const CLIENT_REQUESTS_PER_SECOND = 10;
 
+/** The signed-in user of one session, as an SSR app receives it (ADR 0014 B6). No token, no extra fields. */
+export type SessionUser = {
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string;
+  readonly emailVerified: boolean;
+  readonly sessionId: string;
+  /** ISO-8601 expiry of the session. */
+  readonly expiresAt: string;
+};
+
+/**
+ * What `resolveSession` answers: the user, or a fixed state. `disabled` means auth is not enabled and ready for the
+ * project; `unavailable` means the per-project budget was empty or the lookup failed (the caller must not retry in a
+ * loop); `anonymous` means the request carried no valid session.
+ */
+export type SessionResolution = SessionUser | "anonymous" | "unavailable" | "disabled";
+
 /** What the gateways call. Narrow on purpose: the gateway package knows nothing about Better Auth. */
 export type AuthRoutes = {
   handle(projectId: string, request: Request, options?: { readonly surface: "site" | "preview" }): Promise<Response>;
+  /**
+   * Resolves the signed-in user of a request from its `Cookie` header, for the dynamic proxy (ADR 0014 B6). Never
+   * returns a session token; the result is a fixed set of fields or a fixed state. Cache misses are charged to the
+   * project's token bucket.
+   */
+  resolveSession(projectId: string, cookieHeader: string | null, surface: "site" | "preview"): Promise<SessionResolution>;
 };
 
 export type AuthInstanceManagerOptions = {
@@ -84,9 +110,39 @@ export type AuthInstanceManagerOptions = {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly handlerTimeoutMs?: number;
   readonly drainTimeoutMs?: number;
+  /** For tests: replaces Better Auth's `getSession` lookup (the cache, bucket and eviction logic are unchanged). */
+  readonly sessionLookup?: (projectId: string, headers: Headers) => Promise<SessionLookup | null>;
 };
 
-type Auth = { handler: (request: Request) => Promise<Response> };
+/** Better Auth's `api.getSession` output, reduced to what the gateway needs. */
+type SessionLookup = {
+  readonly session: { readonly id: string; readonly expiresAt: Date | string };
+  readonly user: { readonly id: string; readonly email: string; readonly name: string; readonly emailVerified: boolean };
+};
+type Auth = {
+  handler: (request: Request) => Promise<Response>;
+  api: { getSession(options: { readonly headers: Headers }): Promise<SessionLookup | null> };
+};
+
+/** The `__Host-mf_auth.session_token` cookie, whose value is the session token. */
+const SESSION_TOKEN_COOKIE_NAME = `${AUTH_COOKIE_NAME_PREFIX}session_token`;
+/** Per project: at most this many cached session resolutions, keyed by `sha256(token)`. */
+export const SESSION_CACHE_MAX = 4096;
+/** A cached resolution is trusted for this long before the token is looked up again. */
+export const SESSION_CACHE_TTL_MS = 15_000;
+
+/** The session token of a `Cookie` header, or `undefined` when there is none. */
+function sessionTokenFromCookie(header: string | null): string | undefined {
+  if (header === null) return undefined;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq !== -1 && part.slice(0, eq).trim() === SESSION_TOKEN_COOKIE_NAME) {
+      const value = part.slice(eq + 1).trim();
+      return value === "" ? undefined : value;
+    }
+  }
+  return undefined;
+}
 
 type Entry = {
   readonly projectId: string;
@@ -179,6 +235,8 @@ export class AuthInstanceManager implements AuthRoutes {
   readonly #limiter: ProcessRateLimiter;
   readonly #buckets: TokenBuckets;
   readonly #clientBuckets: TokenBuckets;
+  /** Per-project session-resolution cache (ADR 0014 B6): `projectId -> sha256(token) -> {at, value}`, capped and TTL'd. */
+  readonly #sessionCache = new Map<string, Map<string, { readonly at: number; readonly value: SessionResolution }>>();
   readonly #maxInstances: number;
   readonly #idleEvictMs: number;
   readonly #clock: () => number;
@@ -254,6 +312,10 @@ export class AuthInstanceManager implements AuthRoutes {
     }
     if (entry === undefined) return json(503, { error: { code: "auth_busy" } }, { "Retry-After": "2" });
 
+    // A sign-out ends the session, so the resolution cache entry for its token is dropped right after it succeeds.
+    const signOutToken =
+      request.method === "POST" && pathname === `${AUTH_BASE_PATH}/sign-out` ? sessionTokenFromCookie(request.headers.get("cookie")) : undefined;
+
     // From here to the increment there is no await: nothing can evict the instance in between.
     entry.inFlight++;
     let work: Promise<Response>;
@@ -269,6 +331,12 @@ export class AuthInstanceManager implements AuthRoutes {
       () => this.#settled(entry),
       () => this.#settled(entry),
     );
+    if (signOutToken !== undefined) {
+      work.then(
+        () => this.#evictSession(projectId, signOutToken),
+        () => this.#evictSession(projectId, signOutToken),
+      );
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
@@ -283,6 +351,74 @@ export class AuthInstanceManager implements AuthRoutes {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Resolves the signed-in user of a request for the dynamic proxy (ADR 0014 B6). The cookie header is the request's
+   * `Cookie`, never a response: the session token is hashed and used only as a cache key, and the answer holds fixed
+   * fields or a fixed state, never a token.
+   *
+   * - Auth not enabled and ready for the project: `disabled`.
+   * - No session cookie: `anonymous` (nothing is charged to the bucket).
+   * - A cached resolution younger than {@link SESSION_CACHE_TTL_MS}: returned as-is.
+   * - A cache miss charges the project's token bucket; an empty bucket answers `unavailable` (fail closed).
+   * - Otherwise Better Auth's `getSession` resolves the token; a null answer is `anonymous`.
+   */
+  async resolveSession(projectId: string, cookieHeader: string | null, surface: "site" | "preview"): Promise<SessionResolution> {
+    void surface;
+    if (this.#closed) return "unavailable";
+    const row = this.#options.store.get(projectId);
+    if (row === undefined || !row.enabled || row.state !== "ready") return "disabled";
+    const token = sessionTokenFromCookie(cookieHeader);
+    if (token === undefined) return "anonymous";
+    const hash = createHash("sha256").update(token).digest("hex");
+    let cache = this.#sessionCache.get(projectId);
+    if (cache !== undefined) {
+      const hit = cache.get(hash);
+      if (hit !== undefined && this.#clock() - hit.at < SESSION_CACHE_TTL_MS) {
+        // Bump recency: it is the most recently used entry.
+        cache.delete(hash);
+        cache.set(hash, hit);
+        return hit.value;
+      }
+    }
+    if (!this.#buckets.take(projectId)) return "unavailable";
+
+    let resolution: SessionResolution;
+    try {
+      const headers = new Headers({ cookie: cookieHeader ?? "" });
+      const lookup = this.#options.sessionLookup;
+      const entry = lookup === undefined ? await this.#acquire(projectId, row) : undefined;
+      const result = lookup !== undefined ? await lookup(projectId, headers) : await (entry as Entry).auth.api.getSession({ headers });
+      if (result === null) resolution = "anonymous";
+      else {
+        resolution = {
+          userId: result.user.id,
+          email: result.user.email,
+          name: result.user.name,
+          emailVerified: result.user.emailVerified,
+          sessionId: result.session.id,
+          expiresAt: new Date(result.session.expiresAt).toISOString(),
+        };
+      }
+    } catch {
+      resolution = "unavailable";
+    }
+    cache = this.#sessionCache.get(projectId) ?? new Map();
+    cache.set(hash, { at: this.#clock(), value: resolution });
+    while (cache.size > SESSION_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    this.#sessionCache.set(projectId, cache);
+    return resolution;
+  }
+
+  /** Drops a cached resolution (a sign-out ended the session). */
+  #evictSession(projectId: string, token: string): void {
+    const hash = createHash("sha256").update(token).digest("hex");
+    this.#sessionCache.get(projectId)?.delete(hash);
   }
 
   /**

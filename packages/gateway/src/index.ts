@@ -40,6 +40,9 @@ export {
   type DynamicRuntimes,
   type ProxyInput,
   type RouteLike,
+  type SessionLookup,
+  type SessionState,
+  type SessionUserView,
 } from "./proxy";
 export {
   isCustomHostname,

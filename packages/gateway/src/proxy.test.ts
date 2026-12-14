@@ -289,6 +289,59 @@ describe("request headers", () => {
   });
 });
 
+describe("SSR identity (ADR 0014 B6)", () => {
+  const USER = { userId: "u1", email: "a@example.com", name: "Ada", emailVerified: true, sessionId: "s1", expiresAt: "2026-01-01T00:00:00.000Z" };
+  const encodedUser = Buffer.from(JSON.stringify(USER), "utf8").toString("base64url");
+  const resolver = (state: string) => async () => (state === "authenticated" ? { state: "authenticated" as const, user: USER } : { state: state as "anonymous" | "unavailable" | "disabled" });
+
+  test("an authenticated session adds the state and the base64url user", async () => {
+    fx = setup({ resolveSession: resolver("authenticated") as never });
+    fx.route = () => undefined as never;
+    await siteReq("/");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe("authenticated");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-user"]).toBe(encodedUser);
+  });
+
+  test("anonymous, unavailable and disabled sessions set only the state header", async () => {
+    for (const state of ["anonymous", "unavailable", "disabled"] as const) {
+      fx = setup({ resolveSession: resolver(state) as never });
+      fx.route = () => undefined as never;
+      await siteReq("/");
+      expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe(state);
+      expect(fx.seen[0]!.headers["x-manyforge-auth-user"]).toBeUndefined();
+    }
+  });
+
+  test("without a resolver (auth off) the app sees disabled", async () => {
+    await siteReq("/");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe("disabled");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-user"]).toBeUndefined();
+  });
+
+  test("the resolver receives the project id, the cookie header and the surface", async () => {
+    const calls: Array<{ projectId: string; cookie: string | null; surface: string }> = [];
+    fx = setup({
+      resolveSession: async (projectId: string, cookieHeader: string | null, surface: "site" | "preview") => {
+        calls.push({ projectId, cookie: cookieHeader, surface });
+        return { state: "anonymous" as const };
+      },
+    });
+    fx.route = () => undefined as never;
+    await siteReq("/", { headers: { cookie: "__Host-mf_auth.session_token=abc" } });
+    expect(calls).toEqual([{ projectId: PROJECT, cookie: "__Host-mf_auth.session_token=abc", surface: "site" }]);
+  });
+
+  test("the auth session cookies never reach the app; a client's x-manyforge-auth-state is stripped", async () => {
+    fx = setup({ resolveSession: resolver("authenticated") as never });
+    fx.route = () => undefined as never;
+    await siteReq("/", { headers: { cookie: "__Host-mf_auth.session_token=abc; app=1", "x-manyforge-auth-state": "spoofed", "x-manyforge-auth-user": "spoofed" } });
+    const cookie = fx.seen[0]!.headers.cookie!;
+    expect(cookie).not.toContain("__Host-mf_auth");
+    expect(cookie).toContain("app=1");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe("authenticated"); // the gateway's, not the client's
+  });
+});
+
 describe("response headers", () => {
   test("hop-by-hop headers are dropped, redirects are passed and not followed, encodings are not decoded", async () => {
     const gz = gzipSync("compressed body");
