@@ -272,6 +272,7 @@ export function fakeAppDatabaseAdmin(storage: Storage, options: { provisionTimeo
     envName: "DATABASE_URL",
     capacityState: () => "ok",
     setQuota: async (projectId, scope, quotaBytes) => store.setQuota(projectId, scope, quotaBytes),
+    applyQuota: async (projectId, scope) => store.get(projectId, scope),
     holdProvisioning() {
       let release!: () => void;
       let enter!: () => void;
@@ -299,6 +300,20 @@ export function fakeAppDatabaseAdmin(storage: Storage, options: { provisionTimeo
         const production = await provision(projectId, "production");
         const preview = await provision(projectId, "preview");
         return { production, preview };
+      },
+      reserveBoth(projectId) {
+        for (const scope of ["production", "preview"] as const) {
+          const names = deriveAppDatabaseNames(projectId, scope);
+          const reserved = store.ensureIntent(projectId, scope, () => ({
+            dbName: names.database,
+            roleName: names.role,
+            passwordEnc: crypto.seal(FAKE_APP_DATABASE_PASSWORD, { projectId, scope }),
+            keyVersion: crypto.keyVersion,
+            quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES,
+          }));
+          if (!reserved.ok) return false;
+        }
+        return true;
       },
       rotate(projectId, scope) {
         const current = store.get(projectId, scope);

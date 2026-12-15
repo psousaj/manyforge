@@ -26,6 +26,7 @@ BASE_IMAGE="$(sed -n 's/^FROM \(postgres@sha256:[0-9a-f]\{64\}\)$/\1/p' deploy/p
 TENANTDB_NET="${PROJECT}_mf-tenantdb"
 PG_NET="${PROJECT}_mf-pg"
 SOCKET_VOLUME="${PROJECT}_manyforge-pg-socket"
+PG_VOLUME="${PROJECT}_manyforge-pg"
 FAILURES=0
 CHECKS=0
 
@@ -88,6 +89,8 @@ echo "== a stand-in for ManyForge: uid 65532, the socket volume read-only"
 expect_ok "the admin connects over the read-only socket mount, as a local (not network) client" \
   docker run --rm --user 65532:65532 -v "${SOCKET_VOLUME}:/run/manyforge-pg:ro" -e PGPASSWORD="$PASSWORD" "$BASE_IMAGE" \
     psql -X -At -h /run/manyforge-pg -U mf_admin -d postgres -c "SELECT current_user, inet_client_addr() IS NULL, current_setting('max_connections')"
+probe_listing="$(docker run --rm --user 65532:65532 --mount "type=volume,src=${PG_VOLUME},dst=/run/manyforge-pgdata,readonly,volume-subpath=statfs-probe" "$BASE_IMAGE" sh -c 'test ! -e /run/manyforge-pgdata/PG_VERSION && test -z "$(ls -A /run/manyforge-pgdata)" && echo isolated')"
+[ "$probe_listing" = isolated ] && pass "ManyForge can statfs the empty probe, not list PostgreSQL PGDATA" || fail "ManyForge's probe mount exposes PGDATA" "$probe_listing"
 expect_refused "the admin is refused over the network, through the gate" 'pg_hba.conf rejects|no pg_hba.conf entry' \
   client "$TENANTDB_NET" 10.250.47.4 mf_admin "$PASSWORD" postgres 10.250.47.2 "SELECT 1"
 expect_refused "the postgres superuser is refused over the network, through the gate" 'pg_hba.conf rejects|no pg_hba.conf entry' \
@@ -103,11 +106,17 @@ make_tenant() { # name password
   admin_sql "CREATE ROLE \"$1\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 5 PASSWORD '$2'" >/dev/null
   admin_sql "GRANT \"$1\" TO mf_admin WITH INHERIT FALSE, SET TRUE" >/dev/null
   admin_sql "CREATE DATABASE \"$1\" OWNER \"$1\" TEMPLATE template0 ENCODING 'UTF8'" >/dev/null
-  admin_sql "REVOKE SET OPTION FOR \"$1\" FROM mf_admin" >/dev/null 2>&1 || admin_sql "REVOKE \"$1\" FROM mf_admin" >/dev/null
-  admin_sql "REVOKE ALL ON DATABASE \"$1\" FROM PUBLIC" >/dev/null
+  admin_sql "SET ROLE \"$1\"; REVOKE ALL ON DATABASE \"$1\" FROM PUBLIC; GRANT CONNECT ON DATABASE \"$1\" TO mf_admin; RESET ROLE" >/dev/null
+  admin_sql "REVOKE \"$1\" FROM mf_admin" >/dev/null
 }
 make_tenant "$T1" "$P1"; make_tenant "$T2" "$P2"; make_tenant "$T1PV" "$P1PV"
 pass "three tenant roles and databases created"
+docker exec "${PROJECT}-postgres-1" psql -X -q -v ON_ERROR_STOP=1 -h /run/manyforge-pg -U postgres -d postgres \
+  -c "REVOKE CONNECT ON DATABASE \"$T1\" FROM PUBLIC, mf_admin"
+expect_refused "mf_admin has no CONNECT to the tenant database" 'permission denied for database' \
+  docker run --rm --user 65532:65532 -v "${SOCKET_VOLUME}:/run/manyforge-pg:ro" -e PGPASSWORD="$PASSWORD" "$BASE_IMAGE" \
+    psql -X -At -h /run/manyforge-pg -U mf_admin -d "$T1" -c "SELECT 1"
+[ "$(admin_value "SELECT (pg_database_size('$T1') > 0)::text")" = true ] && pass "quota measurement uses pg_read_all_stats without CONNECT to the tenant database" || fail "admin quota measurement without CONNECT"
 
 echo "== the pg_hba matrix, from a client on the tenant network (the gate is the only way in)"
 expect_ok "a tenant reaches its own database through the gate" \
@@ -168,7 +177,7 @@ out="$(MF_PG_ADMIN_PASSWORD= docker compose -p "${PROJECT}x" -f docker-compose.c
 [ "$out" = '      MANYFORGE_AUTH_DATABASE_URL: ""' ] && pass "the auth URL is empty without the password" || fail "empty password builds an empty auth URL" "$out"
 docker network create "${PROJECT}-off_default" >/dev/null
 docker run -d --name "${PROJECT}-off" --network "${PROJECT}-off_default" --user 999:999 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m \
-  --health-cmd '[ -e /tmp/mf-disabled ] || pg_isready -q -h /run/manyforge-pg' --health-interval 2s -e MF_PG_ADMIN_PASSWORD= \
+  --health-cmd '/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c "test -e /tmp/mf-disabled || exec pg_isready -q -h /run/manyforge-pg"' --health-interval 2s -e MF_PG_ADMIN_PASSWORD= \
   "$(compose images -q postgres 2>/dev/null | head -1)" >/dev/null
 sleep 5
 [ "$(docker inspect -f '{{.State.Running}}' "${PROJECT}-off")" = true ] && docker exec "${PROJECT}-off" test -e /tmp/mf-disabled && pass "with an empty password the container idles (no cluster, no restart loop)" || fail "empty password idles"

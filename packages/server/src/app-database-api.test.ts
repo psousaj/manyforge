@@ -141,6 +141,31 @@ describe("provisioning", () => {
     expect(updated.json.error.code).toBe("env_name_managed");
   });
 
+  test("a slow PostgreSQL provision for one project does not hold the global quota reservation queue", async () => {
+    const env = await make();
+    const first = await createProject(env);
+    const second = await createProject(env);
+    const original = env.appDatabase!.provisioner.ensureBoth.bind(env.appDatabase!.provisioner);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    env.appDatabase!.provisioner.ensureBoth = async (projectId) => {
+      if (projectId === first.id) {
+        enter();
+        await held;
+      }
+      return original(projectId);
+    };
+
+    const slow = db(env, first.id, first.token, "POST");
+    await entered;
+    const fast = await db(env, second.id, second.token, "POST");
+    expect(fast.status).toBe(200);
+    release();
+    expect((await slow).status).toBe(200);
+  });
+
   test("provisions both scopes, idempotently, with fixed fields and a redacted URL", async () => {
     const env = await make();
     const project = await createProject(env);
@@ -268,6 +293,33 @@ describe("provisioning", () => {
 });
 
 describe("rotation", () => {
+  test("a rotation that times out continues into workload convergence when the database intent commits", async () => {
+    const env = await make({
+      appDatabaseAdmin: (storage) => fakeAppDatabaseAdmin(storage, { provisionTimeoutMs: 2 }),
+      hosting: {},
+    });
+    const project = await provisioned(env);
+    const original = env.appDatabase!.provisioner.rotate.bind(env.appDatabase!.provisioner);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    env.appDatabase!.provisioner.rotate = async (...args) => {
+      await hold;
+      return original(...args);
+    };
+    let adopted = 0;
+    env.hosting!.supervisor.recycleProduction = async () => {
+      adopted += 1;
+      return { ok: true, changed: true, release: undefined, rolloutId: undefined };
+    };
+
+    const rotating = db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
+    const timedOut = await rotating;
+    expect(timedOut.status).toBe(504);
+    release();
+    for (let attempt = 0; attempt < 20 && adopted === 0; attempt++) await Bun.sleep(2);
+    expect(adopted).toBe(1);
+  });
+
   test("does not report rotation success until production has converged to the rotated credential", async () => {
     const env = await make({ hosting: {} });
     const project = await provisioned(env);
@@ -292,17 +344,19 @@ describe("rotation", () => {
     expect((await rotating).status).toBe(200);
   });
 
-  test("reports convergence failure after rotation rather than a false success", async () => {
+  test("reports a pending convergence after rotation instead of a false failure or success", async () => {
     const env = await make({ hosting: {} });
     const project = await provisioned(env);
     env.hosting!.supervisor.recycleProduction = async () => ({ ok: false, reason: "closed" });
 
     const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
 
-    expect(reply.status).toBe(503);
-    expect(reply.json.error.code).toBe("app_database_workload_convergence_failed");
+    expect(reply.status).toBe(202);
+    expect(reply.json.state).toBe("converging");
     expect(reply.headers.get("retry-after")).toBe("5");
     expect(env.appDatabase!.store.get(project.id, "production")!.secretVersion).toBe(2);
+    const status = await db(env, project.id, project.token);
+    expect(status.json.production.convergence).toBe("not_running");
   });
 
   test("rotates one scope, bumps secret_version, and returns the same fixed view", async () => {

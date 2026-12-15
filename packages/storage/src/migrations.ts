@@ -1562,6 +1562,31 @@ BEGIN
 END;
 `,
   },
+
+  {
+    id: "0019_app_database_quota_suspension",
+    // Quota closure is durable intent independent of provisioning lifecycle state. Existing suspended rows are quota suspensions.
+    sql: `
+ALTER TABLE project_app_databases
+  ADD COLUMN quota_suspended INTEGER NOT NULL DEFAULT 0 CHECK (quota_suspended IN (0, 1));
+
+UPDATE project_app_databases SET quota_suspended = 1 WHERE state = 'suspended';
+
+DROP TRIGGER project_app_databases_guard_state;
+CREATE TRIGGER project_app_databases_guard_state
+BEFORE UPDATE OF state ON project_app_databases
+WHEN NEW.state <> OLD.state
+  AND NOT (
+    (OLD.state = 'provisioning' AND NEW.state IN ('ready', 'failed', 'suspended'))
+    OR (OLD.state = 'failed' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'ready' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'suspended' AND NEW.state IN ('ready', 'provisioning'))
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases: this state change is not allowed');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

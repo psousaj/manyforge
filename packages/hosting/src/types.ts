@@ -135,6 +135,8 @@ export type InstanceStatusView = {
   readonly digest: string;
   readonly status: string;
   readonly envRevision: number;
+  /** Managed credential generation injected at creation (zero when no managed environment exists). */
+  readonly managedVersion: number;
   /** Exits seen in the last 15 minutes. */
   readonly recentExits: number;
   readonly expiresAt: number;

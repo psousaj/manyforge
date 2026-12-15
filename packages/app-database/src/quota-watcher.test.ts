@@ -13,10 +13,11 @@ const row = (quotaBytes = DEFAULT_DATABASE_QUOTA_BYTES, sizeBytes: number | null
   quotaBytes,
   sizeBytes,
   state,
+  quotaSuspended: state === "suspended",
   deletedAt: null,
 });
 
-function fixture(initial = row()) {
+function fixture(initial = row(), failMeasure = false) {
   let current = initial;
   const events: string[] = [];
   const store = {
@@ -28,14 +29,14 @@ function fixture(initial = row()) {
       return true;
     },
     suspend: () => {
-      if (current.state !== "ready") return false;
-      current = { ...current, state: "suspended" as const };
+      if (current.quotaSuspended) return false;
+      current = { ...current, state: "suspended" as const, quotaSuspended: true };
       events.push("suspended");
       return true;
     },
     resume: () => {
       if (current.state !== "suspended") return false;
-      current = { ...current, state: "ready" as const };
+      current = { ...current, state: "ready" as const, quotaSuspended: false };
       events.push("resumed");
       return true;
     },
@@ -51,7 +52,11 @@ function fixture(initial = row()) {
   const pool = {
     query: async (text: string, values?: unknown[]) => {
       statements.push(`${text.trim()} ${JSON.stringify(values ?? [])}`);
-      if (text.includes("pg_database_size")) return { rows: [{ size_bytes: String(current.sizeBytes ?? 0) }] };
+      if (text.includes("shobj_description")) return { rows: [{ marker: `manyforge-appdb:v1:${current.projectId}:${current.scope}:${current.roleName}`, owner: current.roleName }] };
+      if (text.includes("pg_database_size")) {
+        if (failMeasure) throw new Error("size unavailable");
+        return { rows: [{ size_bytes: String(current.sizeBytes ?? 0) }] };
+      }
       if (text.includes("ALTER ROLE") && text.includes("NOLOGIN")) roleLogin = false;
       if (text.includes("ALTER ROLE") && text.includes("LOGIN")) roleLogin = true;
       if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: roleLogin }] };
@@ -71,9 +76,48 @@ function fixture(initial = row()) {
 }
 
 describe("app database quota watcher", () => {
+  test("executes quota SQL on the client holding the scope lock", async () => {
+    const lockedQueries: string[] = [];
+    const poolQueries: string[] = [];
+    const rowValue = row();
+    const client = {
+      query: async (text: string) => {
+        lockedQueries.push(text);
+        if (text.includes("shobj_description")) return { rows: [{ marker: `manyforge-appdb:v1:${rowValue.projectId}:${rowValue.scope}:${rowValue.roleName}`, owner: rowValue.roleName }] };
+        if (text.includes("pg_database_size")) return { rows: [{ size_bytes: "10" }] };
+        if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: true }] };
+        return { rows: [] };
+      },
+    };
+    const watcher = new AppDatabaseQuotaWatcher({
+      store: {
+        listAll: () => [rowValue],
+        get: () => rowValue,
+        recordSize: () => true,
+        suspend: () => true,
+        resume: () => true,
+        setQuota: () => rowValue,
+        totals: () => ({ count: 1, quotaBytes: rowValue.quotaBytes, sizeBytes: 10 }),
+      } as never,
+      pool: {
+        query: async (text: string) => {
+          poolQueries.push(text);
+          throw new Error("unlocked pool query must not be used");
+        },
+      } as never,
+      withScopeLock: async (_projectId, _scope, work) => work(client as never),
+    });
+
+    await watcher.checkOnce();
+
+    expect(lockedQueries.some((query) => query.includes("pg_database_size"))).toBe(true);
+    expect(poolQueries).toEqual([]);
+    await watcher.close();
+  });
+
   test("a failed measurement for one database does not prevent checking the next database", async () => {
-    const first = row();
-    const second = { ...row(), projectId: "prj_00000000-0000-4000-8000-000000000002", scope: "preview" as const, dbName: "mfp_second" };
+    const first = row(DEFAULT_DATABASE_QUOTA_BYTES, null, "failed");
+    const second = { ...row(DEFAULT_DATABASE_QUOTA_BYTES, null, "failed"), projectId: "prj_00000000-0000-4000-8000-000000000002", scope: "preview" as const, dbName: "mfp_second" };
     const measured: string[] = [];
     const errors: unknown[] = [];
     const store = {
@@ -134,7 +178,8 @@ describe("app database quota watcher", () => {
       totals: () => ({ count: 1, quotaBytes: current.quotaBytes, sizeBytes: current.sizeBytes ?? 0 }),
     };
     const pool = {
-      query: async (text: string) => {
+      query: async (text: string, values?: unknown[]) => {
+        if (text.includes("shobj_description")) return { rows: [{ marker: `manyforge-appdb:v1:${current.projectId}:${current.scope}:${current.roleName}`, owner: current.roleName }] };
         if (text.includes("pg_database_size")) {
           measured += 1;
           return { rows: [{ size_bytes: "2" }] };
@@ -181,6 +226,15 @@ describe("app database quota watcher", () => {
     expect(f.store.get().sizeBytes).toBe(DEFAULT_DATABASE_QUOTA_BYTES);
     expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
     expect(f.statements.some((statement) => statement.includes("pg_terminate_backend"))).toBe(true);
+    await f.watcher.close();
+  });
+
+  test("re-enforces persisted suspension before a fresh size read can fail", async () => {
+    const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, null, "suspended"), true);
+    await f.watcher.checkOnce();
+    expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
+    expect(f.statements.some((statement) => statement.includes("pg_terminate_backend"))).toBe(true);
+    expect(f.store.get()).toMatchObject({ state: "suspended", quotaSuspended: true });
     await f.watcher.close();
   });
 

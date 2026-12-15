@@ -106,6 +106,7 @@ describe("migration order", () => {
       "0016_release_source",
       "0017_preview_slugs_and_access_codes",
       "0018_project_app_databases",
+      "0019_app_database_quota_suspension",
     ]);
   });
 

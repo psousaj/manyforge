@@ -92,6 +92,8 @@ const APP_DATABASE_SCOPE_VIEW = z.object({
   state: APP_DATABASE_STATE,
   url: z.string().describe("The connection URL with the password redacted (:****@): give the app nothing else, it reads DATABASE_URL itself"),
   sizeBytes: z.number().int().nullable().describe("Size last measured by the quota watcher; null until it runs"),
+  measurementStale: z.boolean().describe("Whether the last size measurement is missing or older than ten minutes"),
+  convergence: z.enum(["converged", "converging", "not_running"]).describe("Whether active workloads use the current managed credential version"),
   quotaBytes: z.number().int(),
   quotaWarning: z.boolean().describe("True when the last measured size is at least 80% of the quota"),
   connectionLimit: z.number().int().describe("The role's connection limit; keep the app's pool at most 4"),
@@ -99,6 +101,7 @@ const APP_DATABASE_SCOPE_VIEW = z.object({
 });
 const appDatabaseShape = {
   projectId: z.string(),
+  state: z.literal("converging").optional(),
   production: APP_DATABASE_SCOPE_VIEW.nullable().describe("null when the production database was never created"),
   preview: APP_DATABASE_SCOPE_VIEW.nullable().describe("null when the preview database was never created"),
 };

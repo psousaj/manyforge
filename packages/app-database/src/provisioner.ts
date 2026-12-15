@@ -33,6 +33,8 @@ export type AppDatabaseProvisionError =
   | { readonly code: "lock_timeout" }
   /** A rotation was refused because a provisioning run is in flight for the database. Nothing was changed; try again. */
   | { readonly code: "busy" }
+  /** Capacity has not been verified; no PostgreSQL object was allocated and the durable intent remains retryable. */
+  | { readonly code: "capacity_unavailable" }
   /** The admin role is unsafe (a superuser, BYPASSRLS, a privileged membership, a `SET ROLE` session, ...). Nothing was changed. */
   | { readonly code: "admin_role_unsafe" }
   /** PostgreSQL older than 16. Nothing was changed. */
@@ -81,6 +83,8 @@ export type AppDatabaseProvisionerOptions = {
   readonly lockWaitMs?: number;
   /** For tests: decides whether a tenant login works. Defaults to a real connection through the gate address. */
   readonly loginProbe?: (connectionString: string) => Promise<boolean>;
+  /** New role/database allocations fail closed until the live PostgreSQL capacity check is healthy. */
+  readonly capacityReady?: () => boolean;
 };
 
 /** Stage failure: carries only a fixed code and, for diagnostics, PostgreSQL's SQLSTATE. */
@@ -133,6 +137,7 @@ export class AppDatabaseProvisioner {
   readonly #quotaBytes: number;
   readonly #lockWaitMs: number;
   readonly #probe: (connectionString: string) => Promise<boolean>;
+  readonly #capacityReady: () => boolean;
   readonly #pool: Pool;
   readonly #inflight = new Map<string, { readonly operation: "provision" | "rotate"; readonly promise: Promise<AppDatabaseProvisionResult> }>();
   #queue: Promise<unknown> = Promise.resolve();
@@ -154,6 +159,7 @@ export class AppDatabaseProvisioner {
     }
     this.#lockWaitMs = lockWaitMs;
     this.#probe = options.loginProbe ?? loginWorks;
+    this.#capacityReady = options.capacityReady ?? (() => true);
     this.#pool = new Pool({
       // The search path is pinned (and verified per connection) before anything else runs.
       connectionString: trustedConnectionString(this.#databaseUrl),
@@ -172,14 +178,14 @@ export class AppDatabaseProvisioner {
   }
 
   /** Runs quota control under exactly the same PostgreSQL advisory lock as provisioning and password rotation. */
-  async withScopeLock<T>(projectId: string, scope: AppDatabaseScope, work: () => Promise<T>): Promise<T> {
+  async withScopeLock<T>(projectId: string, scope: AppDatabaseScope, work: (client: PoolClient) => Promise<T>): Promise<T> {
     deriveAppDatabaseNames(projectId, scope);
     const session: AdminSession = { client: await acquireTrusted(this.#pool, true), broken: false };
     const lockKey = `manyforge-appdb:${projectId}:${scope}`;
     let locked = false;
     try {
       locked = await this.#acquireLock(session, lockKey);
-      return await work();
+      return await work(session.client);
     } finally {
       if (locked) {
         try {
@@ -269,8 +275,8 @@ export class AppDatabaseProvisioner {
     }
     const current = this.#store.get(projectId, scope);
     if (current !== undefined && current.deletedAt === null) {
-      if (current.state === "ready") return Promise.resolve({ ok: true, projectId, scope, alreadyReady: true });
-      if (current.state === "suspended") return Promise.resolve({ ok: false, error: { code: "suspended" } });
+      if (current.state === "ready" && !current.quotaSuspended) return Promise.resolve({ ok: true, projectId, scope, alreadyReady: true });
+      if (current.quotaSuspended || current.state === "suspended") return Promise.resolve({ ok: false, error: { code: "suspended" } });
     }
     return this.#shared(projectId, scope, "provision", () =>
       this.#serial(async (): Promise<AppDatabaseProvisionResult> => {
@@ -287,6 +293,22 @@ export class AppDatabaseProvisioner {
         return this.#drive(intent.row, names);
       }),
     );
+  }
+
+  /** Reserves durable quota intents before any PostgreSQL I/O. */
+  reserveBoth(projectId: string): boolean {
+    for (const scope of ["production", "preview"] as const) {
+      const names = deriveAppDatabaseNames(projectId, scope);
+      const intent = this.#store.ensureIntent(projectId, scope, () => ({
+        dbName: names.database,
+        roleName: names.role,
+        passwordEnc: this.#crypto.seal(randomBytes(32).toString("base64url"), { projectId, scope }),
+        keyVersion: this.#crypto.keyVersion,
+        quotaBytes: this.#quotaBytes,
+      }));
+      if (!intent.ok) return false;
+    }
+    return true;
   }
 
   /** Both scopes, production first (a failure of one does not stop the other). */
@@ -309,20 +331,63 @@ export class AppDatabaseProvisioner {
       if (error instanceof InvalidProjectIdError) return Promise.resolve({ ok: false, error: { code: "invalid_project_id" } });
       throw error;
     }
+    const observed = this.#store.get(projectId, scope);
+    if (observed === undefined || observed.deletedAt !== null) return Promise.resolve({ ok: false, error: { code: "project_not_found" } });
+    if (observed.quotaSuspended || observed.state === "suspended") return Promise.resolve({ ok: false, error: { code: "suspended" } });
     return this.#shared(projectId, scope, "rotate", () =>
       this.#serial(async (): Promise<AppDatabaseProvisionResult> => {
-        const current = this.#store.get(projectId, scope);
-        if (current === undefined || current.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
-        if (current.state === "suspended") return { ok: false, error: { code: "suspended" } };
-        const unsafe = await this.#preflight();
-        if (unsafe !== undefined) return { ok: false, error: unsafe };
-        const row = this.#store.beginRotation(projectId, scope, {
-          passwordEnc: this.#crypto.seal(randomBytes(32).toString("base64url"), { projectId, scope }),
-          keyVersion: this.#crypto.keyVersion,
-        });
-        // Only `provisioning` is left (a run in flight): the caller is told to try again, nothing was changed.
-        if (row === undefined) return { ok: false, error: { code: "busy" } };
-        return this.#drive(row, names);
+        let session: AdminSession | undefined;
+        let locked = false;
+        let handedOff = false;
+        const lockKey = `manyforge-appdb:${projectId}:${scope}`;
+        try {
+          try {
+            session = { client: await acquireTrusted(this.#pool, true), broken: false };
+          } catch (error) {
+            return { ok: false, error: { code: "provisioning_failed", reason: "postgres_unreachable" } };
+          }
+          locked = await this.#acquireLock(session, lockKey);
+          const current = this.#store.get(projectId, scope);
+          if (current === undefined || current.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
+          if (current.quotaSuspended || current.state === "suspended") return { ok: false, error: { code: "suspended" } };
+          if (current.state === "provisioning") return { ok: false, error: { code: "busy" } };
+          let unsafe: AppDatabaseProvisionError | undefined;
+          try {
+            const failure = await checkAdminRole(session.client);
+            if (failure !== undefined) unsafe = { code: failure };
+          } catch {
+            unsafe = { code: "provisioning_failed", reason: "postgres_unreachable" };
+          }
+          if (unsafe !== undefined) return { ok: false, error: unsafe };
+          // Persist rotation intent only after the advisory lock has excluded quota enforcement and every other writer.
+          const row = this.#store.beginRotation(projectId, scope, {
+            passwordEnc: this.#crypto.seal(randomBytes(32).toString("base64url"), { projectId, scope }),
+            keyVersion: this.#crypto.keyVersion,
+          });
+          if (row === undefined) return { ok: false, error: { code: "busy" } };
+          handedOff = true;
+          return await this.#drive(row, names, session, true, true);
+        } catch (error) {
+          if (error instanceof StageError && error.reason === "lock_timeout") {
+            this.#onFailure?.({ projectId, scope, reason: "lock_timeout" });
+            return { ok: false, error: { code: "lock_timeout" } };
+          }
+          return { ok: false, error: { code: "provisioning_failed", reason: "postgres_unreachable" } };
+        } finally {
+          if (session !== undefined && !handedOff) {
+            if (locked) {
+              try {
+                await session.client.query(
+                  "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1::pg_catalog.text, 0::pg_catalog.int8))",
+                  [lockKey],
+                );
+              } catch {
+                session.broken = true;
+              }
+            }
+            session.client.release(session.broken ? true : undefined);
+          }
+        }
       }),
     );
   }
@@ -352,28 +417,45 @@ export class AppDatabaseProvisioner {
     );
   }
 
-  async #drive(row: AppDatabaseRow, names: AppDatabaseNames): Promise<AppDatabaseProvisionResult> {
+  async #drive(
+    row: AppDatabaseRow,
+    names: AppDatabaseNames,
+    heldSession?: AdminSession,
+    lockAlreadyHeld = false,
+    compromiseRecovery = false,
+  ): Promise<AppDatabaseProvisionResult> {
     const { projectId, scope } = row;
     if (row.dbName !== names.database || row.roleName !== names.role) {
       // The CHECK constraints make this unreachable; refuse rather than act on foreign names.
       return this.#fail(projectId, scope, "database_failed");
     }
-    let session: AdminSession | undefined;
+    let session: AdminSession | undefined = heldSession;
     const lockKey = `manyforge-appdb:${projectId}:${scope}`;
-    let locked = false;
+    let locked = lockAlreadyHeld;
     try {
-      try {
-        session = { client: await acquireTrusted(this.#pool, true), broken: false };
-      } catch (error) {
-        throw new StageError("postgres_unreachable", errorCode(error));
+      if (session === undefined) {
+        try {
+          session = { client: await acquireTrusted(this.#pool, true), broken: false };
+        } catch (error) {
+          throw new StageError("postgres_unreachable", errorCode(error));
+        }
       }
-      locked = await this.#acquireLock(session, lockKey);
+      if (!locked) locked = await this.#acquireLock(session, lockKey);
 
       // Everything below runs on a fresh read: another process may have changed the row while this one waited for the lock.
       const fresh = this.#store.get(projectId, scope);
       if (fresh === undefined || fresh.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
-      if (fresh.state === "ready") return { ok: true, projectId, scope, alreadyReady: true };
-      if (fresh.state === "suspended") return { ok: false, error: { code: "suspended" } };
+      if (fresh.state === "ready" && !fresh.quotaSuspended) return { ok: true, projectId, scope, alreadyReady: true };
+      if (fresh.quotaSuspended || fresh.state === "suspended") return { ok: false, error: { code: "suspended" } };
+      const allocation = await session.client.query<{ role_exists: boolean; database_exists: boolean }>(
+        `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname::pg_catalog.text = $1::pg_catalog.text) AS role_exists,
+                EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname::pg_catalog.text = $2::pg_catalog.text) AS database_exists`,
+        [names.role, names.database],
+      );
+      const objects = allocation.rows[0];
+      if (objects !== undefined && (!objects.role_exists || !objects.database_exists) && !this.#capacityReady()) {
+        return { ok: false, error: { code: "capacity_unavailable" } };
+      }
       if (fresh.state === "failed") this.#store.markProvisioning(projectId, scope);
 
       let password: string;
@@ -383,6 +465,7 @@ export class AppDatabaseProvisioner {
         throw new StageError("secrets_unreadable");
       }
 
+      if (compromiseRecovery) await this.#closeRoleSessions(session, fresh, names);
       await this.#converge(session, projectId, names, password);
       let marked = false;
       try {
@@ -413,6 +496,37 @@ export class AppDatabaseProvisioner {
         }
         session.client.release(session.broken ? true : undefined);
       }
+    }
+  }
+
+  /** Disables new logins and drains every existing session before a compromise-recovery password change. */
+  async #closeRoleSessions(session: AdminSession, row: AppDatabaseRow, names: AppDatabaseNames): Promise<void> {
+    const { rows } = await session.client.query<{ marker: string | null; owner: string | null }>(
+      `SELECT pg_catalog.shobj_description(r.oid, 'pg_authid') AS marker,
+              pg_catalog.pg_get_userbyid(d.datdba)::pg_catalog.text AS owner
+         FROM pg_catalog.pg_roles r
+         LEFT JOIN pg_catalog.pg_database d ON d.datname::pg_catalog.text = $2::pg_catalog.text
+        WHERE r.rolname::pg_catalog.text = $1::pg_catalog.text`,
+      [names.role, names.database],
+    );
+    if (rows.length !== 1 || rows[0]?.marker !== appDatabaseMarker(row.projectId, row.scope, row.roleName) || rows[0]?.owner !== row.roleName) {
+      throw new StageError("preexisting_state_unsafe");
+    }
+    await session.client.query(`ALTER ROLE ${quoteAppIdentifier(names.role)} NOLOGIN`);
+    await session.client.query(
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+      [names.role],
+    );
+    const state = await session.client.query<{ rolcanlogin: boolean }>(
+      "SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = $1",
+      [names.role],
+    );
+    const backends = await session.client.query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+      [names.role],
+    );
+    if (state.rows[0]?.rolcanlogin !== false || Number(backends.rows[0]?.count) !== 0) {
+      throw new StageError("roles_failed");
     }
   }
 
@@ -526,14 +640,20 @@ export class AppDatabaseProvisioner {
       // run only: the grant is taken back below.
       await admin.query(`GRANT ${role} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE`);
       // Refuse a role that is more privileged than a ManyForge-created one.
-      const { rows: attributes } = await admin.query<{ ok: boolean }>(
-        `SELECT (NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls AND NOT rolinherit
-                 AND rolcanlogin AND rolconnlimit = $2::pg_catalog.int4
-                 AND (rolvaliduntil IS NULL OR rolvaliduntil = 'infinity'::pg_catalog.timestamptz)) AS ok
-           FROM pg_catalog.pg_roles WHERE rolname::pg_catalog.text = $1::pg_catalog.text`,
-        [names.role, ROLE_CONNECTION_LIMIT],
-      );
-      if (attributes.length !== 1 || attributes[0]?.ok !== true) throw new Error("role attributes are not as required");
+      try {
+        const { rows: attributes } = await admin.query<{ ok: boolean }>(
+          `SELECT (NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls AND NOT rolinherit
+                   AND rolcanlogin AND rolconnlimit = $2::pg_catalog.int4
+                   AND (rolvaliduntil IS NULL OR rolvaliduntil = 'infinity'::pg_catalog.timestamptz)) AS ok
+             FROM pg_catalog.pg_roles WHERE rolname::pg_catalog.text = $1::pg_catalog.text`,
+          [names.role, ROLE_CONNECTION_LIMIT],
+        );
+        if (attributes.length !== 1 || attributes[0]?.ok !== true) throw new Error("role attributes are not as required");
+      } catch (error) {
+        // A failure from this point onward must not leave the admin able to SET ROLE to the tenant.
+        await this.#revokeSet(session, names.role);
+        throw error;
+      }
     });
 
     // The window in which the admin may `SET ROLE` to the tenant role is closed again whatever happens next.

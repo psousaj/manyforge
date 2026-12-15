@@ -164,6 +164,18 @@ describe("resolveSession (ADR 0014 B6)", () => {
     await manager.close();
   });
 
+  test("quoted and unquoted percent-encoded cookies share the canonical session token", async () => {
+    let looked = 0;
+    const manager = resolveManager(async () => {
+      looked += 1;
+      return { session: { id: "s1", expiresAt: new Date(Date.now() + 60_000) }, user: USER };
+    });
+    await manager.resolveSession(PROJECT, cookieWith('"a%2Fb"'), "site");
+    await manager.resolveSession(PROJECT, cookieWith("a/b"), "site");
+    expect(looked).toBe(1);
+    await manager.close();
+  });
+
   test("a null lookup is anonymous (and cached)", async () => {
     let looked = 0;
     const manager = resolveManager(async () => {

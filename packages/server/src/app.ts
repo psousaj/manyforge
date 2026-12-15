@@ -131,8 +131,10 @@ export type AuthAdmin = {
 /** The management API's side of per-project app databases (ADR 0014). Absent when the feature is not configured. */
 export type AppDatabaseAdmin = {
   readonly store: Pick<ProjectAppDatabaseStore, "get" | "list" | "totals" | "setQuota">;
-  readonly provisioner: Pick<AppDatabaseProvisioner, "ensureBoth" | "rotate" | "defaultQuotaBytes" | "gate">;
+  readonly provisioner: Pick<AppDatabaseProvisioner, "ensureBoth" | "reserveBoth" | "rotate" | "defaultQuotaBytes" | "gate">;
   readonly setQuota: (projectId: string, scope: AppDatabaseScope, quotaBytes: number) => Promise<AppDatabaseRow | undefined>;
+  /** Applies the most recently reserved quota under PostgreSQL's per-scope lock. */
+  readonly applyQuota?: (projectId: string, scope: AppDatabaseScope) => Promise<AppDatabaseRow | undefined>;
   readonly diskCapacity?: () => { readonly freeBytes: number; readonly floorBytes: number };
   /** Live capacity-watch state; allocations fail closed unless PostgreSQL's budget is verified. */
   readonly capacityState?: () => "pending" | "ok" | "insufficient";
@@ -486,8 +488,9 @@ export function createManagementApp(deps: ManagementDeps) {
   let uploadsTotal = 0;
   /** The latest enable run per project, so a disable can wait for a first enable that has no row yet. */
   const provisioning = new Map<string, Promise<unknown>>();
-  /** Serializes quota admission and keeps it held until the database intent rows have been provisioned. */
+  /** Serializes only the short, SQLite-backed global quota reservation; it is never held over PostgreSQL I/O. */
   let appDatabaseCapacityQueue: Promise<unknown> = Promise.resolve();
+  const appDatabaseProjectQueues = new Map<string, Promise<unknown>>();
   const appDatabaseCreates = new Map<string, Promise<Readonly<Record<AppDatabaseScope, AppDatabaseProvisionResult>>>>();
 
   function withAppDatabaseCapacityLock<T>(work: () => Promise<T>): Promise<T> {
@@ -499,49 +502,64 @@ export function createManagementApp(deps: ManagementDeps) {
     return run;
   }
 
+  function withAppDatabaseProjectLock<T>(projectId: string, work: () => Promise<T>): Promise<T> {
+    const previous = appDatabaseProjectQueues.get(projectId) ?? Promise.resolve();
+    const run = previous.then(work, work);
+    const settled = run.then(() => undefined, () => undefined);
+    appDatabaseProjectQueues.set(projectId, settled);
+    void settled.finally(() => {
+      if (appDatabaseProjectQueues.get(projectId) === settled) appDatabaseProjectQueues.delete(projectId);
+    });
+    return run;
+  }
+
   function createAppDatabasesWithinCapacity(admin: AppDatabaseAdmin, projectId: string): Promise<Readonly<Record<AppDatabaseScope, AppDatabaseProvisionResult>>> {
     const existing = appDatabaseCreates.get(projectId);
     if (existing !== undefined) return existing;
-    const run = withAppDatabaseCapacityLock(async () => {
-      if (deps.env !== undefined) {
-        const view = deps.env.view(projectId);
-        for (const scope of ENV_SCOPES) {
-          if (view[scope].names.includes(admin.envName)) {
-            throw new ApiError(409, "env_name_conflict", `${admin.envName} is already set in the environment; unset it before creating a database`);
+    const run = withAppDatabaseProjectLock(projectId, async () => {
+      await withAppDatabaseCapacityLock(async () => {
+        if (deps.env !== undefined) {
+          const view = deps.env.view(projectId);
+          for (const scope of ENV_SCOPES) {
+            if (view[scope].names.includes(admin.envName)) {
+              throw new ApiError(409, "env_name_conflict", `${admin.envName} is already set in the environment; unset it before creating a database`);
+            }
           }
         }
-      }
-      const totals = admin.store.totals();
-      const rows = admin.store.list(projectId);
-      const scopes = new Set(rows.filter((row) => row.deletedAt === null).map((row) => row.scope));
-      const missingScopes = (["production", "preview"] as const).filter((scope) => !scopes.has(scope)).length;
-      if (missingScopes > 0 && admin.capacityState?.() !== "ok") {
-        throw new ApiError(409, "app_database_capacity", "PostgreSQL connection capacity has not been verified", {
-          details: { reason: "postgres_connections" },
-        });
-      }
-      let disk: { readonly freeBytes: number; readonly floorBytes: number } | undefined;
-      try {
-        disk = admin.diskCapacity?.();
-      } catch {
-        throw new ApiError(409, "app_database_capacity", "the PostgreSQL data-volume free space cannot be measured", {
-          details: { reason: "disk_unavailable" },
-        });
-      }
-      const refusal =
-        missingScopes === 0
-          ? undefined
-          : checkProvisionCapacity({
-              currentQuotaBytes: totals.quotaBytes,
-              newQuotaBytes: admin.provisioner.defaultQuotaBytes * missingScopes,
-              currentSizeBytes: totals.sizeBytes,
-              ...(disk !== undefined ? { freeDiskBytes: disk.freeBytes, freeDiskFloorBytes: disk.floorBytes } : {}),
-            });
-      if (refusal !== undefined) {
-        throw new ApiError(409, "app_database_capacity", "the database quota budget is exhausted; an operator can raise the total", {
-          details: { reason: refusal },
-        });
-      }
+        const totals = admin.store.totals();
+        const rows = admin.store.list(projectId);
+        const scopes = new Set(rows.filter((row) => row.deletedAt === null).map((row) => row.scope));
+        const missingScopes = (["production", "preview"] as const).filter((scope) => !scopes.has(scope)).length;
+        if (missingScopes > 0 && admin.capacityState?.() !== "ok") {
+          throw new ApiError(409, "app_database_capacity", "PostgreSQL connection capacity has not been verified", {
+            details: { reason: "postgres_connections" },
+          });
+        }
+        let disk: { readonly freeBytes: number; readonly floorBytes: number } | undefined;
+        try {
+          disk = admin.diskCapacity?.();
+        } catch {
+          throw new ApiError(409, "app_database_capacity", "the PostgreSQL data-volume free space cannot be measured", {
+            details: { reason: "disk_unavailable" },
+          });
+        }
+        const refusal =
+          missingScopes === 0
+            ? undefined
+            : checkProvisionCapacity({
+                currentQuotaBytes: totals.quotaBytes,
+                newQuotaBytes: admin.provisioner.defaultQuotaBytes * missingScopes,
+                currentSizeBytes: totals.sizeBytes,
+                ...(disk !== undefined ? { freeDiskBytes: disk.freeBytes, freeDiskFloorBytes: disk.floorBytes } : {}),
+              });
+        if (refusal !== undefined) {
+          throw new ApiError(409, "app_database_capacity", "the database quota budget is exhausted; an operator can raise the total", {
+            details: { reason: refusal },
+          });
+        }
+        if (!admin.provisioner.reserveBoth(projectId)) throw notFound();
+      });
+      // The SQLite rows reserve quota before releasing the global queue. PostgreSQL calls are serialized only per project.
       return admin.provisioner.ensureBoth(projectId);
     });
     appDatabaseCreates.set(projectId, run);
@@ -623,6 +641,14 @@ export function createManagementApp(deps: ManagementDeps) {
 
   /** One scope of the project's app database as the API reports it: fixed fields and a redacted URL, never a password. */
   function databaseScopeView(admin: AppDatabaseAdmin, row: AppDatabaseRow) {
+    const activeWorkloads = deps.hosting?.supervisor.status().instances.filter(
+      (instance) => instance.projectId === row.projectId && instance.kind === row.scope,
+    ) ?? [];
+    const convergence = activeWorkloads.length === 0
+      ? "not_running"
+      : activeWorkloads.some((instance) => instance.managedVersion !== row.secretVersion)
+        ? "converging"
+        : "converged";
     return {
       name: row.dbName,
       state: row.state,
@@ -633,6 +659,7 @@ export function createManagementApp(deps: ManagementDeps) {
       }),
       sizeBytes: row.sizeBytes,
       measurementStale: row.sizeCheckedAt === null || (deps.now ?? Date.now)() - row.sizeCheckedAt > 10 * 60_000,
+      convergence,
       quotaBytes: row.quotaBytes,
       quotaWarning: row.sizeBytes !== null && row.sizeBytes >= row.quotaBytes * QUOTA_WARN_RATIO,
       connectionLimit: ROLE_CONNECTION_LIMIT,
@@ -656,8 +683,12 @@ export function createManagementApp(deps: ManagementDeps) {
       case "project_not_found":
         return notFound();
       case "suspended":
-        return new ApiError(409, "app_database_capacity", "the database is suspended over its quota; an operator can raise the quota", {
-          details: { reason: "suspended" },
+      case "capacity_unavailable":
+        return new ApiError(409, "app_database_capacity", error.code === "suspended"
+          ? "the database is suspended over its quota; an operator can raise the quota"
+          : "PostgreSQL capacity has not been verified; retry after the capacity check",
+        {
+          details: { reason: error.code === "suspended" ? "suspended" : "postgres_connections" },
         });
       case "lock_timeout":
       case "busy":
@@ -1389,12 +1420,12 @@ export function createManagementApp(deps: ManagementDeps) {
         const store = envStore();
         const body = await readJsonObject(request, ["scope", "set", "unset", "expectedRevision", "apply"], ENV_BODY_LIMIT);
         const change = parseEnvChange(body);
-        // The same queue covers database admission and env writes, so a name cannot be set between reservation and intent creation.
+        // Per-project serialization closes the managed-name race without queueing unrelated projects.
         const dbAdmin = deps.appDatabase;
         const managed = managedEnvNames(params.id);
         let view: EnvView;
         try {
-          view = await withAppDatabaseCapacityLock(async () => {
+          view = await withAppDatabaseProjectLock(params.id, async () => {
             if (dbAdmin !== undefined) {
               const touchesManaged = [...Object.keys(change.set), ...change.unset].includes(dbAdmin.envName);
               const hasDatabase = dbAdmin.store.list(params.id).some((row) => row.deletedAt === null);
@@ -1604,41 +1635,32 @@ export function createManagementApp(deps: ManagementDeps) {
         }
         const scope = body.scope as AppDatabaseScope;
         const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS;
-        const result = await withDeadline(admin.provisioner.rotate(params.id, scope), timeoutMs);
-        if (result === TIMED_OUT) {
+        const rotation = admin.provisioner.rotate(params.id, scope).then(async (result) => {
+          if (!result.ok || deps.hosting === undefined) return { result, converged: true };
+          try {
+            if (scope === "production") {
+              const outcome = await deps.hosting.supervisor.recycleProduction({ projectId: params.id });
+              return { result, converged: outcome.ok || outcome.reason === "no_production" };
+            }
+            const outcome = await deps.hosting.supervisor.restartProjectPreviews(params.id);
+            return { result, converged: outcome !== false };
+          } catch (error) {
+            deps.onInternalError(error);
+            return { result, converged: false };
+          }
+        });
+        const completed = await withDeadline(rotation, timeoutMs);
+        if (completed === TIMED_OUT) {
           throw new ApiError(504, "app_database_provisioning_timeout", "the rotation is still running; repeat the same request to wait for it", {
             headers: { "Retry-After": "5" },
           });
         }
+        const { result, converged } = completed;
         if (!result.ok) throw appDatabaseProvisionError(result.error);
-        // The database credential is already changed; do not report success until current workloads have adopted it.
-        if (deps.hosting !== undefined) {
-          try {
-            if (scope === "production") {
-              const outcome = await deps.hosting.supervisor.recycleProduction({ projectId: params.id });
-              if (!outcome.ok && outcome.reason !== "no_production") {
-                throw new ApiError(
-                  503,
-                  "app_database_workload_convergence_failed",
-                  "the database password rotated, but the production workload has not converged; retry the rotation",
-                  { details: { reason: outcome.reason }, headers: { "Retry-After": "5" } },
-                );
-              }
-            } else {
-              await deps.hosting.supervisor.restartProjectPreviews(params.id);
-            }
-          } catch (error) {
-            if (error instanceof ApiError) throw error;
-            deps.onInternalError(error);
-            throw new ApiError(
-              503,
-              "app_database_workload_convergence_failed",
-              "the database password rotated, but workload convergence failed; retry the rotation",
-              { details: { reason: "restart_failed" }, headers: { "Retry-After": "5" } },
-            );
-          }
-        }
-        return json(200, databaseView(admin, params.id));
+        const view = databaseView(admin, params.id);
+        return converged
+          ? json(200, view)
+          : json(202, { ...view, state: "converging" }, { "Retry-After": "5" });
       },
       { parse: "none" },
     )
@@ -1664,8 +1686,10 @@ export function createManagementApp(deps: ManagementDeps) {
               details: { reason: "total" },
             });
           }
-          await admin.setQuota(params.id, scope, quotaBytes);
+          if (admin.store.setQuota(params.id, scope, quotaBytes) === undefined) throw notFound();
         });
+        if (admin.applyQuota !== undefined) await admin.applyQuota(params.id, scope);
+        else await admin.setQuota(params.id, scope, quotaBytes);
         return json(200, databaseView(admin, params.id));
       },
       { parse: "none" },

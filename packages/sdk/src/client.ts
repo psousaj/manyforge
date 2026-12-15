@@ -247,6 +247,8 @@ export type AppDatabaseScopeInfo = {
   state: AppDatabaseState;
   url: string;
   sizeBytes: number | null;
+  measurementStale: boolean;
+  convergence: "converged" | "converging" | "not_running";
   quotaBytes: number;
   quotaWarning: boolean;
   connectionLimit: number;
@@ -256,6 +258,7 @@ export type AppDatabaseScopeInfo = {
 export type AppDatabaseView = {
   production: AppDatabaseScopeInfo | null;
   preview: AppDatabaseScopeInfo | null;
+  state?: "converging";
 };
 /** A custom domain's lifecycle state. Only `active` serves traffic. */
 export type DomainState = "pending_verification" | "verifying" | "active" | "failed" | "removed";
@@ -409,6 +412,8 @@ function appDatabaseScopeInfo(value: unknown): AppDatabaseScopeInfo {
     state: oneOf(o, "state", APP_DATABASE_STATES),
     url: str(o, "url"),
     sizeBytes: o.sizeBytes === null ? null : int(o, "sizeBytes"),
+    measurementStale: bool(o, "measurementStale"),
+    convergence: oneOf(o, "convergence", ["converged", "converging", "not_running"] as const),
     quotaBytes: int(o, "quotaBytes"),
     quotaWarning: o.quotaWarning === undefined ? false : bool(o, "quotaWarning"),
     connectionLimit: int(o, "connectionLimit"),
@@ -420,6 +425,7 @@ function appDatabaseView(value: unknown): AppDatabaseView {
   return {
     production: o.production === null ? null : appDatabaseScopeInfo(o.production),
     preview: o.preview === null ? null : appDatabaseScopeInfo(o.preview),
+    ...(o.state === "converging" ? { state: "converging" as const } : {}),
   };
 }
 

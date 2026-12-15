@@ -15,6 +15,36 @@ async function crash(keepVms = false) {
 }
 
 describe("reconciliation after a restart", () => {
+  test("credential-dependent recovery does not block unrelated hosting reconciliation", async () => {
+    h = await harness();
+    const credentialProject = h.project();
+    const unrelatedProject = h.project();
+    h.env.update(credentialProject, { scopes: ["production"], set: { DATABASE_URL: "postgres://db" }, unset: [] });
+    h.env.update(unrelatedProject, { scopes: ["production"], set: { TOKEN: "token" }, unset: [] });
+    for (const projectId of [credentialProject, unrelatedProject]) {
+      const digest = await h.dynamicArtifact(
+        projectId,
+        "v1",
+        projectId === credentialProject ? { env: { required: ["DATABASE_URL"] } } : { env: { required: ["TOKEN"] } },
+      );
+      h.approve(projectId, digest);
+      expect((await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).ok).toBe(true);
+    }
+    await crash();
+    const supervisor = h.restart();
+    const previousServeCalls = h.world.serveCalls.length;
+    let release!: () => void;
+    const credentials = new Promise<void>((resolve) => (release = resolve));
+
+    const reconciling = supervisor.reconcile({ managedCredentialsReady: credentials });
+    await h.clock.settle();
+
+    expect(h.world.serveCalls).toHaveLength(previousServeCalls + 1);
+    release();
+    await h.clock.until(reconciling);
+    expect(supervisor.status().instances.filter((instance) => instance.status === "ready")).toHaveLength(2);
+  });
+
   test("every unfinished instance is lost, production is recreated from SQLite with the env revision of its last completed rollout", async () => {
     h = await harness();
     const projectId = h.project();

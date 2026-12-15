@@ -166,6 +166,19 @@ describe("RuntimeInstanceStore", () => {
     expect(instances.lostPreviews().map((i) => i.id)).toEqual(["rin_2", "rin_1"]);
     storage.close();
   });
+
+  test("lostPreviews keeps a formerly-ready preview retryable after its newest replacement failed", () => {
+    const { storage, instances } = open();
+    const hash = "a".repeat(64);
+    instances.create(instance(1, { kind: "preview", previewIdHash: hash }));
+    instances.setStatus("rin_1", "ready");
+    instances.setStatus("rin_1", "destroyed", { event: "destroyed" });
+    instances.create(instance(2, { kind: "preview", previewIdHash: hash }));
+    instances.setStatus("rin_2", "failed", { reason: "workload_exited", event: "failed" });
+
+    expect(instances.lostPreviews().map((record) => record.id)).toEqual(["rin_2"]);
+    storage.close();
+  });
 });
 
 describe("RolloutStore", () => {

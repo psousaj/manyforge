@@ -122,7 +122,7 @@ export class ProjectAppDatabaseStore {
     return this.#db
       .select()
       .from(projectAppDatabases)
-      .where(and(inArray(projectAppDatabases.state, ["provisioning", "failed"]), isNull(projectAppDatabases.deletedAt)))
+      .where(and(inArray(projectAppDatabases.state, ["provisioning", "failed"]), eq(projectAppDatabases.quotaSuspended, false), isNull(projectAppDatabases.deletedAt)))
       .orderBy(asc(projectAppDatabases.createdAt), asc(projectAppDatabases.projectId), asc(projectAppDatabases.scope))
       .all();
   }
@@ -163,6 +163,7 @@ export class ProjectAppDatabaseStore {
             createdAt: now,
             updatedAt: now,
             deletedAt: null,
+            quotaSuspended: false,
           })
           .returning()
           .get();
@@ -238,6 +239,7 @@ export class ProjectAppDatabaseStore {
           eq(projectAppDatabases.projectId, projectId),
           eq(projectAppDatabases.scope, scope),
           inArray(projectAppDatabases.state, ["ready", "failed"]),
+          eq(projectAppDatabases.quotaSuspended, false),
           isNull(projectAppDatabases.deletedAt),
         ),
       )
@@ -245,14 +247,32 @@ export class ProjectAppDatabaseStore {
       .get();
   }
 
-  /** `ready` -> `suspended` (the quota watcher closed the role). False when the row is not `ready`. */
+  /** Persists quota suspension regardless of lifecycle state. The role is closed by the watcher under its scope lock. */
   suspend(projectId: string, scope: AppDatabaseScope): boolean {
-    return this.#transition(projectId, scope, ["ready"], { state: "suspended", failureReason: null });
+    return this.#db.update(projectAppDatabases)
+      .set({ state: "suspended", failureReason: null, quotaSuspended: true, updatedAt: this.#stamp() })
+      .where(and(
+        eq(projectAppDatabases.projectId, projectId),
+        eq(projectAppDatabases.scope, scope),
+        inArray(projectAppDatabases.state, ["ready", "failed", "provisioning"]),
+        eq(projectAppDatabases.quotaSuspended, false),
+        isNull(projectAppDatabases.deletedAt),
+      ))
+      .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
   }
 
-  /** `suspended` -> `ready` (an admin raised the quota and the role was opened again). False when the row is not `suspended`. */
+  /** Clears only a persisted quota suspension after the operator's higher quota was verified against current size. */
   resume(projectId: string, scope: AppDatabaseScope): boolean {
-    return this.#transition(projectId, scope, ["suspended"], { state: "ready", failureReason: null });
+    return this.#db.update(projectAppDatabases)
+      .set({ state: "ready", failureReason: null, quotaSuspended: false, updatedAt: this.#stamp() })
+      .where(and(
+        eq(projectAppDatabases.projectId, projectId),
+        eq(projectAppDatabases.scope, scope),
+        eq(projectAppDatabases.state, "suspended"),
+        eq(projectAppDatabases.quotaSuspended, true),
+        isNull(projectAppDatabases.deletedAt),
+      ))
+      .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
   }
 
   /** Records the last measured size (never moves `updated_at` backwards, changes nothing else). False when there is no live row. */

@@ -44,8 +44,13 @@ services:
     volumes:
       - manyforge-data:/data
       - manyforge-pg-socket:/run/manyforge-pg:ro
-      - manyforge-pg:/run/manyforge-pgdata:ro
-    # Only a start order: PostgreSQL being down never blocks hosting (auth answers 503 until it is up).
+      - type: volume
+        source: manyforge-pg
+        target: /run/manyforge-pgdata
+        read_only: true
+        volume:
+          subpath: statfs-probe
+    # The probe subpath is copied into the named volume from the pinned PostgreSQL image; a down PG server does not delay hosting.
     depends_on:
       postgres:
         condition: service_started
@@ -104,6 +109,7 @@ services:
       MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "${MANYFORGE_RUNTIME_MAX_REQUEST_BYTES:-}"
 
   postgres:
+    image: manyforge-postgres:latest
     build:
       context: deploy/postgres
     restart: unless-stopped
@@ -128,9 +134,32 @@ services:
     volumes:
       - manyforge-pg:/var/lib/postgresql/data
       - manyforge-pg-socket:/run/manyforge-pg
+    depends_on:
+      postgres-volume-init:
+        condition: service_completed_successfully
     networks:
       mf-pg:
         ipv4_address: 10.250.47.11
+
+  # Create the same-filesystem, empty statfs bind-subpath before either service mounts it.
+  # PostgreSQL removes this empty child during fresh initdb (which requires an empty PGDATA) and recreates it afterward.
+  postgres-volume-init:
+    image: manyforge-postgres:latest
+    build:
+      context: deploy/postgres
+    restart: "no"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["mkdir -p /var/lib/postgresql/data/statfs-probe && chmod 0755 /var/lib/postgresql/data/statfs-probe"]
+    user: "999:999"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - manyforge-pg:/var/lib/postgresql/data
 
   pg-gate:
     build:

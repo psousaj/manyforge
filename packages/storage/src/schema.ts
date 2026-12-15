@@ -347,6 +347,8 @@ export const projectAppDatabases = sqliteTable(
     sizeBytes: integer("size_bytes"),
     sizeCheckedAt: integer("size_checked_at"),
     quotaBytes: integer("quota_bytes").notNull(),
+    /** Migration 0019: durable suspension intent, independent of provisioning state. */
+    quotaSuspended: integer("quota_suspended", { mode: "boolean" }).notNull().default(false),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     deletedAt: integer("deleted_at"),

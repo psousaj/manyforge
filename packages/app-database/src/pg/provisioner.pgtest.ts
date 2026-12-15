@@ -273,6 +273,43 @@ describe("provisioning", () => {
 });
 
 describe("quota enforcement", () => {
+  test("a marker collision is reported before quota suspension mutates its role", async () => {
+    const id = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    const names = deriveAppDatabaseNames(id, "production");
+    await asSuperuser((c) => c.query(`COMMENT ON ROLE ${quoteAppIdentifier(names.role)} IS 'not-manyforge'`));
+    store.setQuota(id, "production", 1024 * 1024);
+    const errors: unknown[] = [];
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool, onError: (error) => errors.push(error), withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work) });
+    quotaWatchers.push(watcher);
+
+    await watcher.checkOnce();
+
+    expect(errors).toHaveLength(1);
+    expect(store.get(id, "production")).toMatchObject({ state: "ready", quotaSuspended: false });
+    expect(await asSuperuser(async (c) => (await c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin)).toBe(true);
+  });
+
+  test("the watcher uses the lock-holding client while a provisioner owns the first production-pool connection", async () => {
+    const id = newProject();
+    let entered!: () => void;
+    let release!: () => void;
+    const inProbe = new Promise<void>((resolve) => (entered = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const p = provisioner({ loginProbe: async () => { entered(); await held; return true; } });
+    const provisioning = p.ensureProvisioned(id, "production");
+    await inProbe;
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool, withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work) });
+    quotaWatchers.push(watcher);
+    const checking = watcher.checkOnce();
+
+    release();
+    expect(await provisioning).toMatchObject({ ok: true });
+    await checking;
+    expect(store.get(id, "production")?.sizeCheckedAt).not.toBeNull();
+  });
+
   test("measures and enforces a second database after the first owner revokes CONNECT", async () => {
     if (!REAL_HBA) return;
     const id = newProject();
@@ -291,6 +328,30 @@ describe("quota enforcement", () => {
     expect(store.get(id, "production")?.sizeCheckedAt).not.toBeNull();
     expect(store.get(id, "preview")?.sizeCheckedAt).not.toBeNull();
     expect(store.get(id, "preview")?.state).toBe("suspended");
+  });
+
+  test("a failed over-quota row keeps its suspension through reconcile and rotation until the quota is raised", async () => {
+    const id = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    const names = deriveAppDatabaseNames(id, "production");
+    store.setQuota(id, "production", 1024 * 1024);
+    storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning', failure_reason = NULL WHERE project_id = '${id}'`);
+    expect(store.markFailed(id, "production", "login_probe_failed")).toBe(true);
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool, withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work) });
+    quotaWatchers.push(watcher);
+
+    await watcher.checkOnce();
+    expect(store.get(id, "production")).toMatchObject({ state: "suspended", quotaSuspended: true });
+    expect(await provisioner().reconcile()).toMatchObject({ attempted: 0, failed: [] });
+    expect(await provisioner().rotate(id, "production")).toEqual({ ok: false, error: { code: "suspended" } });
+    expect(await asSuperuser(async (c) => (await c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin)).toBe(false);
+
+    const measured = store.get(id, "production")?.sizeBytes;
+    expect(measured).toBeGreaterThan(1024 * 1024);
+    await watcher.setQuota(id, "production", (measured as number) + 1024 * 1024);
+    expect(store.get(id, "production")).toMatchObject({ state: "ready", quotaSuspended: false });
+    expect(await asSuperuser(async (c) => (await c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin)).toBe(true);
   });
 
   test("suspends an over-quota role and resumes it after an admin raises the quota", async () => {
@@ -320,6 +381,31 @@ describe("quota enforcement", () => {
 });
 
 describe("refusing dirty pre-existing state (nothing is ever dropped)", () => {
+  test("gates missing role/database allocation on verified capacity but still recovers existing objects", async () => {
+    let capacityOk = false;
+    const id = newProject();
+    const names = deriveAppDatabaseNames(id, "production");
+    const p = provisioner({ capacityReady: () => capacityOk });
+
+    expect(await p.ensureProvisioned(id, "production")).toEqual({ ok: false, error: { code: "capacity_unavailable" } });
+    expect(await exists(names.role, "role")).toBe(false);
+    expect(await exists(names.database, "database")).toBe(false);
+    expect(store.get(id, "production")).toMatchObject({ state: "provisioning" });
+    expect(await p.reconcile()).toMatchObject({
+      attempted: 1,
+      ready: [],
+      failed: [{ projectId: id, scope: "production", error: { code: "capacity_unavailable" } }],
+    });
+    expect(await exists(names.role, "role")).toBe(false);
+    expect(await exists(names.database, "database")).toBe(false);
+
+    capacityOk = true;
+    expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true });
+    storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning' WHERE project_id = '${id}'`);
+    capacityOk = false;
+    expect(await p.reconcile()).toMatchObject({ attempted: 1, ready: [{ projectId: id, scope: "production" }], failed: [] });
+  });
+
   test("a role of the name that ManyForge did not create is refused, left alone, and recorded as unsafe", async () => {
     const id = newProject();
     const names = deriveAppDatabaseNames(id, "production");
@@ -437,6 +523,35 @@ describe("refusing dirty pre-existing state (nothing is ever dropped)", () => {
 });
 
 describe("rotation", () => {
+  test("rotation terminates existing authenticated backends before restoring login", async () => {
+    const id = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    const oldSession = new Client({ connectionString: tenantUrl(p, id, "production") });
+    oldSession.on("error", () => {});
+    await oldSession.connect();
+
+    expect(await p.rotate(id, "production")).toMatchObject({ ok: true });
+    await expect(oldSession.query("SELECT 1")).rejects.toBeDefined();
+    await oldSession.end().catch(() => {});
+  });
+
+  test("rotation frees five occupied role slots before probing the new password", async () => {
+    const id = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    const sessions = await Promise.all(Array.from({ length: 5 }, async () => {
+      const client = new Client({ connectionString: tenantUrl(p, id, "production") });
+      client.on("error", () => {});
+      await client.connect();
+      return client;
+    }));
+
+    expect(await p.rotate(id, "production")).toMatchObject({ ok: true });
+    for (const session of sessions) await session.end().catch(() => {});
+    expect(await withClient(tenantUrl(p, id, "production"), (c) => c.query("SELECT 1"))).toBeDefined();
+  });
+
   test("a new password works and the old one does not; the version moves; instances can tell", async () => {
     const id = newProject();
     const p = provisioner();

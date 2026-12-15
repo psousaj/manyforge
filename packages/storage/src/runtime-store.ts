@@ -282,11 +282,12 @@ export class RuntimeInstanceStore extends ClockedStore {
     );
   }
 
-  /** Previews that had a ready instance when the controller stopped and have none live now, newest first. */
+  /** Previews that were once ready and have no live instance now, including a failed replacement that remains retryable. */
   lostPreviews(): InstanceRecord[] {
     return this.rows(
-      `SELECT i.* FROM runtime_instances i WHERE i.kind = 'preview' AND i.status = 'lost' AND i.was_ready = 1
+      `SELECT i.* FROM runtime_instances i WHERE i.kind = 'preview'
         AND i.created_at = (SELECT max(j.created_at) FROM runtime_instances j WHERE j.preview_id_hash = i.preview_id_hash)
+        AND EXISTS (SELECT 1 FROM runtime_instances prior WHERE prior.preview_id_hash = i.preview_id_hash AND prior.was_ready = 1)
         AND NOT EXISTS (SELECT 1 FROM runtime_instances k WHERE k.preview_id_hash = i.preview_id_hash AND k.status NOT IN ('failed', 'lost', 'destroyed'))
         ORDER BY i.created_at DESC, i.id DESC`,
     ).map(instanceOf);

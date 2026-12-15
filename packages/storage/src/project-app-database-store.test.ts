@@ -33,10 +33,28 @@ const refused = (fn: () => unknown) => {
   throw new Error("expected the database to refuse");
 };
 
-describe("migration 0018", () => {
-  test("is appended last and nothing before it moved", () => {
-    expect(MIGRATIONS.at(-1)?.id).toBe("0018_project_app_databases");
-    expect(MIGRATIONS.at(-2)?.id).toBe("0017_preview_slugs_and_access_codes");
+describe("migration 0018 and 0019", () => {
+  test("the app database schema follows immutable preview migration 0017", () => {
+    expect(MIGRATIONS.at(-2)?.id).toBe("0018_project_app_databases");
+    expect(MIGRATIONS.at(-3)?.id).toBe("0017_preview_slugs_and_access_codes");
+    expect(MIGRATIONS.at(-1)?.id).toBe("0019_app_database_quota_suspension");
+  });
+});
+
+describe("quota suspension intent", () => {
+  test("is persisted independently of lifecycle failure and blocks rotation until resume", () => {
+    const id = project();
+    store.ensureIntent(id, "production", () => intentFor(id, "production"));
+    expect(store.markFailed(id, "production", "login_probe_failed")).toBe(true);
+
+    const suspended = store.suspend(id, "production");
+
+    expect(suspended).toBe(true);
+    expect(storage.sqlite.query("SELECT quota_suspended FROM project_app_databases").get()).toEqual({ quota_suspended: 1 });
+    expect(store.get(id, "production")).toMatchObject({ state: "suspended", quotaSuspended: true, failureReason: null });
+    expect(store.beginRotation(id, "production", { passwordEnc: ENV("B"), keyVersion: 1 })).toBeUndefined();
+    expect(store.resume(id, "production")).toBe(true);
+    expect(store.get(id, "production")).toMatchObject({ state: "ready", quotaSuspended: false });
   });
 });
 
@@ -185,7 +203,7 @@ describe("the triggers", () => {
     const id = project();
     store.ensureIntent(id, "production", () => intentFor(id, "production"));
     const change = (to: string) => exec(`UPDATE project_app_databases SET state = '${to}', failure_reason = ${to === "failed" ? "'roles_failed'" : "NULL"} WHERE project_id = '${id}'`);
-    expect(refused(() => change("suspended"))).toContain("not allowed"); // provisioning -> suspended
+    change("suspended"); // provisioning -> suspended is permitted for quota closure
     change("ready");
     expect(refused(() => change("failed"))).toContain("not allowed"); // ready -> failed
     change("suspended");
@@ -246,7 +264,6 @@ describe("compare-and-set status writes", () => {
   test("suspend and resume only apply from the right state, and a suspended row is not re-driven or rotated", () => {
     const id = project();
     store.ensureIntent(id, "production", () => intentFor(id, "production"));
-    expect(store.suspend(id, "production")).toBe(false); // provisioning
     store.markReady(id, "production");
     expect(store.suspend(id, "production")).toBe(true);
     expect(store.suspend(id, "production")).toBe(false);

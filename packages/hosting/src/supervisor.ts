@@ -142,12 +142,12 @@ type Live = {
   /** When the adapter halts the VM. A VM created fresh (crash loop, in-place replacement) gets a fresh one. */
   expiresAt: number;
   createdAt: number;
-  readonly values: Readonly<Record<string, string>>;
+  values: Readonly<Record<string, string>>;
   /** The managed environment the instance was created with (its version tells a stale one after a rotation). */
-  readonly managedVersion: number;
+  managedVersion: number;
   /** Private addresses the VM's network may reach (the database gate). */
-  readonly privateAddresses: readonly string[];
-  readonly redactors: { readonly stdout: Redactor; readonly stderr: Redactor };
+  privateAddresses: readonly string[];
+  redactors: { readonly stdout: Redactor; readonly stderr: Redactor };
   readonly ring: LogRing;
   /** The output rate budget: a workload that prints as fast as it can has the excess dropped (and counted). */
   readonly output: OutputBudget;
@@ -189,6 +189,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   const retired = new RetiredRings(() => clock.now());
   const persisted = new PersistentLogs(config.logDir, () => clock.now());
   const backgroundTasks = new Set<Promise<unknown>>();
+  const managedRetryTimers = new Map<string, () => void>();
   let closed = false;
   let reconciled = false;
   let reconciling = false;
@@ -382,6 +383,18 @@ export function createSupervisor(deps: SupervisorDeps) {
     lives.set(live.id, live);
     if (live.previewHash !== undefined) previewInstances.set(live.previewHash, live.id);
     return live;
+  }
+
+  /** Refreshes a live instance's injected credentials before a capacity-constrained in-place replacement. */
+  function refreshManagedEnv(live: Live): void {
+    const scope = live.kind === "production" ? "production" : "preview";
+    const base = live.envRevision === 0 ? {} : deps.env.values(live.projectId, scope, live.envRevision);
+    const managed = deps.managed?.forScope(live.projectId, scope);
+    live.values = Object.freeze({ ...base, ...(managed?.values ?? {}) });
+    live.managedVersion = managed?.version ?? 0;
+    live.privateAddresses = Object.freeze([...(managed?.privateAddresses ?? [])]);
+    const compiled = redactionFor(live.projectId, live.kind, live.envRevision, base, managed);
+    live.redactors = { stdout: new Redactor(compiled), stderr: new Redactor(compiled) };
   }
 
   const system = (live: Live, text: string) => live.ring.system(text, clock.now());
@@ -1089,15 +1102,15 @@ export function createSupervisor(deps: SupervisorDeps) {
   }
 
   /** Drain, destroy and recreate this instance's VM with a fresh lifetime; the route answers 503 `restarting` meanwhile. */
-  async function replaceInPlace(live: Live): Promise<void> {
-    await rolloutExclusive(live.projectId, async () => {
-      if (isClosed(live) || closed || live.state !== "ready" || routes.get(live.projectId)?.instanceId !== live.id) return;
+  async function replaceInPlace(live: Live): Promise<boolean> {
+    return rolloutExclusive(live.projectId, async () => {
+      if (isClosed(live) || closed || live.state !== "ready" || routes.get(live.projectId)?.instanceId !== live.id) return false;
       // The floors are checked while the old VM still serves: a refusal leaves it running and is tried again soon.
       const refusal = admissionRefusal(live);
       if (refusal !== undefined) {
         system(live, `cannot replace the VM yet (${refusal})`);
         setTimer(live, 60_000, () => background(replaceInPlace(live)));
-        return;
+        return false;
       }
       deps.instances.event(live.id, "fresh_vm", "in_place"); // detail tells it from a crash loop's fresh VM
       system(live, "the VM's lifetime ends soon and no slot is free for a rolling replacement: replacing it in place (a short 503)");
@@ -1114,17 +1127,24 @@ export function createSupervisor(deps: SupervisorDeps) {
         });
         live.drained = undefined;
       }
-      if (isClosed(live) || closed) return;
+      if (isClosed(live) || closed) return false;
       live.stopping = "intentional";
       await destroySandbox(live);
       live.stopping = undefined;
+      try {
+        refreshManagedEnv(live);
+      } catch {
+        await fail(live, "env_unreadable");
+        return false;
+      }
       renewLifetime(live);
       const outcome = await provisionLive(live, "high");
       if (outcome === "ready") {
         scheduleRecycle(live);
-        return;
+        return true;
       }
       if (!isClosed(live)) await fail(live, "recycle_failed");
+      return false;
     });
   }
 
@@ -1152,9 +1172,100 @@ export function createSupervisor(deps: SupervisorDeps) {
     }
   }
 
+  async function restartProjectPreviews(projectId: string, retry = true): Promise<boolean> {
+    const targets = new Map<string, { readonly hash: string; readonly previewId: string | undefined; readonly digest: string; readonly expiresAt: number }>();
+    for (const [hash, instanceId] of previewInstances) {
+      const live = lives.get(instanceId);
+      if (live === undefined || isClosed(live) || live.projectId !== projectId) continue;
+      const resolved = deps.previews.resolveByHash(hash);
+      if (resolved === undefined) continue;
+      targets.set(hash, { hash, previewId: live.previewId, digest: live.digest, expiresAt: resolved.expiresAt });
+    }
+    // A previous replacement may have failed after the old VM was retired. Its newest terminal instance row plus
+    // the persisted desired credential version make the target recoverable without process-local state.
+    for (const record of deps.instances.lostPreviews()) {
+      if (record.projectId !== projectId || record.previewIdHash === null || targets.has(record.previewIdHash)) continue;
+      const resolved = deps.previews.resolveByHash(record.previewIdHash);
+      if (resolved === undefined) continue;
+      targets.set(record.previewIdHash, {
+        hash: record.previewIdHash,
+        previewId: undefined,
+        digest: resolved.digest,
+        expiresAt: resolved.expiresAt,
+      });
+    }
+    let converged = true;
+    for (const target of targets.values()) {
+      const instanceId = previewInstances.get(target.hash);
+      const live = instanceId === undefined ? undefined : lives.get(instanceId);
+      if (live !== undefined) await retire(live, { status: "destroyed", event: "destroyed", note: "the app database password was rotated" });
+      const outcome = await startPreview({ previewHash: target.hash, previewId: target.previewId, projectId, digest: target.digest, expiresAt: target.expiresAt, budgeted: false });
+      if (!outcome.ok) converged = false;
+    }
+    // `startPreview` returns "starting" before its background provisioning/health check completes. Rotation is
+    // verified only when every formerly-running preview is actually ready with the durable desired version.
+    await idle();
+    const desiredVersion = deps.managed?.forScope(projectId, "preview")?.version ?? 0;
+    for (const target of targets.values()) {
+      const instanceId = previewInstances.get(target.hash);
+      const live = instanceId === undefined ? undefined : lives.get(instanceId);
+      if (live === undefined || isClosed(live) || live.state !== "ready" || live.managedVersion !== desiredVersion) converged = false;
+    }
+    if (!converged && retry) scheduleManagedRetry(projectId, "preview");
+    return converged;
+  }
+
+  function scheduleManagedRetry(projectId: string, scope: "production" | "preview"): void {
+    const key = `${projectId}/${scope}`;
+    if (closed || managedRetryTimers.has(key)) return;
+    managedRetryTimers.set(key, clock.timer(RECYCLE_RETRY_MS, () => {
+      managedRetryTimers.delete(key);
+      if (closed) return;
+      background(convergeManagedScope(projectId, scope));
+    }));
+  }
+
+  /** Re-drives from the durable desired version without rotating the credential again. */
+  async function convergeManagedScope(projectId: string, scope: "production" | "preview"): Promise<boolean> {
+    const desired = deps.managed?.forScope(projectId, scope);
+    if (desired === undefined) return true;
+    const mismatched = [...lives.values()].some(
+      (live) => live.projectId === projectId && live.kind === scope && !isClosed(live) && live.managedVersion !== desired.version,
+    );
+    if (scope === "preview") {
+      const pending = deps.instances.lostPreviews().some((record) => record.projectId === projectId);
+      if (!mismatched && !pending) return true;
+      const converged = await restartProjectPreviews(projectId, false);
+      if (!converged) scheduleManagedRetry(projectId, scope);
+      return converged;
+    }
+    if (!mismatched && liveProduction(projectId) !== undefined) return true;
+    const current = deps.releases.current(projectId);
+    const live = liveProduction(projectId);
+    if (current === undefined) return true;
+    if (live === undefined) {
+      const desc = await descriptorOf(projectId, current.digest);
+      if (desc === undefined || desc === "artifact_not_found" || !aliasKnown(desc)) return true;
+      const last = deps.rollouts.lastCompleted(projectId);
+      const revision = last !== undefined && last.targetDigest === current.digest
+        ? last.envRevision
+        : deps.env.view(projectId).production.revision;
+      if (await recreateProduction(projectId, current.digest, desc, revision) === "ready") return true;
+      scheduleManagedRetry(projectId, scope);
+      return false;
+    }
+    const outcome = await rolloutExclusive(projectId, () =>
+      rollout({ kind: "recycle", projectId, digest: current.digest, expectedCurrentDigest: current.digest }),
+    );
+    if (outcome.ok) return true;
+    if (outcome.reason === "runtime_capacity" && live.state === "ready" && await replaceInPlace(live)) return true;
+    scheduleManagedRetry(projectId, scope);
+    return false;
+  }
+
   // ---------------------------------------------------------------------------------------------- reconciliation
 
-  async function reconcile(): Promise<ReconcileReport> {
+  async function reconcile(options: { readonly managedCredentialsReady?: Promise<unknown> } = {}): Promise<ReconcileReport> {
     assertOpen();
     reconciling = true;
     const lost = deps.instances.markUnfinishedLost();
@@ -1174,6 +1285,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       previewsRecreated: [] as string[],
       previewsPaused: [] as string[],
     };
+    const credentialDependentRecovery: Array<() => Promise<void>> = [];
     try {
       // Production first, one project at a time: the projects whose current release is a dynamic artifact.
       for (const projectId of deps.releases.projectsWithRelease()) {
@@ -1183,6 +1295,14 @@ export function createSupervisor(deps: SupervisorDeps) {
         if (desc === undefined || desc === "artifact_not_found" || !aliasKnown(desc)) continue;
         const last = deps.rollouts.lastCompleted(projectId);
         const envRevision = last !== undefined && last.targetDigest === current.digest ? last.envRevision : deps.env.view(projectId).production.revision;
+        if (desc.env.required.includes("DATABASE_URL")) {
+          credentialDependentRecovery.push(async () => {
+            await options.managedCredentialsReady?.catch(() => undefined);
+            const live = await recreateProduction(projectId, current.digest, desc, envRevision);
+            (live === "ready" ? report.productionRecreated : report.productionFailed).push(projectId);
+          });
+          continue;
+        }
         const live = await recreateProduction(projectId, current.digest, desc, envRevision);
         (live === "ready" ? report.productionRecreated : report.productionFailed).push(projectId);
       }
@@ -1194,9 +1314,25 @@ export function createSupervisor(deps: SupervisorDeps) {
           report.previewsPaused.push(record.id);
           continue;
         }
+        const desc = await descriptorOf(record.projectId, record.digest);
+        if (desc !== undefined && desc !== "artifact_not_found" && desc.env.required.includes("DATABASE_URL")) {
+          credentialDependentRecovery.push(async () => {
+            await options.managedCredentialsReady?.catch(() => undefined);
+            const outcome = await startPreview({
+              previewHash: hash,
+              previewId: undefined,
+              projectId: record.projectId,
+              digest: record.digest,
+              expiresAt: resolved.expiresAt,
+            });
+            (outcome.ok && outcome.state === "starting" ? report.previewsRecreated : report.previewsPaused).push(hash);
+          });
+          continue;
+        }
         const outcome = await startPreview({ previewHash: hash, previewId: undefined, projectId: record.projectId, digest: record.digest, expiresAt: resolved.expiresAt });
         (outcome.ok && outcome.state === "starting" ? report.previewsRecreated : report.previewsPaused).push(hash);
       }
+      for (const recover of credentialDependentRecovery) await recover();
     } finally {
       reconciling = false;
       reconciled = true;
@@ -1300,32 +1436,27 @@ export function createSupervisor(deps: SupervisorDeps) {
      * `deps.managed?.forScope(...)` as it reads it now. A project without a dynamic production release is a no-op.
      */
     recycleProduction(args: { readonly projectId: string }): Promise<RolloutOutcome> {
-      return rolloutCall(args.projectId, async () => {
+      return (async () => {
+        const outcome = await rolloutCall(args.projectId, async () => {
         const current = deps.releases.current(args.projectId);
         if (current === undefined) return noProduction();
         const desc = await descriptorOf(args.projectId, current.digest);
         if (desc === undefined || desc === "artifact_not_found" || !aliasKnown(desc)) return noProduction();
         return rollout({ kind: "recycle", projectId: args.projectId, digest: current.digest, expectedCurrentDigest: current.digest });
-      });
+        });
+        if (outcome.ok || outcome.reason === "no_production") return outcome;
+        const live = liveProduction(args.projectId);
+        if (outcome.reason === "runtime_capacity" && live !== undefined && live.state === "ready" && await replaceInPlace(live)) {
+          return { ok: true, changed: true, release: deps.releases.current(args.projectId), rolloutId: undefined };
+        }
+        scheduleManagedRetry(args.projectId, "production");
+        return outcome;
+      })();
     },
 
     /** Recreates every running preview of the project so none keeps the rotated database password. Best effort: a preview that cannot restart is left paused. */
-    async restartProjectPreviews(projectId: string): Promise<void> {
-      const targets: Array<{ readonly hash: string; readonly previewId: string | undefined; readonly digest: string; readonly expiresAt: number }> = [];
-      for (const [hash, instanceId] of previewInstances) {
-        const live = lives.get(instanceId);
-        if (live === undefined || isClosed(live) || live.projectId !== projectId) continue;
-        const resolved = deps.previews.resolveByHash(hash);
-        if (resolved === undefined) continue;
-        targets.push({ hash, previewId: live.previewId, digest: live.digest, expiresAt: resolved.expiresAt });
-      }
-      for (const target of targets) {
-        const instanceId = previewInstances.get(target.hash);
-        const live = instanceId === undefined ? undefined : lives.get(instanceId);
-        if (live !== undefined) await retire(live, { status: "destroyed", event: "destroyed", note: "the app database password was rotated" });
-        // A rotation is not a fresh user preview: it must not count against the project's preview-start budget.
-        await startPreview({ previewHash: target.hash, previewId: target.previewId, projectId, digest: target.digest, expiresAt: target.expiresAt, budgeted: false });
-      }
+    restartProjectPreviews(projectId: string): Promise<boolean> {
+      return restartProjectPreviews(projectId);
     },
 
     productionHealthy(projectId: string): boolean {
@@ -1362,6 +1493,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         digest: live.digest,
         status: live.state,
         envRevision: live.envRevision,
+        managedVersion: live.managedVersion,
         recentExits: live.exits.filter((at) => at > now - CRASHLOOP_WINDOW_MS).length,
         expiresAt: live.expiresAt,
         lastUsedAt: live.lastUsed,
@@ -1388,6 +1520,8 @@ export function createSupervisor(deps: SupervisorDeps) {
     /** Stops timers and refuses new work. VMs are not touched: they end with the adapter, and the next start reconciles. */
     async close(): Promise<void> {
       closed = true;
+      for (const cancel of managedRetryTimers.values()) cancel();
+      managedRetryTimers.clear();
       for (const live of lives.values()) clearTimers(live);
       await Promise.allSettled([...backgroundTasks]);
     },

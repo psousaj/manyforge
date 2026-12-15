@@ -12,7 +12,8 @@
 FROM postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
 
 # Debian 13, PostgreSQL 17. The base image's ENV (LANG en_US.utf8, PGDATA) is replaced: the cluster uses the builtin C.UTF-8 locale.
-ENV LANG=C.UTF-8 \
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/17/bin \
+    LANG=C.UTF-8 \
     PGDATA=/var/lib/postgresql/data
 
 RUN install -d -m 0755 /etc/mf-postgres
@@ -32,7 +33,7 @@ EXPOSE 5432
 # pg_isready does not authenticate. A server that is intentionally off (MF_PG_ADMIN_PASSWORD empty) reports healthy so a deployment
 # without app databases does not look broken.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=40s --retries=5 \
-  CMD [ -e /tmp/mf-disabled ] || pg_isready -q -h /run/manyforge-pg -U postgres -d postgres
+  CMD ["/usr/bin/env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/17/bin", "sh", "-c", "test -e /tmp/mf-disabled || exec pg_isready -q -h /run/manyforge-pg -U postgres -d postgres"]
 
 ENTRYPOINT ["/usr/local/bin/mf-entrypoint"]
 CMD []

@@ -41,7 +41,7 @@ export type HostingRuntime = {
   readonly backend: HostingBackend;
   readonly supervisor: Supervisor;
   /** Recreates what SQLite says should run. Resolves with the report; never rejects (a failure is logged and reported). */
-  reconcile(): Promise<ReconcileReport | undefined>;
+  reconcile(managedCredentialsReady?: Promise<unknown>): Promise<ReconcileReport | undefined>;
   /** Stops the supervisor's timers, waits for a reconcile in flight, then closes the adapter (VMs end with it). */
   close(): Promise<void>;
 };
@@ -159,8 +159,8 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       host,
       maxRequestBytes: runtime.maxRequestBytes,
     },
-    reconcile() {
-      reconciling ??= supervisor.reconcile().then(
+    reconcile(managedCredentialsReady) {
+      reconciling ??= supervisor.reconcile({ ...(managedCredentialsReady !== undefined ? { managedCredentialsReady } : {}) }).then(
         (report) => {
           log(
             `manyforge-runtime: reconciled: ${report.productionRecreated.length} production and ${report.previewsRecreated.length} preview instances recreated, ` +

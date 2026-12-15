@@ -19,12 +19,19 @@ type Service = {
   mem_limit?: string;
   pids_limit?: number;
   environment?: Record<string, string>;
-  volumes?: string[];
+  volumes?: Array<string | {
+    type: string;
+    source: string;
+    target: string;
+    read_only?: boolean;
+    volume?: { subpath?: string };
+  }>;
   networks?: Record<string, { ipv4_address?: string } | null>;
   depends_on?: Record<string, { condition: string }>;
   build?: { context: string };
   ports?: string[];
   devices?: string[];
+  command?: string[];
 };
 const compose = Bun.YAML.parse(read("docker-compose.coolify.yml")) as {
   services: Record<string, Service>;
@@ -53,9 +60,13 @@ describe("the PostgreSQL image", () => {
   test("runs as uid 999 and starts through an unconditional clean-environment wrapper", () => {
     const dockerfile = read("deploy/postgres/Dockerfile");
     expect(dockerfile).toContain("USER 999:999");
+    expect(dockerfile).toContain("ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/17/bin");
+    expect(dockerfile).toContain("PGDATA=/var/lib/postgresql/data");
     expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/mf-entrypoint"]');
     const entry = read("deploy/postgres/mf-entrypoint.sh");
     expect(entry).toContain("exec /usr/bin/env -i");
+    expect(entry).toContain("PGDATA=/var/lib/postgresql/data");
+    expect(entry).not.toContain('PGDATA="${PGDATA:-');
     expect(entry).toContain("/usr/local/bin/mf-postgres-start");
     expect(entry).not.toContain("MF_ENTRYPOINT_CLEAN");
     const impl = read("deploy/postgres/mf-postgres-start.sh");
@@ -68,8 +79,10 @@ describe("the PostgreSQL image", () => {
     const dockerfile = read("deploy/pg-gate/Dockerfile");
     expect(dockerfile).toContain('ENTRYPOINT ["/usr/bin/env", "-i"');
     expect(dockerfile).toContain('"haproxy"');
+    expect(dockerfile).toContain('HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \\\n  CMD ["/usr/bin/env", "-i"');
     expect(read("deploy/postgres/mf-entrypoint.sh")).toContain("exec /usr/bin/env -i");
     expect(read("deploy/postgres/mf-entrypoint.sh")).not.toContain("MF_ENTRYPOINT_CLEAN");
+    expect(read("deploy/postgres/Dockerfile")).toContain('CMD ["/usr/bin/env", "-i", "PATH=');
   });
 
   test("init.sql creates the least-privilege admin the preflight accepts and removes every other way in", () => {
@@ -195,10 +208,20 @@ describe("docker-compose.coolify.yml", () => {
 
   test("the socket volume is read-only in manyforge and read-write in postgres; the start order never waits for health", () => {
     expect(manyforge?.volumes).toContain("manyforge-pg-socket:/run/manyforge-pg:ro");
-    expect(manyforge?.volumes).toContain("manyforge-pg:/run/manyforge-pgdata:ro");
+    expect(manyforge?.volumes).toContainEqual({
+      type: "volume",
+      source: "manyforge-pg",
+      target: "/run/manyforge-pgdata",
+      read_only: true,
+      volume: { subpath: "statfs-probe" },
+    });
     expect(postgres?.volumes).toContain("manyforge-pg-socket:/run/manyforge-pg");
     expect(postgres?.volumes).toContain("manyforge-pg:/var/lib/postgresql/data");
+    expect(postgres?.depends_on).toEqual({ "postgres-volume-init": { condition: "service_completed_successfully" } });
     expect(manyforge?.depends_on).toEqual({ postgres: { condition: "service_started" } });
+    expect(compose.services["postgres-volume-init"]?.command).toEqual([
+      "mkdir -p /var/lib/postgresql/data/statfs-probe && chmod 0755 /var/lib/postgresql/data/statfs-probe",
+    ]);
     expect(Object.keys(compose.volumes).sort()).toEqual(["manyforge-data", "manyforge-pg", "manyforge-pg-socket"]);
   });
 

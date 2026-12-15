@@ -137,8 +137,9 @@ function sessionTokenFromCookie(header: string | null): string | undefined {
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
     if (eq !== -1 && part.slice(0, eq).trim() === SESSION_TOKEN_COOKIE_NAME) {
-      const raw = part.slice(eq + 1).trim();
+      let raw = part.slice(eq + 1).trim();
       if (raw === "") return undefined;
+      if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) raw = raw.slice(1, -1);
       try {
         return decodeURIComponent(raw);
       } catch {
@@ -398,10 +399,18 @@ export class AuthInstanceManager implements AuthRoutes {
     let resolution: SessionResolution;
     let leased: Entry | undefined;
     try {
-      const headers = new Headers({ cookie: cookieHeader ?? "" });
       const lookup = this.#options.sessionLookup;
-      leased = lookup === undefined ? await this.#acquire(projectId, row) : undefined;
-      if (leased !== undefined) leased.inFlight++;
+      if (lookup === undefined) {
+        for (let attempt = 0; attempt < 3 && leased === undefined; attempt++) {
+          const candidate = await this.#acquire(projectId, row);
+          // Match handle(): an instance may be evicted while #acquire awaits its build.
+          if (this.#entries.get(projectId) === candidate) leased = candidate;
+        }
+        if (leased === undefined) throw new BusyError("auth instance changed while acquiring a session lease");
+        // No await between checking currentness and taking the lease.
+        leased.inFlight++;
+      }
+      const headers = new Headers({ cookie: cookieHeader ?? "" });
       const result = lookup !== undefined ? await lookup(projectId, headers) : await (leased as Entry).auth.api.getSession({ headers });
       if (result === null) resolution = "anonymous";
       else if (new Date(result.session.expiresAt).getTime() <= this.#clock()) resolution = "anonymous";

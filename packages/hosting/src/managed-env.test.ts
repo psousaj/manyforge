@@ -144,4 +144,67 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     await settle(h);
     expect(h.world.serveCalls[h.world.serveCalls.length - 1]?.request.env?.DATABASE_URL).toBe(url.value);
   });
+
+  test("a rotation converges in place when the only instance slot is occupied", async () => {
+    const ready = { value: true };
+    const version = { value: 1 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ config: { maxInstances: 1 }, managed: managedSource(ready, version, url) });
+    const { projectId } = await liveProduction(h, "v1", { env: { required: ["DATABASE_URL"] } });
+    const before = h.supervisor.status().instances[0]?.id;
+    version.value = 2;
+    url.value = `postgres://mfp_x:rotated-password-12345@${GATE}:5432/mfp_x?sslmode=disable`;
+
+    const result = await h.clock.until(h.supervisor.recycleProduction({ projectId }));
+
+    expect(result).toMatchObject({ ok: true });
+    expect(h.supervisor.status().instances).toHaveLength(1);
+    expect(h.supervisor.status().instances[0]).toMatchObject({ id: before, managedVersion: 2, status: "ready" });
+    expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toBe(url.value);
+  });
+
+  test("preview restart reports convergence only after the replacement is ready", async () => {
+    const ready = { value: true };
+    const version = { value: 1 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "preview", { env: { required: ["DATABASE_URL"] } });
+    const { previewId, expiresAt } = h.approve(projectId, digest);
+    const started = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
+    expect(started.ok).toBe(true);
+    await settle(h);
+    version.value = 2;
+    url.value = `postgres://mfp_x:rotated-password-12345@${GATE}:5432/mfp_x?sslmode=disable`;
+    h.world.serveScript.push("exit:1");
+
+    const converged = await h.clock.until(h.supervisor.restartProjectPreviews(projectId));
+
+    expect(converged).toBe(false);
+    await h.supervisor.close();
+    h.world.sandboxes.clear();
+    h.supervisor = h.restart();
+    const recovered = await h.clock.until(h.supervisor.reconcile());
+    expect(recovered.previewsRecreated).toHaveLength(1);
+    expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview" && instance.status === "ready"))
+      .toMatchObject([{ managedVersion: 2 }]);
+  });
+
+  test("controller restart adopts the durable desired managed credential version", async () => {
+    const ready = { value: true };
+    const version = { value: 1 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const { projectId } = await liveProduction(h, "v1", { env: { required: ["DATABASE_URL"] } });
+    version.value = 2;
+    url.value = `postgres://mfp_x:rotated-password-12345@${GATE}:5432/mfp_x?sslmode=disable`;
+
+    h.supervisor = h.restart();
+    await h.clock.until(h.supervisor.reconcile());
+    await settle(h);
+
+    expect(h.supervisor.status().instances.filter((instance) => instance.projectId === projectId && instance.kind === "production"))
+      .toMatchObject([{ managedVersion: 2, status: "ready" }]);
+    expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toBe(url.value);
+  });
 });

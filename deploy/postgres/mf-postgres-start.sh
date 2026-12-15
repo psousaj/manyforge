@@ -19,6 +19,9 @@ fi
 
 if [ ! -s "$PGDATA/PG_VERSION" ]; then
   echo "mf-postgres: initialising a new cluster in $PGDATA" >&2
+  # Compose's volume-init service creates the statfs bind-subpath before ManyForge starts. It must not be present
+  # inside the initdb target, which has to be empty; the other container's bind mount keeps the same-filesystem probe usable.
+  rmdir "$PGDATA/statfs-probe" 2>/dev/null || true
   # The superuser password exists only in this process (process substitution), is never written to disk by us and is set to NULL by init.sql.
   initdb \
     --username=postgres \
@@ -28,6 +31,7 @@ if [ ! -s "$PGDATA/PG_VERSION" ]; then
     --data-checksums \
     -D "$PGDATA" >/dev/null
 fi
+install -d -m 0755 "$PGDATA/statfs-probe"
 
 # The final configuration (and its pg_hba.conf) applies to the temporary server too. It listens on a socket in /tmp only.
 mkdir -p "$BOOT_SOCKET_DIR"

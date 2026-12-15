@@ -662,6 +662,7 @@ function startAppDatabase(
     store,
     crypto,
     gate: { address: appDatabase.address, port: appDatabase.port },
+    capacityReady: () => capacityWatch?.state() === "ok",
     onFailure: (report) =>
       console.error(`manyforge-appdb: provisioning failed (${report.reason}${report.code !== undefined ? ` ${report.code}` : ""})`),
   });
@@ -693,6 +694,7 @@ function startAppDatabase(
       provisioner,
       envName: APP_DATABASE_ENV_NAME,
       setQuota: (projectId, scope, quotaBytes) => quotaWatcher.setQuota(projectId, scope, quotaBytes),
+      applyQuota: (projectId, scope) => quotaWatcher.applyQuota(projectId, scope),
       diskCapacity: () => {
         const fs = statfsSync(APP_DATABASE_DATA_VOLUME_PATH);
         return { freeBytes: Number(fs.bavail) * Number(fs.bsize), floorBytes: config.runtime!.hosting.minFreeDiskBytes };
@@ -768,8 +770,6 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     }
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage, (projectId) => domainsService?.primaryOrigin(projectId));
     if (authRuntime !== undefined) appDatabaseRuntime?.setCapacityWatch(authRuntime.capacity);
-    // Resolve pending credentials before the hosting adapter or supervisor can restore persisted production instances.
-    await appDatabaseRuntime?.reconcileBeforeHosting();
     if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && envBox !== undefined) {
       // Opens the adapter (its lock, the SDK, KVM) before anything is bound: a failure here is a refusal to start.
       const { startHostingRuntime } = await import("./hosting-runtime");
@@ -868,8 +868,12 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     appDatabaseRuntime?.startQuotaWatcher();
     // Lists the provider's hostnames once (reporting orphans), then checks due domains every minute.
     domainReconciler?.start();
-    // Production and previews are recreated from SQLite in the background; until an instance is ready the gateways answer 503.
-    if (hostingRuntime !== undefined) void hostingRuntime.reconcile();
+    // The BoxLite adapter's controller lock is already held. Start the listener first; recover PostgreSQL intents in the
+    // background, and gate only workloads that declare DATABASE_URL while unrelated dynamic hosting reconciles immediately.
+    const managedCredentialsReady = appDatabaseRuntime?.reconcileBeforeHosting().catch((error: unknown) => {
+      console.error(`manyforge-appdb: startup reconciliation failed (${error instanceof Error ? error.name : "error"})`);
+    });
+    if (hostingRuntime !== undefined) void hostingRuntime.reconcile(managedCredentialsReady);
     const adminToken = server.tokens.createAdminTokenIfNone();
     if (adminToken !== undefined) {
       try {
