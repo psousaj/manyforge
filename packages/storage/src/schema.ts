@@ -168,16 +168,6 @@ export const previewSlugReservations = sqliteTable("preview_slug_reservations", 
   ambiguous: integer("ambiguous", { mode: "boolean" }).notNull(),
 });
 
-/** Migration 0021. Durable, explicit retries for previews still adopting rotated managed credentials. */
-export const managedPreviewRetries = sqliteTable("managed_preview_retries", {
-  previewIdHash: text("preview_id_hash").primaryKey(),
-  previewGenerationId: integer("preview_generation_id").notNull(),
-  projectId: text("project_id").notNull().references(() => projects.id, { onDelete: "restrict" }),
-  digest: text("digest").notNull(),
-  expiresAt: integer("expires_at").notNull(),
-  updatedAt: integer("updated_at").notNull(),
-});
-
 /** Migration 0025. Bounded durable runtime recovery intent for a preview generation. */
 export const previewRuntimeIntents = sqliteTable("preview_runtime_intents", {
   previewGenerationId: integer("preview_generation_id").primaryKey(),

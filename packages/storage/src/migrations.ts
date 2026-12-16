@@ -1922,6 +1922,29 @@ WHERE NOT EXISTS (
 );
 `,
   },
+  {
+    id: "0026_remove_managed_preview_retries",
+    // Re-copy with the bounded instance deadline before removing the transitional retry table.
+    sql: `
+INSERT OR IGNORE INTO preview_runtime_intents
+  (preview_generation_id, preview_id_hash, project_id, digest, instance_deadline, created_at, updated_at)
+SELECT r.preview_generation_id, r.preview_id_hash, r.project_id, r.digest,
+       min(r.expires_at, i.expires_at), r.updated_at, r.updated_at
+FROM managed_preview_retries r
+JOIN previews p ON p.id = r.preview_generation_id
+  AND p.id_hash = r.preview_id_hash AND p.project_id = r.project_id AND p.digest = r.digest
+JOIN runtime_instances i ON i.id = (
+  SELECT latest.id FROM runtime_instances latest
+  WHERE latest.kind = 'preview' AND latest.preview_generation_id = r.preview_generation_id
+  ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+)
+WHERE p.deleted_at IS NULL AND i.expires_at <= p.expires_at;
+
+DROP TRIGGER IF EXISTS managed_preview_retries_guard_insert;
+DROP TRIGGER IF EXISTS managed_preview_retries_guard_update;
+DROP TABLE managed_preview_retries;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

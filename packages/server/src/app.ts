@@ -1672,12 +1672,10 @@ export function createManagementApp(deps: ManagementDeps) {
         const rotation = admin.provisioner.rotate(params.id, scope).then(async (result) => {
           if (!result.ok || deps.hosting === undefined) return { result, converged: true };
           try {
-            if (scope === "production") {
-              const outcome = await deps.hosting.supervisor.recycleProduction({ projectId: params.id });
-              return { result, converged: outcome.ok || outcome.reason === "no_production" };
-            }
-            const outcome = await deps.hosting.supervisor.restartProjectPreviews(params.id);
-            return { result, converged: outcome !== false };
+            return {
+              result,
+              converged: (await deps.hosting.supervisor.converge(params.id, { scope })).converged,
+            };
           } catch (error) {
             deps.onInternalError(error);
             return { result, converged: false };
@@ -1730,6 +1728,10 @@ export function createManagementApp(deps: ManagementDeps) {
             code: "provisioning_failed",
             reason: resumed.failureReason ?? "finalize_failed",
           });
+        }
+        if (resumed?.state === "ready" && deps.hosting !== undefined) {
+          const convergence = await deps.hosting.supervisor.converge(params.id, { scope });
+          if (!convergence.converged) return json(202, { ...databaseView(admin, params.id), state: "converging" }, { "Retry-After": "5" });
         }
         return json(200, databaseView(admin, params.id));
       },

@@ -296,49 +296,7 @@ export class RuntimeInstanceStore extends ClockedStore {
     ).map(instanceOf);
   }
 
-  /** Failed replacement instances kept only for explicit managed-credential convergence retries. */
-  failedPreviewReplacements(): InstanceRecord[] {
-    return this.rows(
-      `SELECT i.* FROM runtime_instances i WHERE i.kind = 'preview'
-        AND i.id = (SELECT j.id FROM runtime_instances j WHERE j.preview_id_hash = i.preview_id_hash AND j.preview_generation_id IS i.preview_generation_id ORDER BY j.created_at DESC, j.id DESC LIMIT 1)
-        AND i.status = 'failed'
-        AND EXISTS (SELECT 1 FROM runtime_instances prior WHERE prior.preview_id_hash = i.preview_id_hash AND prior.preview_generation_id IS i.preview_generation_id AND prior.was_ready = 1)
-        ORDER BY i.created_at DESC, i.id DESC`,
-    ).map(instanceOf);
-  }
 
-  /** Persist an explicit managed-credential replacement target, separate from crash-lost recovery. */
-  setManagedPreviewRetry(input: { readonly previewIdHash: string; readonly previewGenerationId: number; readonly projectId: string; readonly digest: string; readonly expiresAt: number }): void {
-    check(SHA256_HEX.test(input.previewIdHash), "previewIdHash must be 64 lowercase hex characters");
-    check(PROJECT_ID.test(input.projectId), "projectId is not a valid identifier");
-    check(SHA256_HEX.test(input.digest), "digest must be 64 lowercase hex characters");
-    check(Number.isSafeInteger(input.previewGenerationId) && input.previewGenerationId >= 1, "previewGenerationId must be positive");
-    check(Number.isSafeInteger(input.expiresAt) && input.expiresAt >= 0, "expiresAt must be a non-negative safe integer");
-    const now = this.now();
-    this.db.run(sql`INSERT INTO managed_preview_retries (preview_id_hash, preview_generation_id, project_id, digest, expires_at, updated_at)
-      VALUES (${input.previewIdHash}, ${input.previewGenerationId}, ${input.projectId}, ${input.digest}, ${input.expiresAt}, ${now})
-      ON CONFLICT (preview_id_hash) DO UPDATE SET preview_generation_id = excluded.preview_generation_id, project_id = excluded.project_id, digest = excluded.digest,
-        expires_at = excluded.expires_at, updated_at = max(excluded.updated_at, managed_preview_retries.updated_at)`);
-  }
-
-  managedPreviewRetries(projectId?: string): Array<{ readonly previewIdHash: string; readonly previewGenerationId: number; readonly projectId: string; readonly digest: string; readonly expiresAt: number }> {
-    const rows = projectId === undefined
-      ? this.rows("SELECT * FROM managed_preview_retries ORDER BY updated_at")
-      : this.rows("SELECT * FROM managed_preview_retries WHERE project_id = ? ORDER BY updated_at", projectId);
-    return rows.map((row) => ({
-      previewIdHash: row.preview_id_hash as string,
-      previewGenerationId: row.preview_generation_id as number,
-      projectId: row.project_id as string,
-      digest: row.digest as string,
-      expiresAt: row.expires_at as number,
-    }));
-  }
-
-  clearManagedPreviewRetry(previewIdHash: string, previewGenerationId?: number): void {
-    check(SHA256_HEX.test(previewIdHash), "previewIdHash must be 64 lowercase hex characters");
-    if (previewGenerationId === undefined) this.db.run(sql`DELETE FROM managed_preview_retries WHERE preview_id_hash = ${previewIdHash}`);
-    else this.db.run(sql`DELETE FROM managed_preview_retries WHERE preview_id_hash = ${previewIdHash} AND preview_generation_id = ${previewGenerationId}`);
-  }
 }
 
 /** Production rollouts (migration 0013). */

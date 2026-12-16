@@ -33,7 +33,8 @@ describe("an instance", () => {
 
     const outcome = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
     expect(outcome).toMatchObject({ ok: true, state: "starting" });
-    const instanceId = (outcome as { instanceId: string }).instanceId;
+    await settle(h);
+    const instanceId = h.instances.list(projectId, { kind: "preview", limit: 10 })[0]!.id;
     expect(h.instances.get(instanceId)?.expiresAt).toBe(expiresAt);
 
     // The VM expires after only the 4 seconds that remained when env loading completed.
@@ -84,8 +85,9 @@ describe("an instance", () => {
     expect(expiresAt - originalDeadline).toBe(6 * 24 * 60 * 60 * 1000);
 
     h.instances.markUnfinishedLost();
-    h.restart();
+    await h.supervisor.close();
     await h.clock.advance(23 * 60 * 60 * 1000);
+    h.restart();
     const report = await h.clock.until(h.supervisor.reconcile());
 
     expect(report.previewsRecreated).toHaveLength(1);
@@ -104,18 +106,22 @@ describe("an instance", () => {
     const originalDeadline = h.instances.get(firstId)!.expiresAt;
 
     h.instances.markUnfinishedLost();
-    h.restart();
+    await h.supervisor.close();
     await h.clock.advance(25 * 60 * 60 * 1000);
+    h.restart();
     const report = await h.clock.until(h.supervisor.reconcile());
     expect(report.previewsPaused).toContain((await import("@manyforge/storage")).hashPreviewId(previewId));
     expect(h.instances.forPreview((await import("@manyforge/storage")).hashPreviewId(previewId))
       .filter((instance) => instance.id !== firstId)).toHaveLength(0);
 
+    const restartAt = h.clock.now();
     const explicit = await h.supervisor.restartPreview(previewId);
     expect(explicit).toMatchObject({ ok: true, state: "starting" });
-    const newId = (explicit as { instanceId: string }).instanceId;
-    expect(h.instances.get(newId)?.expiresAt).toBe(Math.min(expiresAt, h.clock.now() + PREVIEW_MAX_LIFETIME_MS));
-    expect(h.instances.get(newId)?.expiresAt).toBeGreaterThan(originalDeadline);
+    await settle(h);
+    const restarted = h.instances.forPreview((await import("@manyforge/storage")).hashPreviewId(previewId))
+      .find((instance) => instance.status === "ready");
+    expect(restarted?.expiresAt).toBe(Math.min(expiresAt, restartAt + PREVIEW_MAX_LIFETIME_MS));
+    expect(restarted?.expiresAt).toBeGreaterThan(originalDeadline);
   });
 
   test("a runtime created after preview deletion is destroyed once without start or delivery", async () => {
@@ -260,6 +266,7 @@ describe("an instance", () => {
     const digest = await h.staticArtifact(project, "s");
     const { outcome, previewId } = await startPreview(h, project, digest);
     expect(outcome).toEqual({ ok: true, state: "static", instanceId: undefined });
+    expect(h.previewIntents.previewIntents(project)).toHaveLength(0);
     expect(h.world.created).toHaveLength(0);
     expect(h.supervisor.routeFor({ kind: "preview", previewId })).toEqual({ ok: false, reason: "not_dynamic" });
   });
@@ -272,7 +279,8 @@ describe("an instance", () => {
     const needs = await h.dynamicArtifact(project, "needs", { env: { required: ["API_KEY", "DB_URL"] } });
     h.env.update(project, { scopes: ["preview"], set: { DB_URL: "x" }, unset: [] });
     const { outcome } = await startPreview(h, project, needs);
-    expect(outcome).toEqual({ ok: false, reason: "env_incomplete", missing: ["API_KEY"] });
+    expect(outcome).toMatchObject({ ok: true, state: "starting" });
+    expect(h.previewIntents.previewIntents(project)).toHaveLength(0);
     expect(h.world.created).toHaveLength(0);
   });
 
@@ -294,10 +302,8 @@ describe("the health gate", () => {
     const digest = await h.dynamicArtifact(project, "v1", { health: { path: "/up" } });
     // 500, 200, 500, 200, 200: only the last two are consecutive
     h.world.healthScript = [500, 200, 500, 200, 200];
-    const { previewId } = h.approve(project, digest);
-    const started = await h.supervisor.previewCreated({ previewId, projectId: project, digest, expiresAt: h.clock.now() + 3_600_000 });
-    const instanceId = (started as { instanceId: string }).instanceId;
-    await settle(h);
+    const { previewId, outcome } = await startPreview(h, project, digest);
+    const instanceId = (outcome as { instanceId: string }).instanceId;
     expect(h.world.probes).toHaveLength(5);
     expect(h.world.probes.every((probe) => probe.path === "/up" && probe.host === `${previewId}.previews.test`)).toBe(true);
     expect(statusOf(instanceId)).toBe("ready");

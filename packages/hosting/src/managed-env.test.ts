@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { ProjectAppDatabaseStore } from "@manyforge/storage";
 import type { ManagedEnvSource } from "./managed-env";
 import { RECYCLE_RETRY_MS } from "./supervisor";
 import { liveProduction, settle, startPreview } from "./test-helpers";
@@ -19,7 +20,9 @@ let h: Harness;
 afterEach(() => h.cleanup());
 
 /** A mutable managed source, like the provisioner-backed one: `ready` gates the whole scope. */
-function managedSource(ready: { value: boolean }, version: { value: number }, url: { value: string }): ManagedEnvSource {
+type MutableReadiness = { value: boolean; listeners?: Set<() => void> };
+
+function managedSource(ready: MutableReadiness, version: { value: number }, url: { value: string }): ManagedEnvSource {
   return {
     forScope(_projectId, _scope) {
       if (!ready.value) return undefined;
@@ -30,36 +33,171 @@ function managedSource(ready: { value: boolean }, version: { value: number }, ur
         privateAddresses: Object.freeze([GATE]),
       };
     },
+    subscribe(listener) {
+      ready.listeners ??= new Set();
+      ready.listeners.add(listener);
+      return () => ready.listeners?.delete(listener);
+    },
   };
 }
+const notifyManaged = (ready: MutableReadiness) => {
+  for (const listener of ready.listeners ?? []) listener();
+};
 
 describe("managed environment (the app database's DATABASE_URL)", () => {
-  test("a credential snapshot that disappears after preview admission creates no guest and keeps durable retry intent", async () => {
+  test("a rotation write during a long rollout does not deadlock convergence", async () => {
+    let database!: ProjectAppDatabaseStore;
+    const listeners = new Set<() => void>();
+    const managed: ManagedEnvSource = {
+      hasIntent(projectId, scope) {
+        const row = database.get(projectId, scope);
+        return row !== undefined && row.deletedAt === null;
+      },
+      forScope(projectId, scope) {
+        const row = database.get(projectId, scope);
+        return row?.state === "ready" ? managedValue(row.secretVersion) : undefined;
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    database = new ProjectAppDatabaseStore(h.storage.db, { clock: () => h.clock.now() });
+    database.onChange(() => {
+      for (const listener of listeners) listener();
+    });
+    const databaseName = `mfp_${projectId.slice(4).replaceAll("-", "")}`;
+    database.ensureIntent(projectId, "production", () => ({
+      dbName: databaseName,
+      roleName: databaseName,
+      passwordEnc: "mfe1.sealed-v1",
+      keyVersion: 1,
+      quotaBytes: 1024 * 1024,
+    }));
+    database.markReady(projectId, "production");
+    const digest = await h.dynamicArtifact(projectId, "rotation-race", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    expect(await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).toMatchObject({ ok: true });
+
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    h.world.beforeCreate = async () => {
+      enter();
+      await held;
+    };
+    const recycling = h.supervisor.recycleProduction({ projectId });
+    await entered;
+
+    const rotated = database.beginRotation(projectId, "production", { passwordEnc: "mfe1.sealed-v2", keyVersion: 1 });
+    expect(rotated?.secretVersion).toBe(2);
+    expect(database.markReady(projectId, "production")).toBe(true);
+    const convergence = h.supervisor.converge(projectId, { scope: "production" });
+    release();
+
+    const [rollout, result] = await h.clock.until(Promise.all([recycling, convergence]));
+
+    expect(rollout.ok).toBe(false);
+    expect(result.converged).toBe(true);
+    expect(h.supervisor.status().instances.filter((instance) => instance.projectId === projectId && instance.kind === "production"))
+      .toMatchObject([{ managedVersion: 2, status: "ready" }]);
+  });
+
+  test("quota suspension writes complete while a project actor is held and stale candidates stay unroutable", async () => {
+    let database!: ProjectAppDatabaseStore;
+    const listeners = new Set<() => void>();
+    const managed: ManagedEnvSource = {
+      hasIntent(projectId, scope) {
+        const row = database.get(projectId, scope);
+        return row !== undefined && row.deletedAt === null;
+      },
+      forScope(projectId, scope) {
+        const row = database.get(projectId, scope);
+        return row?.state === "ready" ? managedValue(row.secretVersion) : undefined;
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    database = new ProjectAppDatabaseStore(h.storage.db, { clock: () => h.clock.now() });
+    database.onChange(() => {
+      for (const listener of listeners) listener();
+    });
+    const databaseName = `mfp_${projectId.slice(4).replaceAll("-", "")}`;
+    database.ensureIntent(projectId, "production", () => ({
+      dbName: databaseName,
+      roleName: databaseName,
+      passwordEnc: "mfe1.sealed-v1",
+      keyVersion: 1,
+      quotaBytes: 1024 * 1024,
+    }));
+    database.markReady(projectId, "production");
+    const digest = await h.dynamicArtifact(projectId, "quota-suspension-race", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    expect(await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).toMatchObject({ ok: true });
+
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    h.world.beforeCreate = async () => {
+      enter();
+      await held;
+    };
+    const recycling = h.supervisor.recycleProduction({ projectId });
+    await entered;
+
+    expect(database.suspend(projectId, "production")).toBe(true);
+    expect(database.get(projectId, "production")?.state).toBe("suspended");
+    release();
+    const outcome = await h.clock.until(recycling);
+    await settle(h);
+
+    expect(outcome).toMatchObject({ ok: false });
+    expect(h.supervisor.status().instances.filter((instance) => instance.projectId === projectId && instance.kind === "production"))
+      .toMatchObject([{ managedVersion: 1, status: "ready" }]);
+    expect(h.supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true });
+  });
+
+  test("a credential snapshot that disappears after admission keeps intent and starts when credentials return", async () => {
     let reads = 0;
+    let restored = false;
+    const listeners = new Set<() => void>();
     const managed: ManagedEnvSource = {
       hasIntent: () => true,
       forScope: () => {
+        if (restored) return managedValue(1);
         if (++reads > 1) return undefined;
-        return {
-          values: Object.freeze({ DATABASE_URL: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` }),
-          version: 1,
-          extraSecrets: Object.freeze({ DATABASE_PASSWORD: PASSWORD }),
-          privateAddresses: Object.freeze([GATE]),
-        };
+        return managedValue(1);
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
       },
     };
     h = await harness({ managed });
     const projectId = h.project();
     const digest = await h.dynamicArtifact(projectId, "preview", { env: { required: ["DATABASE_URL"] } });
-    const { previewId, expiresAt } = h.approve(projectId, digest);
+    const { previewId, expiresAt } = h.approve(projectId, digest, 3 * 24 * 60 * 60 * 1000);
 
     const outcome = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
 
-    expect(outcome).toMatchObject({ ok: false, reason: "env_incomplete", missing: ["DATABASE_URL"] });
+    expect(outcome).toMatchObject({ ok: true, state: "starting" });
+    await settle(h);
     expect(h.world.created).toHaveLength(0);
-    expect(h.instances.managedPreviewRetries(projectId)).toMatchObject([
-      { projectId, digest, expiresAt },
-    ]);
+    expect(h.previewIntents.previewIntents(projectId)).toMatchObject([{ projectId, digest }]);
+    restored = true;
+    for (const listener of listeners) listener();
+    await h.clock.until(h.supervisor.converge(projectId, { scope: "preview" }));
+    await settle(h);
+    expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview"))
+      .toMatchObject([{ status: "ready", managedVersion: 1 }]);
   });
 
   test("a managed intent requires DATABASE_URL even when the artifact only lists another required variable", async () => {
@@ -74,9 +212,10 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
 
     const outcome = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
 
-    expect(outcome).toMatchObject({ ok: false, reason: "env_incomplete", missing: ["DATABASE_URL"] });
+    expect(outcome).toMatchObject({ ok: true, state: "starting" });
+    await settle(h);
     expect(h.world.created).toHaveLength(0);
-    expect(h.instances.managedPreviewRetries(projectId)).toHaveLength(1);
+    expect(h.previewIntents.previewIntents(projectId)).toHaveLength(1);
   });
 
   test("current platform readiness blocks a new guest before startup reconciliation has run", async () => {
@@ -96,7 +235,8 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
 
     const outcome = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
 
-    expect(outcome).toMatchObject({ ok: false, reason: "env_incomplete", missing: ["DATABASE_URL"] });
+    expect(outcome).toMatchObject({ ok: true, state: "starting" });
+    await settle(h);
     expect(h.world.created).toHaveLength(0);
   });
 
@@ -128,7 +268,7 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     expect(h.world.serveCalls).toHaveLength(2);
   });
 
-  test("credential rotation during VM creation destroys the stale guest before serve and retains retry intent", async () => {
+  test("credential rotation during VM creation destroys the stale guest before serve and retains preview intent", async () => {
     const managed = new FakeManagedEnv();
     h = await harness({ managed });
     const projectId = h.project();
@@ -156,7 +296,7 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview"))
       .toMatchObject([{ status: "ready", managedVersion: 2 }]);
     expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toContain("rotated-");
-    expect(h.instances.managedPreviewRetries(projectId)).toHaveLength(0);
+    expect(h.previewIntents.previewIntents(projectId)).toHaveLength(1);
   });
 
   test("credential rotation while serve is in flight cannot commit a stale preview ready", async () => {
@@ -197,7 +337,7 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     const digest = await h.dynamicArtifact(project, "v1", { env: { required: ["DATABASE_URL"] } });
     const { previewId, outcome } = await startPreview(h, project, digest);
     expect(outcome).toMatchObject({ ok: true, state: "starting" });
-    const instanceId = (outcome as { instanceId: string }).instanceId;
+    const instanceId = h.supervisor.status().instances[0]?.id as string;
 
     // The gate address is in the network intent, and only the gate address.
     expect(h.world.created[0]?.network).toEqual({ mode: "none", privateAddresses: [GATE] });
@@ -242,7 +382,7 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     const project = h.project();
     const digest = await h.dynamicArtifact(project, "v1", { env: { required: ["DATABASE_URL"] } });
     const { outcome } = await startPreview(h, project, digest);
-    expect(outcome).toMatchObject({ ok: false, reason: "env_incomplete", missing: ["DATABASE_URL"] });
+    expect(outcome).toMatchObject({ ok: true, state: "starting" });
     expect(h.world.created).toHaveLength(0);
   });
 
@@ -325,6 +465,39 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toBe(url.value);
   });
 
+  test("parked production is not retried by the safety tick but a credential version bump un-parks it", async () => {
+    const managed = new FakeManagedEnv();
+    h = await harness({ managed });
+    const projectId = h.project();
+    managed.set(projectId, "production", managedValue(1));
+    const digest = await h.dynamicArtifact(projectId, "parked", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    expect(h.releases.publish({ projectId, digest, expectedCurrentDigest: null })).toMatchObject({ ok: true });
+    let createAttempts = 0;
+    h.world.beforeCreate = async () => {
+      createAttempts += 1;
+    };
+    h.world.failCreate = "unavailable_runtime";
+
+    h.supervisor.kick(projectId);
+    await h.clock.until(h.supervisor.idle());
+    expect(createAttempts).toBe(1);
+    expect(h.supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: false });
+
+    h.world.failCreate = undefined;
+    expect((await h.supervisor.converge(projectId, { scope: "production" })).converged).toBe(false);
+    expect(createAttempts).toBe(1);
+    await h.clock.advance(60_000);
+    await h.clock.until(h.supervisor.idle());
+    expect(createAttempts).toBe(1);
+
+    managed.set(projectId, "production", managedValue(2, `postgres://mfp_x:rotated-${PASSWORD}@${GATE}:5432/mfp_x`));
+    await h.clock.until(h.supervisor.idle());
+    expect(createAttempts).toBe(2);
+    expect(h.supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: digest });
+    expect(h.supervisor.status().instances).toMatchObject([{ managedVersion: 2, status: "ready" }]);
+  });
+
   test("preview restart reports convergence only after the replacement is ready", async () => {
     const ready = { value: true };
     const version = { value: 1 };
@@ -332,27 +505,29 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     h = await harness({ managed: managedSource(ready, version, url) });
     const projectId = h.project();
     const digest = await h.dynamicArtifact(projectId, "preview", { env: { required: ["DATABASE_URL"] } });
-    const { previewId, expiresAt } = h.approve(projectId, digest);
+    const { previewId, expiresAt } = h.approve(projectId, digest, 3 * 24 * 60 * 60 * 1000);
     const started = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
     expect(started.ok).toBe(true);
     await settle(h);
+    const oldDeadline = h.previewIntents.previewIntents(projectId)[0]!.instanceDeadline;
     version.value = 2;
     url.value = `postgres://mfp_x:rotated-password-12345@${GATE}:5432/mfp_x?sslmode=disable`;
     h.world.serveScript.push("exit:1");
 
-    const converged = await h.clock.until(h.supervisor.restartProjectPreviews(projectId));
+    const converged = await h.clock.until(h.supervisor.converge(projectId, { scope: "preview" }));
 
-    expect(converged).toBe(false);
-    await h.supervisor.close();
-    h.world.sandboxes.clear();
-    h.supervisor = h.restart();
-    const recovered = await h.clock.until(h.supervisor.reconcile());
-    expect(recovered.previewsRecreated).toHaveLength(1);
+    expect(converged.converged).toBe(false);
+    await settle(h);
+    expect(h.previewIntents.previewIntents(projectId)).toHaveLength(0);
+    await h.clock.advance(1000);
+    expect(await h.supervisor.restartPreview(previewId)).toMatchObject({ ok: true, state: "starting" });
+    await settle(h);
     expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview" && instance.status === "ready"))
       .toMatchObject([{ managedVersion: 2 }]);
+    expect(h.previewIntents.previewIntents(projectId)[0]?.instanceDeadline).toBeGreaterThan(oldDeadline);
   });
 
-  test("a scheduled managed retry converges a preview whose first replacement failed", async () => {
+  test("a non-credential replacement failure drops the preview intent and is not retried by safety ticks", async () => {
     const ready = { value: true };
     const version = { value: 1 };
     const firstUrl = `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable`;
@@ -367,24 +542,23 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
 
     version.value = 2;
     url.value = rotatedUrl;
-    // The replacement's workload exits before it is ready: the pass reports no convergence and schedules a retry.
+    // The replacement's workload exits before it is ready: this is not a credential wait.
     h.world.serveScript.push("exit:1");
-    expect(await h.clock.until(h.supervisor.restartProjectPreviews(projectId))).toBe(false);
+    expect((await h.clock.until(h.supervisor.converge(projectId, { scope: "preview" }))).converged).toBe(false);
+    await settle(h);
+    expect(h.previewIntents.previewIntents(projectId)).toHaveLength(0);
+    const servedAttempts = h.world.serveCalls.length;
 
-    // The retry (15 minutes later, on the fake clock) must drive the same replacement to completion. It is a
-    // background task tracked by the supervisor, so a bounded `idle` is the evidence that it resolved at all.
     await h.clock.advance(RECYCLE_RETRY_MS);
     await h.clock.until(h.supervisor.idle(), { maxMs: 60_000 });
 
-    // Converged on the durable desired version; the retry re-drove the replacement and rotated nothing again.
     expect(version.value).toBe(2);
     expect(url.value).toBe(rotatedUrl);
-    expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview"))
-      .toMatchObject([{ status: "ready", managedVersion: 2 }]);
-    expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toBe(rotatedUrl);
+    expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview")).toHaveLength(0);
+    expect(h.world.serveCalls).toHaveLength(servedAttempts);
   });
 
-  test("a preview retry survives an unavailable credential interval and is re-driven when credentials return", async () => {
+  test("a durable preview intent survives an unavailable credential interval and is re-driven when credentials return", async () => {
     const ready = { value: true };
     const version = { value: 1 };
     const firstUrl = `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable`;
@@ -399,28 +573,27 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
 
     ready.value = false;
     version.value = 2;
-    expect(await h.supervisor.restartProjectPreviews(projectId)).toBe(false);
-    const saved = h.instances.managedPreviewRetries(projectId);
+    notifyManaged(ready);
+    expect((await h.supervisor.converge(projectId, { scope: "preview" })).converged).toBe(false);
+    const saved = h.previewIntents.previewIntents(projectId);
     expect(saved).toHaveLength(1);
     const createdBeforeRetry = h.world.created.length;
 
-    await h.clock.advance(RECYCLE_RETRY_MS);
-    await h.clock.until(h.supervisor.idle(), { maxMs: 60_000 });
     expect(h.world.created).toHaveLength(createdBeforeRetry);
-    expect(h.instances.managedPreviewRetries(projectId)).toHaveLength(1);
+    expect(h.previewIntents.previewIntents(projectId)).toHaveLength(1);
 
     ready.value = true;
     url.value = nextUrl;
-    await h.clock.advance(RECYCLE_RETRY_MS);
+    notifyManaged(ready);
     await h.clock.until(h.supervisor.idle(), { maxMs: 60_000 });
 
-    expect(h.instances.managedPreviewRetries(projectId)).toHaveLength(0);
+    expect(h.previewIntents.previewIntents(projectId)).toHaveLength(1);
     expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview"))
       .toMatchObject([{ status: "ready", managedVersion: 2 }]);
     expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toBe(nextUrl);
   });
 
-  test("closing the supervisor resolves while a managed retry is provisioning", async () => {
+  test("closing the supervisor waits for in-flight preview provisioning without leaking a live instance", async () => {
     const ready = { value: true };
     const version = { value: 1 };
     const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
@@ -433,14 +606,19 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
 
     version.value = 2;
     url.value = `postgres://mfp_x:rotated-password-12345@${GATE}:5432/mfp_x?sslmode=disable`;
-    h.world.serveScript.push("exit:1");
-    expect(await h.clock.until(h.supervisor.restartProjectPreviews(projectId))).toBe(false);
-
-    // Fire the retry and close while its provisioning/health gate is still in flight.
-    await h.clock.advance(RECYCLE_RETRY_MS);
-    // The retry has served its replacement and waits on a health poll: one live instance, not yet ready.
-    expect(h.supervisor.status().instances).toMatchObject([{ status: "provisioning", managedVersion: 2 }]);
-    await h.clock.until(h.supervisor.close(), { maxMs: 120_000 });
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    h.world.beforeServe = async () => {
+      enter();
+      await held;
+    };
+    const converging = h.supervisor.converge(projectId, { scope: "preview" });
+    await entered;
+    const closing = h.supervisor.close();
+    release();
+    await h.clock.until(Promise.all([closing, converging]), { maxMs: 120_000 });
 
     expect(h.supervisor.status().instances).toHaveLength(0);
   });

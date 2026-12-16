@@ -76,7 +76,7 @@ describe("PreviewStore", () => {
         { id: "rin_legacy_lost", preview_generation_id: ownedGenerationId },
         { id: "rin_legacy_owned", preview_generation_id: ownedGenerationId },
       ]);
-      expect(sqlite.query<{ preview_generation_id: number }, []>("SELECT preview_generation_id FROM managed_preview_retries").all())
+      expect(sqlite.query<{ preview_generation_id: number }, []>("SELECT preview_generation_id FROM preview_runtime_intents").all())
         .toEqual([{ preview_generation_id: ownedGenerationId }]);
       expect(() => sqlite.query(
         "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 6000, 7000, ?)",

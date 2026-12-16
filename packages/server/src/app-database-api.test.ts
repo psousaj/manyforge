@@ -335,10 +335,10 @@ describe("provisioning", () => {
     expect(repairAttempts).toBe(2);
   });
 
-  // Ported in step 3/4: API convergence depends on the discarded supervisor adoption method.
-  test.skip("a repaired database with incomplete workload adoption returns a convergence response", async () => {
+  test("a repaired database with incomplete workload adoption returns a convergence response and later polls ready", async () => {
     const env = await make({ hosting: {} });
     const project = await provisioned(env);
+    env.hosting!.supervisor.converge = async () => ({ converged: false });
 
     const response = await db(env, project.id, env.adminToken, "POST", {
       scope: "production",
@@ -348,6 +348,25 @@ describe("provisioning", () => {
     expect(response.status).toBe(202);
     expect(response.json.state).toBe("converging");
     expect(response.headers.get("retry-after")).toBe("5");
+    const status = env.hosting!.supervisor.status.bind(env.hosting!.supervisor);
+    env.hosting!.supervisor.status = () => ({
+      ...status(),
+      instances: [{
+        id: "rin_database_adopted",
+        projectId: project.id,
+        kind: "production",
+        digest: "a".repeat(64),
+        status: "ready",
+        envRevision: 0,
+        managedVersion: env.appDatabase!.store.get(project.id, "production")!.secretVersion,
+        recentExits: 0,
+        expiresAt: Date.now() + 60_000,
+        lastUsedAt: Date.now(),
+      }],
+    });
+    const polled = await db(env, project.id, project.token);
+    expect(polled.status).toBe(200);
+    expect(polled.json.production.convergence).toBe("converged");
   });
 
   test("get_database reports whether the last measured size reached the 80% warning threshold", async () => {
@@ -429,10 +448,13 @@ describe("rotation", () => {
       await hold;
       return original(...args);
     };
+    let finishAdoption!: () => void;
+    const adoption = new Promise<void>((resolve) => (finishAdoption = resolve));
     let adopted = 0;
-    env.hosting!.supervisor.recycleProduction = async () => {
+    env.hosting!.supervisor.converge = async () => {
       adopted += 1;
-      return { ok: true, changed: true, release: undefined, rolloutId: undefined };
+      finishAdoption();
+      return { converged: true };
     };
 
     const rotating = db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
@@ -447,7 +469,7 @@ describe("rotation", () => {
     expect(timedOut.json.error.message).toMatch(/GET \/v1\/projects\/:id\/database/);
     expect(timedOut.json.error.message).not.toMatch(/repeat/i);
     release();
-    for (let attempt = 0; attempt < 20 && adopted === 0; attempt++) await Bun.sleep(2);
+    await adoption;
     expect(adopted).toBe(1);
   });
 
@@ -455,10 +477,10 @@ describe("rotation", () => {
     const env = await make({ hosting: {} });
     const project = await provisioned(env);
     let enter!: () => void;
-    let finish!: (outcome: { ok: true; changed: boolean; release: undefined; rolloutId: undefined }) => void;
+    let finish!: (outcome: { converged: boolean }) => void;
     const entered = new Promise<void>((resolve) => (enter = resolve));
-    const held = new Promise<{ ok: true; changed: boolean; release: undefined; rolloutId: undefined }>((resolve) => (finish = resolve));
-    env.hosting!.supervisor.recycleProduction = async () => {
+    const held = new Promise<{ converged: boolean }>((resolve) => (finish = resolve));
+    env.hosting!.supervisor.converge = async () => {
       enter();
       return held;
     };
@@ -469,16 +491,15 @@ describe("rotation", () => {
     });
 
     await entered;
-    await Bun.sleep(10);
     expect(settled).toBe(false);
-    finish({ ok: true, changed: true, release: undefined, rolloutId: undefined });
+    finish({ converged: true });
     expect((await rotating).status).toBe(200);
   });
 
   test("reports a pending convergence after rotation instead of a false failure or success", async () => {
     const env = await make({ hosting: {} });
     const project = await provisioned(env);
-    env.hosting!.supervisor.recycleProduction = async () => ({ ok: false, reason: "closed" });
+    env.hosting!.supervisor.converge = async () => ({ converged: false });
 
     const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
 

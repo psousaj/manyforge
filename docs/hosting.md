@@ -2,7 +2,7 @@
 
 The supervisor ([ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md), issue #14 block 4) runs dynamic artifacts in BoxLite microVMs, gates them on HTTP health, restarts them, rolls production forward without moving the release pointer until a candidate is healthy, and rebuilds everything from SQLite after a controller restart. It is the package `packages/hosting` (`@manyforge/hosting`) over the sandbox adapter (`packages/boxlite-runtime`, [runtime interface](runtime-interface.md)), the artifact store, and three SQLite stores in `packages/storage` (migrations 0012 to 0014, which must live in the storage package's single ordered migration list).
 
-**Status.** Implemented and tested with a fake runtime and a fake clock (unit tests, a property test of the rollout invariants) and on real KVM on the OVH validation host ([evidence](validation/hosting-ovh-kvm.md)). **Not wired into the server:** `MANYFORGE_MODE=artifact-hosting` still refuses to start (block 7), the REST, SDK and MCP surface exists ([REST](api.md#dynamic-hosting-rest), block 6) but is reachable only through `createServer`'s `hosting` option, which tests use; `startServer` builds none. Customer exposure remains unapproved ([ADR 0007](adr/0007-static-artifact-only-mode.md)).
+**Status.** Implemented and tested with a fake runtime and a fake clock (unit tests, a property test of the rollout invariants) and on real KVM on the OVH validation host ([evidence](validation/hosting-ovh-kvm.md)). `startServer` wires the runtime when artifact-hosting mode is configured with its runtime and secrets dependencies; the REST, SDK and MCP surface is documented at [REST](api.md#dynamic-hosting-rest). Customer exposure remains unapproved ([ADR 0007](adr/0007-static-artifact-only-mode.md)).
 
 ## The typed API
 
@@ -13,6 +13,8 @@ The supervisor ([ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md), issue #14
 | `previewCreated({previewId, projectId, digest, expiresAt})` | Starts the preview's instance in the background (`state: "starting"`). A static artifact needs none (`"static"`). Refused with `runtime_capacity` (no eviction for previews), `env_incomplete` (names missing in the **preview** scope), `unknown_runtime`, `artifact_not_found`. |
 | `previewDeleted(previewId)` | Destroys the preview's instance. |
 | `restartPreview(previewId)` | Brings back a paused or failed preview with a fresh instance. |
+| `kick(projectId)` | Synchronously marks a project dirty and schedules background convergence; it never waits for an actor or runtime operation. |
+| `converge(projectId, {scope?})` | Kicks and waits for workload convergence, returning `{converged}` and never throwing. |
 | `publish({projectId, digest, expectedCurrentDigest})` | A production rollout of kind `publish` (or `recycle` when the digest is already live but its instance is not healthy). Resolves when the rollout finished, with a typed outcome. |
 | `rollback({projectId, toDigest, expectedCurrentDigest})` | The same machinery, kind `rollback`. |
 | `applyEnv({projectId})` | Kind `env_change`: a candidate with the newest production env revision; a no-op when the live instance already runs it. |
@@ -24,6 +26,10 @@ The supervisor ([ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md), issue #14
 
 The adapter takes its serve hooks when it is opened, before the supervisor exists: create `createRuntimeHooks()` first, pass `hooks.onServeOutput` and `hooks.onServeExit` to `BoxliteSandboxRuntime.open`, and hand the same object to `createSupervisor`, which attaches itself.
 
+`ManagedEnvSource.subscribe` and the app-database store's synchronous `onChange` notifications kick affected projects after durable intent, lifecycle, credential-version, quota, suspend, or resume writes. The 60-second safety tick is a backstop, not the primary notification path. Credential readiness has a separate startup fence: managed workloads wait for it, unrelated workloads can recover, and a settling outcome kicks the pump again.
+
+The workload pump is one global single-flight over dirty projects. Every pass handles production for all dirty projects before previews; projects made dirty while a pass is running are processed on a subsequent pass. Each project has an actor for upward transitions, with lock order project actor before global provisioning. The pump never waits for reconciliation or provisioner work while holding that actor.
+
 ## Instances
 
 An **instance** is one microVM running one artifact digest with one environment revision. Instances are **recreated from SQLite, never resumed**: after a restart every unfinished instance is `lost` and a new one is created.
@@ -32,7 +38,7 @@ An **instance** is one microVM running one artifact digest with one environment 
 - The artifact is delivered with the adapter's `deliverArtifact` from the artifact store's `open` (size, and for object storage the hash, verified on every read), into `/app`. The platform directory `.manyforge/` is not delivered.
 - Started with `serve(["bun", "--no-install", "/app/<entry>"], cwd /app, env)`; the env is the scope revision's values plus `PORT`, `HOST=0.0.0.0` and `NODE_ENV=production`. Provisioning (VM create, delivery, serve, gate) is **serialized**: one at a time.
 - **Managed variables (the app database).** When the project has a ready app database for the scope ([ADR 0014](adr/0014-app-databases.md)), the supervisor injects `DATABASE_URL` in memory (built from the sealed password, never stored) and adds the gate address (`MANYFORGE_APP_DATABASE_ADDRESS`) to the instance's `network.privateAddresses`, so the microVM can reach the database gate through its `none` egress. A managed name counts as present for the descriptor's `env.required`, and the log redactor covers both the whole URL and the bare password. A rotation bumps the managed version, so the running production instance is recycled and previews are restarted with the new credentials.
-- **Preview identity.** A preview runtime instance, its recovery record and managed-credential retry are bound to the immutable preview row generation (`previews.id`), project and digest, not just the URL slug/hash. Reusing a slug cannot attach to an older VM or lease, even for identical artifact bytes. Historical mixed-project slug ownership is quarantined and requires a different name.
+- **Preview identity.** A preview runtime instance and its durable recovery intent are bound to the immutable preview row generation (`previews.id`), project and digest, not just the URL slug/hash. Reusing a slug cannot attach to an older VM or lease, even for identical artifact bytes. Historical mixed-project slug ownership is quarantined and requires a different name.
 - Lifetime: production 7 days (the adapter's `maxLifetimeSeconds`); a preview `min(its own expiry, 24 h)`, also given to the adapter.
 
 ### Health gate and liveness
@@ -45,7 +51,7 @@ When the process exits (exit hook) or a restart attempt fails, it is re-served *
 
 ### Previews
 
-A dynamic preview creates an instance with the **preview** env scope. When its lifetime ends, or the instance is evicted, the preview is **paused**: routing answers 503 `paused` until `restartPreview`. `previewDeleted` destroys the instance. A paused preview needs no row: it is a preview with no live instance.
+A dynamic preview accepts a durable runtime intent and starts asynchronously with the **preview** env scope; static previews create no runtime intent. The intent carries the original instance deadline, bounded by preview expiry and the platform's 24-hour runtime lifetime. If required managed credentials are waiting, the intent remains and a readiness notification or bounded wake retries it without extending that deadline. Expiry, deletion, capacity refusal, eviction, and non-credential startup failure drop the intent; the preview is paused and `restartPreview` explicitly creates a fresh bounded intent. `previewDeleted` destroys the instance and drops its intent.
 
 ## Production rollouts
 
@@ -58,7 +64,7 @@ Kinds: `publish`, `rollback`, `env_change`, `recycle` (`egress_change` is not im
 5. **Promote the route synchronously**, with no `await` between 4 and 5, so a request is routed to the old or the new instance, never to nothing.
 6. **Drain** the old instance (outstanding leases, at most 30 s), then destroy it.
 
-A failed gate, a failed provision, or a refused move (`stale_current`, a digest that stopped being publishable) destroys the candidate and keeps the old release, its route and its instance untouched. At most one unfinished rollout per project (a partial unique index) plus an in-memory per-project mutex: two calls for one project run one after the other. After a **recycle at 6 days 23 hours** a healthy replacement takes over (retried every 15 minutes if it cannot run); a publish of the live digest whose instance is down is a recycle.
+A failed gate, a failed provision, or a refused move (`stale_current`, a digest that stopped being publishable) destroys the candidate and keeps the old release, its route and its instance untouched. At most one unfinished rollout per project (a partial unique index) plus an in-memory per-project actor: two calls for one project run one after the other. After a **recycle at 6 days 23 hours** a healthy replacement takes over. A production restart that cannot run is parked by `(digest, environment revision, credential version)` rather than retried on every safety tick; publish, rollback, environment apply, credential version change, or explicit restart changes/unparks the desired state.
 
 ### Invariants
 
@@ -72,8 +78,8 @@ A revision of a scope cannot be pruned while a non-terminal instance of that sco
 
 1. `isOwnerLive = () => false`: the adapter destroys every sandbox of a previous run, and the supervisor destroys any `runtime` sandbox still listed.
 2. Unfinished instances become `lost`; `switched` rollouts become `completed`; other unfinished rollouts become `failed` with reason `interrupted` (their pointer was never moved).
-3. Production is recreated, **one project at a time**, for every project whose current release is a dynamic artifact, with the env revision of its last completed rollout (the newest revision if there is none). This includes workloads requiring a managed database: only those wait on the actual managed-credential recovery, and they still take priority over previews. User-managed `DATABASE_URL` with managed databases disabled does not wait on that dependency.
-4. Then previews whose VM was crash-lost, newest first, as many as fit; the rest stay paused. Expired, deleted, paused and evicted previews do not restart. A separate durable retry intent exists only for explicit managed-credential replacement convergence.
+3. Mark dirty every project with a dynamic current release or a durable preview intent. The pump recreates production first, with the env revision of its last completed rollout (the newest revision if there is none), then processes previews newest first. A release that changes while recovery is waiting is re-read under its project actor; the current pointer, never a stale digest, is started.
+4. A preview is recovered only while its immutable generation is current and its durable intent deadline has not passed. Credential-unready intents remain for a later wake; capacity refusal and other non-credential failures drop the intent and leave the preview paused. Production waits on platform readiness only when it has managed-resource intent; unrelated workloads continue.
 
 Production that cannot be recreated is `failed` (503); the pointer is not moved. While reconciling, production answers `starting`.
 
@@ -93,7 +99,7 @@ Each instance has a **256 KiB ring** fed from the adapter's `onServeOutput` and 
 
 ## Data model
 
-Migrations 0012-0014 hold runtime instances/rollouts and project runtime policy. Migration 0021 stores only explicit managed-credential preview retries; 0022 adds immutable preview generation to instance identity. Rows are never deleted; identity is immutable; a terminal status is final; events and failure reasons are fixed codes or numbers, never tenant text. Instance states: `provisioning`, `ready`, `restarting`, `draining`, and the terminal `failed`, `lost`, `destroyed`. Rollout states: `starting`, `candidate_ready`, `switched`, `completed`, `failed` (a `switched` rollout can no longer fail: the pointer has moved).
+Migrations 0012-0014 hold runtime instances/rollouts and project runtime policy. Migrations 0025-0026 store bounded preview runtime intents and migrate then remove the transitional managed-preview-retry table. Migration 0022 adds immutable preview generation to instance identity. Instance identity is immutable; a terminal status is final; events and failure reasons are fixed codes or numbers, never tenant text. Instance states: `provisioning`, `ready`, `restarting`, `draining`, and the terminal `failed`, `lost`, `destroyed`. Rollout states: `starting`, `candidate_ready`, `switched`, `completed`, `failed` (a `switched` rollout can no longer fail: the pointer has moved).
 
 ## Gateway proxy
 

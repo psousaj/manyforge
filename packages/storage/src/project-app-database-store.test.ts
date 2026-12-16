@@ -39,7 +39,7 @@ describe("migration 0018 and 0019", () => {
     const previewMigrationIndex = MIGRATIONS.findIndex((migration) => migration.id === "0017_preview_slugs_and_access_codes");
     expect(previewMigrationIndex).toBeGreaterThan(0);
     expect(MIGRATIONS[previewMigrationIndex - 1]?.id).toBe("0016_release_source");
-    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 9).map((migration) => migration.id)).toEqual([
+    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 10).map((migration) => migration.id)).toEqual([
       "0017_preview_slugs_and_access_codes",
       "0018_project_app_databases",
       "0019_app_database_quota_suspension",
@@ -49,13 +49,14 @@ describe("migration 0018 and 0019", () => {
       "0023_preview_slug_reservations_no_replace",
       "0024_app_database_suspension_lifecycle",
       "0025_preview_runtime_intents",
+      "0026_remove_managed_preview_retries",
     ]);
   });
 
   test("0024 treats a legacy suspended row as unfinished and requiring credential convergence", () => {
     const sqlite = new Database(":memory:");
     try {
-      migrate(sqlite, MIGRATIONS.slice(0, -2));
+      migrate(sqlite, MIGRATIONS.slice(0, -3));
       const id = "prj_11111111-1111-4111-8111-111111111111";
       const name = "mfp_11111111111141118111111111111111";
       sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${id}', '2026-01-01T00:00:00.000Z')`);
@@ -107,6 +108,24 @@ describe("quota suspension intent", () => {
 });
 
 describe("ProjectAppDatabaseStore.ensureIntent", () => {
+  test("notifies listeners synchronously after each successful durable mutation", () => {
+    const id = project();
+    const writes: string[] = [];
+    store.onChange((projectId, scope) => writes.push(`${projectId}/${scope}`));
+
+    store.ensureIntent(id, "production", () => intentFor(id, "production"));
+    expect(writes).toEqual([`${id}/production`]);
+    store.ensureIntent(id, "production", () => intentFor(id, "production", "B"));
+    expect(writes).toHaveLength(1);
+    expect(store.markReady(id, "production")).toBe(true);
+    expect(store.beginRotation(id, "production", { passwordEnc: ENV("C"), keyVersion: 1 })).toBeDefined();
+    expect(store.markFailed(id, "production", "login_probe_failed")).toBe(true);
+    expect(store.suspend(id, "production")).toBe(true);
+    expect(store.setQuota(id, "production", 2 * GIB)).toBeDefined();
+    expect(store.resume(id, "production")).toBe(true);
+    expect(writes).toEqual(Array(7).fill(`${id}/production`));
+  });
+
   test("creates one provisioning row per scope and is idempotent, keeping the first password", () => {
     const id = project();
     let built = 0;

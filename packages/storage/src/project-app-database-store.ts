@@ -39,6 +39,7 @@ export type ProjectAppDatabaseStoreOptions = {
   /** Trusted epoch-millisecond clock; defaults to `Date.now`. */
   readonly clock?: () => number;
 };
+export type AppDatabaseChangeListener = (projectId: string, scope: AppDatabaseScope) => void;
 
 export function isAppDatabaseScope(value: unknown): value is AppDatabaseScope {
   return typeof value === "string" && (APP_DATABASE_SCOPES as readonly string[]).includes(value);
@@ -69,10 +70,27 @@ function assertBytes(value: number, name: string, min: number): void {
 export class ProjectAppDatabaseStore {
   readonly #db: StorageDb;
   readonly #clock: () => number;
+  readonly #listeners = new Set<AppDatabaseChangeListener>();
 
   constructor(db: StorageDb, options: ProjectAppDatabaseStoreOptions = {}) {
     this.#db = db;
     this.#clock = options.clock ?? Date.now;
+  }
+
+  /** Subscribe to durable intent/version changes; callbacks run synchronously after the write commits. */
+  onChange(listener: AppDatabaseChangeListener): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  #notify(projectId: string, scope: AppDatabaseScope): void {
+    for (const listener of this.#listeners) {
+      try {
+        listener(projectId, scope);
+      } catch {
+        // A notification consumer cannot turn a committed database write into an apparent failure.
+      }
+    }
   }
 
   #now(): number {
@@ -133,7 +151,7 @@ export class ProjectAppDatabaseStore {
    */
   ensureIntent(projectId: string, scope: AppDatabaseScope, build: () => AppDatabaseIntent): EnsureAppDatabaseIntentResult {
     assertScope(scope);
-    return this.#db.transaction(
+    const result = this.#db.transaction(
       (tx): EnsureAppDatabaseIntentResult => {
         const existing = tx
           .select()
@@ -171,6 +189,8 @@ export class ProjectAppDatabaseStore {
       },
       { behavior: "immediate" },
     );
+    if (result.ok && result.created) this.#notify(projectId, scope);
+    return result;
   }
 
   #transition(
@@ -180,7 +200,7 @@ export class ProjectAppDatabaseStore {
     set: Partial<typeof projectAppDatabases.$inferInsert>,
   ): boolean {
     assertScope(scope);
-    return (
+    const changed = (
       this.#db
         .update(projectAppDatabases)
         .set({ ...set, updatedAt: this.#stamp() })
@@ -195,6 +215,8 @@ export class ProjectAppDatabaseStore {
         .returning({ projectId: projectAppDatabases.projectId })
         .all().length > 0
     );
+    if (changed) this.#notify(projectId, scope);
+    return changed;
   }
 
   /** `failed` -> `provisioning` before a retry, clearing the recorded reason. False when not `failed`. */
@@ -224,7 +246,7 @@ export class ProjectAppDatabaseStore {
    */
   beginRotation(projectId: string, scope: AppDatabaseScope, next: { readonly passwordEnc: string; readonly keyVersion: number }): AppDatabaseRow | undefined {
     assertScope(scope);
-    return this.#db
+    const row = this.#db
       .update(projectAppDatabases)
       .set({
         state: "provisioning",
@@ -245,11 +267,13 @@ export class ProjectAppDatabaseStore {
       )
       .returning()
       .get();
+    if (row !== undefined) this.#notify(projectId, scope);
+    return row;
   }
 
   /** Persists quota suspension regardless of lifecycle state. The role is closed by the watcher under its scope lock. */
   suspend(projectId: string, scope: AppDatabaseScope): boolean {
-    return this.#db.update(projectAppDatabases)
+    const changed = this.#db.update(projectAppDatabases)
       .set({
         state: "suspended",
         suspendedState: projectAppDatabases.state,
@@ -266,11 +290,13 @@ export class ProjectAppDatabaseStore {
         isNull(projectAppDatabases.deletedAt),
       ))
       .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
+    if (changed) this.#notify(projectId, scope);
+    return changed;
   }
 
   /** Clears only a persisted quota suspension after the operator's higher quota was verified against current size. */
   resume(projectId: string, scope: AppDatabaseScope): boolean {
-    return this.#db.update(projectAppDatabases)
+    const changed = this.#db.update(projectAppDatabases)
       .set({
         state: sql`coalesce(${projectAppDatabases.suspendedState}, 'ready')`,
         failureReason: projectAppDatabases.suspendedFailureReason,
@@ -287,6 +313,8 @@ export class ProjectAppDatabaseStore {
         isNull(projectAppDatabases.deletedAt),
       ))
       .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
+    if (changed) this.#notify(projectId, scope);
+    return changed;
   }
 
   /** Records the last measured size (never moves `updated_at` backwards, changes nothing else). False when there is no live row. */
@@ -308,12 +336,14 @@ export class ProjectAppDatabaseStore {
   setQuota(projectId: string, scope: AppDatabaseScope, quotaBytes: number): AppDatabaseRow | undefined {
     assertScope(scope);
     assertBytes(quotaBytes, "quotaBytes", 1024 * 1024);
-    return this.#db
+    const row = this.#db
       .update(projectAppDatabases)
       .set({ quotaBytes, updatedAt: this.#stamp() })
       .where(and(eq(projectAppDatabases.projectId, projectId), eq(projectAppDatabases.scope, scope), isNull(projectAppDatabases.deletedAt)))
-      .returning()
-      .get();
+        .returning()
+        .get();
+    if (row !== undefined) this.#notify(projectId, scope);
+    return row;
   }
 
   /** What the live rows add up to: how many, their quotas (the number a new database must fit under) and the sizes last measured. */

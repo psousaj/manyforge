@@ -214,7 +214,7 @@ describe("RuntimeInstanceStore", () => {
     storage.close();
   });
 
-  test("lostPreviews excludes failed replacements while explicit managed retries can find them separately", () => {
+  test("lostPreviews excludes failed replacements; durable preview intents own recovery", () => {
     const { storage, instances, previews } = open();
     const preview = previews.create({ projectId: P1, digest: D1, ttlMs: 60_000, slug: "failed-replacement" });
     if (!preview.ok) throw new Error("preview not created");
@@ -229,7 +229,6 @@ describe("RuntimeInstanceStore", () => {
     instances.setStatus("rin_2", "failed", { reason: "workload_exited", event: "failed" });
 
     expect(instances.lostPreviews()).toEqual([]);
-    expect(instances.failedPreviewReplacements().map((record) => record.id)).toEqual(["rin_2"]);
     storage.close();
   });
 });

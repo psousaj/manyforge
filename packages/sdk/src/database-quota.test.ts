@@ -39,7 +39,7 @@ test("SDK returns the 202 rotation view with top-level state, per-scope converge
 
   // The credential rotation completes but the workload does not adopt it: the API answers 202 and the SDK
   // must keep the top-level `state: "converging"`, not turn it into an error or drop it.
-  env.hosting!.supervisor.recycleProduction = async () => ({ ok: false, reason: "closed" });
+  env.hosting!.supervisor.converge = async () => ({ converged: false });
   const rotated = await client.rotateDatabasePassword(project.id, "production");
   expect(rotated.state).toBe("converging");
   expect(rotated.production).toMatchObject({ state: "ready", convergence: "not_running", measurementStale: true });

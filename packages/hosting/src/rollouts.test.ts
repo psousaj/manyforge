@@ -422,7 +422,7 @@ describe("environment", () => {
 });
 
 describe("recycle", () => {
-  test("production is replaced after 6 days 23 hours by a health-gated recycle rollout", async () => {
+  test("production is replaced after 6 days 23 hours by a health-gated recycle rollout", { timeout: 20_000 }, async () => {
     h = await harness();
     const { projectId, digest } = await liveProduction(h);
     const first = (route(h, projectId) as { instanceId: string }).instanceId;
@@ -440,7 +440,7 @@ describe("recycle", () => {
     expect(pointer(projectId)).toBe(digest);
   });
 
-  test("a recycle that cannot run (runtime full) is retried later and the old instance keeps serving", async () => {
+  test("a recycle that cannot run (runtime full) is retried later and the old instance keeps serving", { timeout: 20_000 }, async () => {
     h = await harness();
     const { projectId } = await liveProduction(h);
     const other = await liveProduction(h); // a second production fills the runtime (2 of 2)

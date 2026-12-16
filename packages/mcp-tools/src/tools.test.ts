@@ -170,7 +170,7 @@ describe("app databases", () => {
 
     // The rotation succeeds but production does not adopt the new credential: the API answers 202, and the
     // tool must pass `state: "converging"` through so the agent polls instead of rotating again.
-    env.hosting!.supervisor.recycleProduction = async () => ({ ok: false, reason: "closed" });
+    env.hosting!.supervisor.converge = async () => ({ converged: false });
     const rotated = await use("rotate_database_password", { project_id: project.id, scope: "production" });
     expect(rotated.isError).toBeUndefined();
     expect(rotated.structuredContent.state).toBe("converging");

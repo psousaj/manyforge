@@ -14,7 +14,7 @@ const HASH_3 = "3".repeat(64);
 function fixture() {
   const sqlite = new Database(":memory:", { strict: true });
   sqlite.exec("PRAGMA foreign_keys = ON");
-  migrate(sqlite, MIGRATIONS.slice(0, -1));
+  migrate(sqlite, MIGRATIONS.slice(0, -2));
   sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${PROJECT}', 'x')`);
   return sqlite;
 }
@@ -33,13 +33,17 @@ function instance(sqlite: Database, id: string, generation: number, hash: string
 
 describe("migration 0025_preview_runtime_intents", () => {
   test("is appended after 0024 and creates durable generation-scoped intents", () => {
-    expect(MIGRATIONS.at(-2)?.id).toBe("0024_app_database_suspension_lifecycle");
-    expect(MIGRATIONS.at(-1)?.id).toBe("0025_preview_runtime_intents");
+    expect(MIGRATIONS.at(-3)?.id).toBe("0024_app_database_suspension_lifecycle");
+    expect(MIGRATIONS.at(-2)?.id).toBe("0025_preview_runtime_intents");
+    expect(MIGRATIONS.at(-1)?.id).toBe("0026_remove_managed_preview_retries");
     const sqlite = fixture();
     migrate(sqlite);
     expect(sqlite.query<{ name: string }, []>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='preview_runtime_intents'",
     ).all()).toEqual([{ name: "preview_runtime_intents" }]);
+    expect(sqlite.query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='managed_preview_retries'",
+    ).all()).toEqual([]);
     sqlite.close();
   });
 
@@ -59,7 +63,7 @@ describe("migration 0025_preview_runtime_intents", () => {
       (preview_id_hash, preview_generation_id, project_id, digest, expires_at, updated_at)
       VALUES (?, 3, ?, ?, 60_000, 4)`).run(HASH_3, PROJECT, DIGEST);
 
-    migrate(sqlite);
+    migrate(sqlite, MIGRATIONS.slice(0, -1));
 
     expect(sqlite.query("SELECT preview_generation_id, instance_deadline FROM preview_runtime_intents ORDER BY preview_generation_id").all())
       .toEqual([
@@ -68,6 +72,13 @@ describe("migration 0025_preview_runtime_intents", () => {
       ]);
     expect(sqlite.query("SELECT preview_id_hash FROM managed_preview_retries ORDER BY preview_id_hash").all())
       .toEqual([{ preview_id_hash: HASH }]);
+    migrate(sqlite);
+    expect(sqlite.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name='managed_preview_retries'").all()).toEqual([]);
+    expect(sqlite.query("SELECT preview_generation_id, instance_deadline FROM preview_runtime_intents ORDER BY preview_generation_id").all())
+      .toEqual([
+        { preview_generation_id: 1, instance_deadline: 30_000 },
+        { preview_generation_id: 2, instance_deadline: 25_000 },
+      ]);
     sqlite.close();
   });
 });

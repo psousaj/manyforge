@@ -738,6 +738,9 @@ function startAppDatabase(
         privateAddresses: Object.freeze([appDatabase.address]),
       };
     },
+    subscribe(listener) {
+      return store.onChange(() => listener());
+    },
   };
   return {
     admin: {

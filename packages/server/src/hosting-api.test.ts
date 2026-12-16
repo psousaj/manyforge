@@ -141,20 +141,25 @@ describe("previews of dynamic artifacts", () => {
     expect((await api(e.server, `/v1/projects/${id}/previews/${preview.previewId}`, token)).json.instance).toEqual({ state: "static" });
   });
 
-  test("a preview that cannot start is refused and not created: env_incomplete names what is missing", async () => {
+  test("a preview is accepted asynchronously even when required environment values are missing", async () => {
     const e = await start();
     const { id, token } = await createProject(e);
     const needs = { ...DESCRIPTOR, env: { required: ["DATABASE_URL"], optional: [] } };
     const digest = await uploadSite(e, id, token, site("v1", needs));
-    const refused = await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 });
-    expect([refused.status, refused.json.error.code, refused.json.error.details]).toEqual([409, "env_incomplete", { missing: ["DATABASE_URL"], scope: "preview" }]);
-    expect(previewCount(e)).toBe(0);
+    const accepted = await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 });
+    expect([accepted.status, accepted.json.instance]).toEqual([201, { state: "starting" }]);
+    expect(previewCount(e)).toBe(1);
     expect(e.hosting.world.sandboxes.size).toBe(0);
     // production values do not count for a preview
     await rest(e, token, "PATCH", `/v1/projects/${id}/env`, { scope: "production", set: { DATABASE_URL: "test-value-1" } });
-    expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).json.error.code).toBe("env_incomplete");
+    expect(e.hosting.world.sandboxes.size).toBe(0);
     await rest(e, token, "PATCH", `/v1/projects/${id}/env`, { scope: "preview", set: { DATABASE_URL: "test-value-2" } });
-    expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).status).toBe(201);
+    const readyPreview = await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 });
+    expect(readyPreview.status).toBe(201);
+    await waitFor(e, async () => {
+      const status = await previewState(e, id, token, readyPreview.json.previewId);
+      return status === "ready" ? true : undefined;
+    });
   });
 
   for (const failure of ["returned failure", "thrown failure"] as const) {

@@ -43,8 +43,116 @@ describe("reconciliation after a restart", () => {
     expect(h.world.serveCalls).toHaveLength(previous + 1);
   });
 
-  // Step 4: capacity watcher / quota transitions are intentionally outside the current 3a/3b acceptance scope.
-  test.skip("late insufficient capacity blocks managed recovery but permits unrelated workload recovery", async () => {
+  test("recovers an accepted preview intent even when its first instance never became ready", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "first-attempt");
+    const preview = h.approve(projectId, digest, 3 * 24 * 60 * 60 * 1000);
+    const resolved = h.previews.resolve(preview.previewId)!;
+    const hash = hashPreviewId(preview.previewId);
+    const originalDeadline = h.clock.now() + 24 * 60 * 60 * 1000;
+    expect(h.previewIntents.acceptPreviewIntent({
+      previewGenerationId: resolved.generationId,
+      previewIdHash: hash,
+      projectId,
+      digest,
+      instanceDeadline: originalDeadline,
+    })).toBe(true);
+    h.instances.create({
+      id: "rin_accepted_not_ready",
+      projectId,
+      kind: "preview",
+      digest,
+      previewIdHash: hash,
+      previewGenerationId: resolved.generationId,
+      envRevision: 0,
+      expiresAt: originalDeadline,
+    });
+    expect(h.previewIntents.previewIntents(projectId)).toHaveLength(1);
+    expect(h.instances.lostPreviews()).toHaveLength(0);
+    await h.clock.advance(60 * 60 * 1000);
+    await crash();
+    const supervisor = h.restart();
+
+    const report = await h.clock.until(supervisor.reconcile());
+
+    expect(h.world.serveCalls.at(-1)?.request.argv[2]).toContain("server/entry.mjs");
+    expect(report.previewsRecreated).toContain(hash);
+    expect(supervisor.stateOf({ kind: "preview", previewId: preview.previewId })).toBe("ready");
+    expect(supervisor.status().instances.filter((instance) => instance.kind === "preview")[0]?.expiresAt)
+      .toBe(originalDeadline);
+  });
+
+  test("a generation deleted during credential readiness wait is isolated from another preview recovery", async () => {
+    let platform: "pending" | "ready" = "pending";
+    const managed = {
+      hasIntent: () => true,
+      readiness: () => platform,
+      forScope: () => ({ values: { DATABASE_URL: "postgres://managed" }, version: 1, extraSecrets: {}, privateAddresses: [] }),
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "two-previews", { env: { required: ["DATABASE_URL"] } });
+    const removed = h.approve(projectId, digest);
+    const kept = h.approve(projectId, digest);
+    for (const preview of [removed, kept]) {
+      expect(await h.supervisor.previewCreated({ previewId: preview.previewId, projectId, digest, expiresAt: preview.expiresAt }))
+        .toMatchObject({ ok: true, state: "starting" });
+    }
+    await h.clock.settle();
+    expect(h.world.created).toHaveLength(0);
+
+    let finish!: (state: "ready") => void;
+    const ready = new Promise<"ready">((resolve) => (finish = resolve));
+    const reconciling = h.supervisor.reconcile({ managedCredentialsReady: ready });
+    await h.clock.settle();
+    const removedGeneration = h.previews.resolve(removed.previewId)!.generationId;
+    await h.supervisor.previewDeleted(removed.previewId, removedGeneration);
+    h.previews.delete(removed.previewId);
+    platform = "ready";
+    finish("ready");
+
+    const report = await h.clock.until(reconciling);
+    await h.clock.until(h.supervisor.idle());
+
+    expect(report.previewsRecreated).toEqual([hashPreviewId(kept.previewId)]);
+    expect(h.supervisor.stateOf({ kind: "preview", previewId: removed.previewId })).toBe("unknown");
+    expect(h.supervisor.stateOf({ kind: "preview", previewId: kept.previewId })).toBe("ready");
+  });
+
+  test("a kick during an in-flight production pass re-runs the pass from the current pointer", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const first = await h.dynamicArtifact(projectId, "pump-first");
+    const second = await h.dynamicArtifact(projectId, "pump-second");
+    h.approve(projectId, first);
+    h.approve(projectId, second);
+    expect(h.releases.publish({ projectId, digest: first, expectedCurrentDigest: null })).toMatchObject({ ok: true });
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let firstCreate = true;
+    h.world.beforeCreate = async () => {
+      if (!firstCreate) return;
+      firstCreate = false;
+      enter();
+      await held;
+    };
+
+    h.supervisor.kick(projectId);
+    await entered;
+    expect(h.releases.publish({ projectId, digest: second, expectedCurrentDigest: first })).toMatchObject({ ok: true });
+    h.supervisor.kick(projectId);
+    release();
+    await h.clock.until(h.supervisor.idle());
+
+    expect(h.releases.current(projectId)?.digest).toBe(second);
+    expect(h.supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: second });
+    expect(h.instances.list(projectId, { kind: "production", limit: 1 })[0]?.digest).toBe(second);
+  });
+
+  test("late insufficient capacity blocks managed recovery but permits unrelated workload recovery", async () => {
     const projectsWithIntent = new Set<string>();
     const managed = {
       hasIntent: (projectId: string) => projectsWithIntent.has(projectId),
@@ -77,7 +185,7 @@ describe("reconciliation after a restart", () => {
     expect(report.productionRecreated).toEqual([staticProject]);
   });
 
-  test.skip("late insufficient capacity pauses lost previews without dropping their durable retry", async () => {
+  test("late insufficient capacity pauses lost previews without dropping their credential-waiting intent", async () => {
     const managed = {
       hasIntent: () => true,
       forScope: () => ({ values: { DATABASE_URL: "postgres://previously-ready" }, version: 4, extraSecrets: {}, privateAddresses: [] }),
@@ -95,8 +203,8 @@ describe("reconciliation after a restart", () => {
 
     expect(h.world.created).toHaveLength(createdBeforeRecovery);
     expect(report.previewsPaused).toContain(hash);
-    expect(h.instances.managedPreviewRetries(projectId)).toMatchObject([
-      { previewIdHash: hash, projectId, digest, expiresAt: preview.expiresAt },
+    expect(h.previewIntents.previewIntents(projectId)).toMatchObject([
+      { previewIdHash: hash, projectId, digest, instanceDeadline: preview.expiresAt },
     ]);
   });
 
@@ -173,7 +281,8 @@ describe("reconciliation after a restart", () => {
     await h.clock.until(reconciling);
 
     expect(h.releases.current(projectId)?.digest).toBe(second);
-    expect(h.world.serveCalls).toHaveLength(servedAfterPublish);
+    expect(h.world.serveCalls).toHaveLength(servedAfterPublish + 1);
+    expect(h.instances.list(projectId, { kind: "production", limit: 1 })[0]?.digest).toBe(second);
     expect((await h.clock.until(supervisor.publish({ projectId, digest: second, expectedCurrentDigest: second }))).ok).toBe(true);
     expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: second });
   });
@@ -402,7 +511,8 @@ describe("reconciliation after a restart", () => {
     const supervisor = h.restart();
     await h.clock.until(supervisor.reconcile());
     const again = await h.clock.until(supervisor.reconcile());
-    expect(again.instancesLost).toBe(1); // the instance of the first reconcile is lost and recreated again
+    expect(again.instancesLost).toBe(0);
+    expect(again.productionRecreated).toEqual([]);
     expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true });
     expect(h.world.sandboxes.size).toBe(1);
   });

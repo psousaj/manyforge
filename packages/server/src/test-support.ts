@@ -28,6 +28,7 @@ import { createSecretBox, type SecretBox } from "@manyforge/secrets";
 import {
   ArtifactRuntimeStore,
   ENV_HKDF_INFO,
+  PreviewIntentStore,
   PreviewStore,
   ProjectAppDatabaseStore,
   ProjectAuthStore,
@@ -376,6 +377,7 @@ export function fakeHosting(parts: {
     rollouts,
     releases: new ReleaseStore(storage.db, { clock: parts.clock }),
     previews: new PreviewStore(storage.db, { clock: parts.clock }),
+    previewIntents: new PreviewIntentStore(storage.db, { clock: () => fake.now() }),
     env: new ProjectEnvStore(storage.db, parts.envBox, { clock: parts.clock }),
     projectRuntime,
     config: hostingConfig({ logDir: join(workDir, "runtime", "logs"), ...parts.options?.config }),
