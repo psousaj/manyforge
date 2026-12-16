@@ -35,6 +35,7 @@ type Fixture = {
   seen: Seen[];
   evilSeen: string[];
   calls: Array<{ kind: string; id: string }>;
+  previewGenerations: number[];
   leases: { taken: number; released: number };
   /** What the fake supervisor answers; default: a ready instance at the upstream. */
   route: (target: { kind: string }) => RouteLike | { ok: false; reason: string };
@@ -67,12 +68,14 @@ function setup(over: Partial<DynamicHostingOptions> = {}, layout: "nested" | "fl
   const evil = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (r) => (evilSeen.push(r.url), new Response("evil")) });
   servers.push(upstream, evil);
   const calls: Fixture["calls"] = [];
+  const previewGenerations: number[] = [];
   const leases = { taken: 0, released: 0 };
   const digest = { current: DIGEST };
   const self: Partial<Fixture> = {};
   const router = {
-    routeFor(target: { kind: string; projectId?: string; previewId?: string }) {
+    routeFor(target: { kind: string; projectId?: string; previewId?: string; previewGenerationId?: number }) {
       calls.push({ kind: target.kind, id: (target.projectId ?? target.previewId) as string });
+      if (target.previewGenerationId !== undefined) previewGenerations.push(target.previewGenerationId);
       const custom = self.route?.(target);
       if (custom !== undefined) return custom as RouteLike;
       leases.taken += 1;
@@ -88,13 +91,13 @@ function setup(over: Partial<DynamicHostingOptions> = {}, layout: "nested" | "fl
     baseDomain: layout === "flat" ? SITE_BASE : PREVIEW_BASE,
     layout,
     secret: SECRET,
-    previews: { resolve: (id: string) => (id === PREVIEW ? { projectId: PROJECT, digest: DIGEST, expiresAt: NOW + 3_600_000 } : undefined), verifyAccessCode: () => undefined },
+    previews: { resolve: (id: string) => (id === PREVIEW || id === "review-app" ? { generationId: 1, projectId: PROJECT, digest: DIGEST, expiresAt: NOW + 3_600_000, slug: id === "review-app" ? "review-app" : null } : undefined), verifyAccessCode: () => undefined },
     artifacts: { lookup: async () => undefined, open: async () => { throw new Error("static path must not be used"); } },
     dynamic,
     now: () => NOW,
     trustedProxies: new Set(["10.0.0.1"]),
   });
-  const result = Object.assign(self, { upstream, evil, seen, evilSeen, calls, leases, route: self.route ?? (() => undefined as never), digest, dynamic, site, preview, handler }) as Fixture;
+  const result = Object.assign(self, { upstream, evil, seen, evilSeen, calls, previewGenerations, leases, route: self.route ?? (() => undefined as never), digest, dynamic, site, preview, handler }) as Fixture;
   return result;
 }
 
@@ -111,9 +114,14 @@ const siteReq = (path = "/", init: RequestInit = {}, peerIp = "198.51.100.7") =>
 
 const cookieOf = () => `__Host-mf_preview=${createPreviewAccessToken({ secret: SECRET, previewId: PREVIEW, expiresAt: NOW + 600_000 }).replace(/^/, "")}`;
 
-async function previewCookie(): Promise<string> {
-  const token = createPreviewAccessToken({ secret: SECRET, previewId: PREVIEW, expiresAt: NOW + 600_000 });
-  const exchange = await fx.preview.fetch(new Request(`https://${PREVIEW_HOST}/?mf_token=${token}`));
+async function previewCookie(previewId = PREVIEW): Promise<string> {
+  const token = createPreviewAccessToken({
+    secret: SECRET,
+    previewId,
+    expiresAt: NOW + 600_000,
+    ...(previewId === PREVIEW ? {} : { binding: { generationId: 1, projectId: PROJECT, digest: DIGEST } }),
+  });
+  const exchange = await fx.preview.fetch(new Request(`https://${previewHostname(previewId, PREVIEW_BASE)}/?mf_token=${token}`));
   expect(exchange.status).toBe(303);
   return (exchange.headers.get("set-cookie") as string).split(";")[0] as string;
 }
@@ -141,6 +149,7 @@ describe("routing", () => {
     expect(await response.text()).toBe("preview app");
     expect(response.headers.get("x-robots-tag")).toBe("noindex");
     expect(fx.calls.at(-1)).toEqual({ kind: "preview", id: PREVIEW });
+    expect(fx.previewGenerations).toEqual([1]);
     expect(fx.leases.released).toBe(fx.leases.taken);
   });
 
@@ -289,7 +298,170 @@ describe("request headers", () => {
   });
 });
 
+describe("SSR identity (ADR 0014 B6)", () => {
+  const USER = { userId: "u1", email: "a@example.com", name: "Ada", emailVerified: true, sessionId: "s1", expiresAt: "2026-01-01T00:00:00.000Z" };
+  const encodedUser = Buffer.from(JSON.stringify(USER), "utf8").toString("base64url");
+  const resolver = (state: string) => async () => (state === "authenticated" ? { state: "authenticated" as const, user: USER } : { state: state as "anonymous" | "unavailable" | "disabled" });
+
+  test("an authenticated session adds the state and the base64url user", async () => {
+    fx = setup({ resolveSession: resolver("authenticated") as never });
+    fx.route = () => undefined as never;
+    await siteReq("/");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe("authenticated");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-user"]).toBe(encodedUser);
+  });
+
+  test("a slug preview host resolves SSR identity for that preview", async () => {
+    const slug = "review-app";
+    const calls: Array<{ projectId: string; surface: string }> = [];
+    fx = setup({ resolveSession: async (projectId: string, _cookie: string | null, surface: "site" | "preview") => {
+      calls.push({ projectId, surface });
+      return { state: "authenticated" as const, user: USER };
+    } });
+    fx.route = () => undefined as never;
+    const cookie = await previewCookie(slug);
+    const host = previewHostname(slug, PREVIEW_BASE);
+    const response = await fx.preview.fetch(new Request(`https://${host}/`, { headers: { cookie } }), { requestIP: () => ({ address: "198.51.100.8" }) });
+    expect(response.status).toBe(200);
+    expect(calls).toEqual([{ projectId: PROJECT, surface: "preview" }]);
+    expect(fx.calls.at(-1)).toEqual({ kind: "preview", id: slug });
+    expect(fx.seen.at(-1)?.headers["x-manyforge-auth-state"]).toBe("authenticated");
+    expect(fx.seen.at(-1)?.headers["x-manyforge-auth-user"]).toBe(encodedUser);
+  });
+
+  test("anonymous, unavailable and disabled sessions set only the state header", async () => {
+    for (const state of ["anonymous", "unavailable", "disabled"] as const) {
+      fx = setup({ resolveSession: resolver(state) as never });
+      fx.route = () => undefined as never;
+      await siteReq("/");
+      expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe(state);
+      expect(fx.seen[0]!.headers["x-manyforge-auth-user"]).toBeUndefined();
+    }
+  });
+
+  test("without a resolver (auth off) the app sees disabled", async () => {
+    await siteReq("/");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe("disabled");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-user"]).toBeUndefined();
+  });
+
+  test("the resolver receives the project id, the cookie header and the surface", async () => {
+    const calls: Array<{ projectId: string; cookie: string | null; surface: string }> = [];
+    fx = setup({
+      resolveSession: async (projectId: string, cookieHeader: string | null, surface: "site" | "preview") => {
+        calls.push({ projectId, cookie: cookieHeader, surface });
+        return { state: "anonymous" as const };
+      },
+    });
+    fx.route = () => undefined as never;
+    await siteReq("/", { headers: { cookie: "__Host-mf_auth.session_token=abc" } });
+    expect(calls).toEqual([{ projectId: PROJECT, cookie: "__Host-mf_auth.session_token=abc", surface: "site" }]);
+  });
+
+  test("the auth session cookies never reach the app; a client's x-manyforge-auth-state is stripped", async () => {
+    fx = setup({ resolveSession: resolver("authenticated") as never });
+    fx.route = () => undefined as never;
+    await siteReq("/", { headers: { cookie: "__Host-mf_auth.session_token=abc; app=1", "x-manyforge-auth-state": "spoofed", "x-manyforge-auth-user": "spoofed" } });
+    const cookie = fx.seen[0]!.headers.cookie!;
+    expect(cookie).not.toContain("__Host-mf_auth");
+    expect(cookie).toContain("app=1");
+    expect(fx.seen[0]!.headers["x-manyforge-auth-state"]).toBe("authenticated"); // the gateway's, not the client's
+  });
+});
+
 describe("response headers", () => {
+  test.each(["authenticated", "anonymous", "unavailable"] as const)(
+    "a %s site response cannot be shared-cached",
+    async (state) => {
+      fx = setup({
+        resolveSession: async () =>
+          state === "authenticated"
+            ? { state, user: { userId: "u1", email: "a@example.com", name: "Ada", emailVerified: true, sessionId: "s1", expiresAt: "2026-01-01T00:00:00.000Z" } }
+            : { state },
+      });
+      fx.route = () => undefined as never;
+      fx.handler.fn = () =>
+        new Response("personalized", {
+          headers: {
+            "cache-control": "public, max-age=90",
+            "cdn-cache-control": "public, max-age=120",
+            "cloudflare-cdn-cache-control": "public, max-age=120",
+            "surrogate-control": "max-age=120",
+          },
+        });
+
+      const response = await siteReq("/");
+
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      for (const name of ["cdn-cache-control", "cloudflare-cdn-cache-control", "surrogate-control"]) {
+        expect(response.headers.get(name)).toBeNull();
+      }
+    },
+  );
+
+  test("an authenticated slug preview is not shared-cacheable and remains noindex", async () => {
+    fx = setup({
+      resolveSession: async () => ({ state: "authenticated", user: { userId: "u1", email: "a@example.com", name: "Ada", emailVerified: true, sessionId: "s1", expiresAt: "2026-01-01T00:00:00.000Z" } }),
+    });
+    fx.route = () => undefined as never;
+    fx.handler.fn = () => new Response("personalized", { headers: { "cache-control": "public, max-age=90", "cdn-cache-control": "public, max-age=120" } });
+    const cookie = await previewCookie("review-app");
+    const response = await fx.preview.fetch(
+      new Request(`https://${previewHostname("review-app", PREVIEW_BASE)}/`, { headers: { cookie } }),
+      { requestIP: () => ({ address: "198.51.100.8" }) },
+    );
+
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("cdn-cache-control")).toBeNull();
+    expect(response.headers.get("x-robots-tag")).toBe("noindex");
+  });
+
+  test("an auth-enabled custom host response cannot be shared-cached", async () => {
+    fx = setup({
+      resolveSession: async () => ({ state: "unavailable" }),
+    });
+    fx.route = () => undefined as never;
+    fx.handler.fn = () =>
+      new Response("unpersonalized-or-personalized", {
+        headers: { "cache-control": "public, max-age=90", "cloudflare-cdn-cache-control": "public, max-age=120", "surrogate-control": "max-age=120" },
+      });
+    const gateway = createProductionGateway({
+      siteBaseDomain: SITE_BASE,
+      releases: { current: (id: string) => (id === PROJECT ? { projectId: id, digest: fx.digest.current, seq: 1, at: 1 } : undefined) },
+      artifacts: { lookup: async () => undefined, open: async () => { throw new Error("static path must not be used"); } },
+      dynamic: fx.dynamic,
+      resolveProject: (authority) => (authority === "www.cliente.com.br" ? PROJECT : undefined),
+    });
+
+    const response = await gateway.fetch(new Request("https://www.cliente.com.br/"));
+
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("cloudflare-cdn-cache-control")).toBeNull();
+    expect(response.headers.get("surrogate-control")).toBeNull();
+  });
+
+  test("auth disabled without a resolver preserves upstream cache headers", async () => {
+    fx.handler.fn = () =>
+      new Response("public", { headers: { "cache-control": "public, max-age=90", "cdn-cache-control": "public, max-age=120" } });
+
+    const response = await siteReq("/");
+
+    expect(response.headers.get("cache-control")).toBe("public, max-age=90");
+    expect(response.headers.get("cdn-cache-control")).toBe("public, max-age=120");
+  });
+
+  test("an explicitly disabled auth state preserves upstream cache headers", async () => {
+    fx = setup({ resolveSession: async () => ({ state: "disabled" }) });
+    fx.route = () => undefined as never;
+    fx.handler.fn = () =>
+      new Response("public", { headers: { "cache-control": "public, max-age=90", "cdn-cache-control": "public, max-age=120" } });
+
+    const response = await siteReq("/");
+
+    expect(response.headers.get("cache-control")).toBe("public, max-age=90");
+    expect(response.headers.get("cdn-cache-control")).toBe("public, max-age=120");
+  });
+
   test("hop-by-hop headers are dropped, redirects are passed and not followed, encodings are not decoded", async () => {
     const gz = gzipSync("compressed body");
     fx.handler.fn = (request) =>

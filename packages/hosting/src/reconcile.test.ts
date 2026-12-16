@@ -15,6 +15,36 @@ async function crash(keepVms = false) {
 }
 
 describe("reconciliation after a restart", () => {
+  test("credential-dependent recovery does not block unrelated hosting reconciliation", async () => {
+    h = await harness();
+    const credentialProject = h.project();
+    const unrelatedProject = h.project();
+    h.env.update(credentialProject, { scopes: ["production"], set: { DATABASE_URL: "postgres://db" }, unset: [] });
+    h.env.update(unrelatedProject, { scopes: ["production"], set: { TOKEN: "token" }, unset: [] });
+    for (const projectId of [credentialProject, unrelatedProject]) {
+      const digest = await h.dynamicArtifact(
+        projectId,
+        "v1",
+        projectId === credentialProject ? { env: { required: ["DATABASE_URL"] } } : { env: { required: ["TOKEN"] } },
+      );
+      h.approve(projectId, digest);
+      expect((await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).ok).toBe(true);
+    }
+    await crash();
+    const supervisor = h.restart();
+    const previousServeCalls = h.world.serveCalls.length;
+    let release!: () => void;
+    const credentials = new Promise<void>((resolve) => (release = resolve));
+
+    const reconciling = supervisor.reconcile({ managedCredentialsReady: credentials });
+    await h.clock.settle();
+
+    expect(h.world.serveCalls).toHaveLength(previousServeCalls + 1);
+    release();
+    await h.clock.until(reconciling);
+    expect(supervisor.status().instances.filter((instance) => instance.status === "ready")).toHaveLength(2);
+  });
+
   test("every unfinished instance is lost, production is recreated from SQLite with the env revision of its last completed rollout", async () => {
     h = await harness();
     const projectId = h.project();
@@ -121,6 +151,39 @@ describe("reconciliation after a restart", () => {
     // a paused preview can come back through restart_preview once there is room
     await supervisor.previewDeleted(newest.previewId);
     expect(await supervisor.restartPreview(middle.previewId)).toMatchObject({ ok: true, state: "starting" });
+  });
+
+  test("with one slot, production is recreated before a formerly-ready preview and the preview remains paused", async () => {
+    h = await harness({ config: { maxInstances: 2, maxMemoryMiB: 512 } });
+    const production = await liveProduction(h);
+    const preview = await startPreview(h, production.projectId, production.digest);
+    await crash();
+
+    const supervisor = h.restart({ maxInstances: 1, maxMemoryMiB: 256 });
+    const report = await h.clock.until(supervisor.reconcile());
+
+    expect(report.productionRecreated).toEqual([production.projectId]);
+    expect(report.previewsRecreated).toEqual([]);
+    expect(report.previewsPaused).toEqual([hashPreviewId(preview.previewId)]);
+    expect(supervisor.routeFor({ kind: "site", projectId: production.projectId })).toMatchObject({ ok: true, liveDigest: production.digest });
+    expect(supervisor.routeFor({ kind: "preview", previewId: preview.previewId })).toEqual({ ok: false, reason: "paused" });
+    expect(supervisor.status().capacity.used).toBe(1);
+  });
+
+  test("a user-managed DATABASE_URL does not wait for the disabled managed database service", async () => {
+    h = await harness();
+    const projectId = h.project();
+    h.env.update(projectId, { scopes: ["production"], set: { DATABASE_URL: "postgres://tenant-managed" }, unset: [] });
+    const digest = await h.dynamicArtifact(projectId, "user-db", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    expect((await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).ok).toBe(true);
+    await crash();
+
+    const supervisor = h.restart();
+    const report = await h.clock.until(supervisor.reconcile());
+
+    expect(report.productionRecreated).toEqual([projectId]);
+    expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toBe("postgres://tenant-managed");
   });
 
   test("a preview that expired or was deleted while the controller was down is not recreated", async () => {

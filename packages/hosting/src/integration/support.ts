@@ -31,6 +31,7 @@ export class Controller {
   readonly events: Array<Record<string, unknown>> = [];
   readonly stderr: string[] = [];
   readonly #pending = new Map<number, (message: { ok: boolean; result?: unknown; error?: string; ms: number }) => void>();
+  readonly #eventWaiters = new Set<(event: Record<string, unknown>) => void>();
   #seq = 0;
   proxyPort = 0;
   gatewayPort = 0;
@@ -54,10 +55,45 @@ export class Controller {
       const decoder = new TextDecoder();
       for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) controller.stderr.push(decoder.decode(chunk));
     })();
-    const ready = await until(`${label} controller ready`, () => controller.events.find((e) => e.event === "ready"), 180_000, 100);
-    controller.proxyPort = ready.proxyPort as number;
-    controller.gatewayPort = (ready.gatewayPort as number | undefined) ?? 0;
-    return controller;
+    try {
+      const ready = await controller.waitForEvent("ready", `${label} controller ready`, 180_000);
+      controller.proxyPort = ready.proxyPort as number;
+      controller.gatewayPort = (ready.gatewayPort as number | undefined) ?? 0;
+      return controller;
+    } catch (error) {
+      proc.kill("SIGKILL");
+      await proc.exited;
+      throw error;
+    }
+  }
+
+  waitForEvent(eventName: string, what: string, timeoutMs: number): Promise<Record<string, unknown>> {
+    return this.waitForMatch((event) => event.event === eventName, what, timeoutMs);
+  }
+
+  /** Resolves on the first emitted event (past or future) matching `matches`; bounded by `timeoutMs`. */
+  waitForMatch(matches: (event: Record<string, unknown>) => boolean, what: string, timeoutMs: number): Promise<Record<string, unknown>> {
+    const existing = this.events.find(matches);
+    if (existing !== undefined) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (error: Error | undefined, event?: Record<string, unknown>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#eventWaiters.delete(onEvent);
+        if (error !== undefined) reject(error);
+        else resolve(event as Record<string, unknown>);
+      };
+      const onEvent = (event: Record<string, unknown>) => {
+        if (matches(event)) finish(undefined, event);
+      };
+      const timer = setTimeout(() => finish(new Error(`timed out waiting for ${what}`)), timeoutMs);
+      this.#eventWaiters.add(onEvent);
+      void this.proc.exited.then((code) => {
+        if (!settled) finish(new Error(`${what}: controller exited with ${code}`));
+      });
+    });
   }
 
   async #pump(stream: ReadableStream<Uint8Array>): Promise<void> {
@@ -77,7 +113,10 @@ export class Controller {
           continue;
         }
         if (typeof message.id === "number") this.#pending.get(message.id)?.(message as never);
-        else this.events.push(message);
+        else {
+          this.events.push(message);
+          for (const waiter of this.#eventWaiters) waiter(message);
+        }
       }
     }
   }
@@ -111,8 +150,12 @@ export class Controller {
     } catch {
       // already gone
     }
-    await Promise.race([this.proc.exited, sleep(10_000)]);
-    if (this.proc.exitCode === null) this.proc.kill("SIGKILL");
+    const killDeadline = setTimeout(() => this.proc.kill("SIGKILL"), 10_000);
+    try {
+      await this.proc.exited;
+    } finally {
+      clearTimeout(killDeadline);
+    }
   }
 }
 

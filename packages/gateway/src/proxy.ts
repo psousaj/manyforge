@@ -57,6 +57,23 @@ export type DynamicRouter = {
 
 export type DynamicRuntimes = { get(projectId: string, digest: string): unknown };
 
+/** The signed-in user of one session, as the SSR app receives it (ADR 0014 B6). Fixed fields, no token. */
+export type SessionUserView = {
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string;
+  readonly emailVerified: boolean;
+  readonly sessionId: string;
+  readonly expiresAt: string;
+};
+
+export type SessionState = "authenticated" | "anonymous" | "unavailable" | "disabled";
+
+/** What `resolveSession` answers: the user (only when `authenticated`), else a fixed state. */
+export type SessionLookup =
+  | { readonly state: "authenticated"; readonly user: SessionUserView }
+  | { readonly state: Exclude<SessionState, "authenticated"> };
+
 export type DynamicHostingOptions = {
   readonly router: DynamicRouter;
   /** `artifact_runtimes`: a row means the digest is a dynamic artifact. */
@@ -69,6 +86,11 @@ export type DynamicHostingOptions = {
   readonly maxInflightPerInstance?: number;
   readonly maxInflightTotal?: number;
   readonly maxInflightPerClient?: number;
+  /**
+   * Resolves the signed-in user of a request for an SSR app (ADR 0014 B6). Absent: auth is off, and the app gets
+   * `x-manyforge-auth-state: disabled`. The result never contains a session token.
+   */
+  readonly resolveSession?: (projectId: string, cookieHeader: string | null, surface: "site" | "preview", clientIp: string | undefined) => Promise<SessionLookup>;
   /** For tests: the HTTP agent that dials the instance. */
   readonly agent?: Agent;
 };
@@ -81,6 +103,8 @@ export type ProxyInput = {
   readonly projectId: string;
   /** Preview id (preview surface only). */
   readonly previewId?: string;
+  /** Immutable row generation authorized by the preview gateway for this request. */
+  readonly previewGenerationId?: number;
   /** The digest the gateway means to serve: the pointer read on this request, or the preview's digest. */
   readonly expectedDigest: string;
   readonly layout: HostLayout;
@@ -125,13 +149,20 @@ function namedInConnection(value: string | null | undefined): Set<string> {
   return names;
 }
 
-/** `Cookie` without the gateway's own preview access cookie. */
-export function cookieWithoutPreviewCookie(header: string | null): string | undefined {
+/**
+ * `Cookie` without the gateway's own credentials: the preview access cookie and the ManyForge Auth session cookies
+ * (`__Host-mf_auth.*`). An SSR app must never receive the visitor's session token, or the preview's access cookie.
+ */
+export function cookieWithoutGatewayCookies(header: string | null): string | undefined {
   if (header === null) return undefined;
   const kept = header
     .split(";")
     .map((part) => part.trim())
-    .filter((part) => part !== "" && part.slice(0, Math.max(part.indexOf("="), 0)).trim() !== PREVIEW_COOKIE_NAME);
+    .filter((part) => {
+      if (part === "") return false;
+      const name = part.slice(0, Math.max(part.indexOf("="), 0)).trim();
+      return name !== PREVIEW_COOKIE_NAME && !name.startsWith(AUTH_COOKIE_NAME_PREFIX) && !name.startsWith(LEGACY_AUTH_COOKIE_NAME_PREFIX);
+    });
   return kept.length === 0 ? undefined : kept.join("; ");
 }
 
@@ -152,7 +183,7 @@ export function buildUpstreamHeaders(request: Request, authority: string, client
   out["x-forwarded-host"] = authority;
   out["x-forwarded-proto"] = "https";
   if (clientIp !== undefined) out["x-forwarded-for"] = clientIp;
-  const cookie = cookieWithoutPreviewCookie(request.headers.get("cookie"));
+  const cookie = cookieWithoutGatewayCookies(request.headers.get("cookie"));
   if (cookie !== undefined) out.cookie = cookie;
   return out;
 }
@@ -234,6 +265,21 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
     return true;
   }
 
+  const base64url = (text: string) => Buffer.from(text, "utf8").toString("base64url");
+
+  /** The `x-manyforge-auth-*` headers the instance receives (ADR 0014 B6): the state, and the user only when signed in. */
+  async function resolveAuthHeaders(input: ProxyInput, clientIp: string | undefined): Promise<Record<string, string>> {
+    if (options.resolveSession === undefined) return { "x-manyforge-auth-state": "disabled" };
+    const resolution = await options.resolveSession(input.projectId, input.request.headers.get("cookie"), input.surface, clientIp);
+    if (resolution.state === "authenticated") {
+      return {
+        "x-manyforge-auth-state": "authenticated",
+        "x-manyforge-auth-user": base64url(JSON.stringify(resolution.user)),
+      };
+    }
+    return { "x-manyforge-auth-state": resolution.state };
+  }
+
   async function handle(input: ProxyInput): Promise<Response> {
     const { request, target, surface } = input;
     const preview = surface === "preview";
@@ -260,7 +306,13 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
 
     const clientIp = selectClientIp(input.peer?.requestIP(request)?.address, request.headers.get("x-forwarded-for"), input.trustedProxies);
     const route = router.routeFor(
-      surface === "site" ? { kind: "site", projectId: input.projectId } : { kind: "preview", previewId: input.previewId as string },
+      surface === "site"
+        ? { kind: "site", projectId: input.projectId }
+        : {
+            kind: "preview",
+            previewId: input.previewId as string,
+            ...(input.previewGenerationId === undefined ? {} : { previewGenerationId: input.previewGenerationId }),
+          },
     );
     if (!route.ok) return unavailable(route.reason, surface);
     const clientKey = `${route.instanceId}/${clientIp ?? "unknown"}`;
@@ -305,7 +357,9 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
       } catch {
         // not a Bun server (tests)
       }
-      const headers = buildUpstreamHeaders(request, target.authority, clientIp);
+      const authHeaders = await resolveAuthHeaders(input, clientIp);
+      const protectCache = authHeaders["x-manyforge-auth-state"] !== "disabled";
+      const headers = { ...buildUpstreamHeaders(request, target.authority, clientIp), ...authHeaders };
       const hasBody = request.body !== null && request.method !== "GET" && request.method !== "HEAD";
       // A length goes upstream only when the pump counts exactly that many bytes; without a declared one the body is chunked.
       // Nothing is declared for a request without a body.
@@ -320,6 +374,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
         hasBody,
         ...(declaredLength !== undefined ? { declaredLength } : {}),
         surface,
+        protectCache,
         layout: input.layout,
         customHost: input.customHost === true,
         release,
@@ -340,6 +395,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
     /** The `Content-Length` sent upstream; the pump refuses a body that is not exactly this long. */
     readonly declaredLength?: number;
     readonly surface: "site" | "preview";
+    readonly protectCache: boolean;
     readonly layout: HostLayout;
     readonly customHost: boolean;
     readonly release: () => void;
@@ -476,7 +532,11 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
 }
 
 /** The client-facing response: filtered headers and a body stream whose end releases the lease exactly once. */
-function buildResponse(res: IncomingMessage, f: { readonly method: string; readonly surface: "site" | "preview"; readonly layout: HostLayout; readonly customHost: boolean }, done: () => void): Response | undefined {
+function buildResponse(
+  res: IncomingMessage,
+  f: { readonly method: string; readonly surface: "site" | "preview"; readonly protectCache: boolean; readonly layout: HostLayout; readonly customHost: boolean },
+  done: () => void,
+): Response | undefined {
   const status = res.statusCode ?? 502;
   if (status < 200 || status > 599) return undefined;
   const connection = namedInConnection(typeof res.headers.connection === "string" ? res.headers.connection : undefined);
@@ -487,6 +547,7 @@ function buildResponse(res: IncomingMessage, f: { readonly method: string; reado
       const value = res.rawHeaders[i + 1] as string;
       const lower = name.toLowerCase();
       if (HOP_BY_HOP.has(lower) || connection.has(lower)) continue;
+      if (f.protectCache && ["cdn-cache-control", "cloudflare-cdn-cache-control", "surrogate-control"].includes(lower)) continue;
       // Headers a proxy in front of us (nginx, NPM) acts on: they must never be the tenant's to set.
       if (lower.startsWith("x-accel-") || lower === "x-sendfile" || lower === "x-lighttpd-send-file") continue;
       if (lower === "set-cookie") {
@@ -499,6 +560,7 @@ function buildResponse(res: IncomingMessage, f: { readonly method: string; reado
   } catch {
     return undefined; // a header the Headers class refuses: treat as a bad gateway rather than guess
   }
+  if (f.protectCache) headers.set("Cache-Control", "private, no-store");
   if (f.surface === "preview") headers.set("X-Robots-Tag", "noindex");
   const noBody = f.method === "HEAD" || status === 204 || status === 205 || status === 304;
   if (noBody) {

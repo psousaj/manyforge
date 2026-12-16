@@ -82,7 +82,8 @@ describe("the deploy loop of a dynamic app over MCP", () => {
       e.hosting.world.emit(sandboxId, "stdout", `starting with CANARY=${request?.env?.CANARY}\n`);
     };
 
-    const preview = ok(await tool("create_preview", { project_id: projectId, digest }));
+    const preview = ok(await tool("create_preview", { project_id: projectId, digest, slug: "appdb-preview" }));
+    expect(preview.previewId).toBe("appdb-preview");
     expect(preview.instance).toEqual({ state: "starting" });
     const status = await waitFor(e, async () => {
       const view = ok(await tool("get_runtime_status", { project_id: projectId }));

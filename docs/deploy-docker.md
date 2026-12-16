@@ -48,13 +48,17 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_S3_REGION` | no | no (`auto`) | `auto` for R2. |
 | `MANYFORGE_S3_ACCESS_KEY_ID`, `MANYFORGE_S3_SECRET_ACCESS_KEY` | **you set** with `s3` | no | The R2 API token's key pair. **Mark both "Literal" in Coolify.** |
 | `MANYFORGE_BLOB_CACHE_BYTES` | no | no (1 GiB) | Upper bound of the local verified blob cache, in bytes; at least 67108864 (64 MiB). |
+| `MF_PG_ADMIN_PASSWORD` | no, **turns the platform PostgreSQL on** | no | The password of `mf_admin`, the platform PostgreSQL's one login. 24 to 128 characters of `A-Za-z0-9._~-`; generate with `openssl rand -hex 24`. Empty: PostgreSQL stays off and ManyForge Auth is off (the static and dynamic modes start as before). **Not** a `MANYFORGE_` name on purpose: Coolify hands every variable to every service, and the server rejects unknown `MANYFORGE_*` names. Mark it "Literal". See [Platform PostgreSQL](#platform-postgresql-the-database-gate-and-manyforge-auth). |
+| `MANYFORGE_AUTH_KEY` | **you set** with `MF_PG_ADMIN_PASSWORD` | no | Hex, at least 32 bytes (`openssl rand -hex 32`). The master key of ManyForge Auth's own secrets (each project's auth secret, providers' client secrets). The app databases' passwords are sealed with `MANYFORGE_SECRETS_KEY` instead. **Mark it "Literal" and back it up with the other keys.** |
+| `MANYFORGE_AUTH_DATABASE_URL` | built by Compose | built from `MF_PG_ADMIN_PASSWORD` | `postgres://mf_admin:<password>@%2Frun%2Fmanyforge-pg/postgres`: the unix socket of the platform PostgreSQL, a local connection (no TLS, no `sslmode`). Do not set it yourself in Coolify; leave it empty. |
+| `MANYFORGE_APP_DATABASE_ADDRESS` | **you set** to turn app databases on | no (off) | The database gate's private IPv4 address as the tenant microVMs reach it: `10.250.47.2` with this repository's compose networks. Needs ManyForge Auth and `artifact-hosting`. Empty: no app databases. |
 | `MANYFORGE_DOMAIN_PROVIDER` | no | no (off) | `cloudflare` turns on customer-owned domains through Cloudflare for SaaS ([setup](#custom-domains-cloudflare-for-saas)). Unset: the domain routes answer `503 domains_unavailable`. (`caddy` is for the built-in Caddy setup and needs `MANYFORGE_TLS_*`, which this deployment does not use.) |
 | `MANYFORGE_DOMAIN_CNAME_TARGET` | **you set** with a provider | no | What customers' CNAME points to, under the site base domain, e.g. `sites.pinheirodev.com.br`. |
 | `MANYFORGE_CF_ZONE_ID` | **you set** with `cloudflare` | no | 32 lowercase hex characters, from the zone's Overview page. |
 | `MANYFORGE_CF_API_TOKEN` | **you set** with `cloudflare` | no | The API token of the setup below. **Mark it "Literal" in Coolify.** |
 | `MANYFORGE_CF_ZONE_NAME` | no | no | The zone's name (e.g. `pinheirodev.com.br`): refused as a customer domain. Recommended. |
 
-Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). Leave `MANYFORGE_AUTH_*`, `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment. The remote MCP variables are described in [MCP](mcp.md#remote-mcp-the-authorization-server) and [below](#remote-mcp-and-the-online-docs).
+Unknown `MANYFORGE_*` names are rejected at startup, and the process exits with the list of missing or invalid variable names (never their values). An **empty** value means unset for every optional variable. Leave `MANYFORGE_DATA_ENABLED` and `MANYFORGE_TLS_*` unset in this deployment; `MANYFORGE_AUTH_*` is set through `MF_PG_ADMIN_PASSWORD` and `MANYFORGE_AUTH_KEY` (see [Platform PostgreSQL](#platform-postgresql-the-database-gate-and-manyforge-auth)). The remote MCP variables are described in [MCP](mcp.md#remote-mcp-the-authorization-server) and [below](#remote-mcp-and-the-online-docs).
 
 ### `MANYFORGE_SECRETS_KEY` and its backup
 
@@ -165,6 +169,7 @@ Dynamic mode adds secrets to the list; losing one of them is not recoverable:
 3. **`MANYFORGE_PREVIEW_SECRET`**: changing it invalidates every preview link and cookie.
 4. **The operator password** (and the hash in `MANYFORGE_OPERATOR_PASSWORD_HASH`): the remote MCP login.
 5. **The R2 credentials** (`MANYFORGE_S3_*`) and the bucket itself when `MANYFORGE_BLOB_STORE=s3`; the bucket is the artifact backup.
+6. **The `manyforge-pg` volume and the original `MANYFORGE_AUTH_KEY`** when the platform PostgreSQL, ManyForge Auth or app databases are enabled: neither is in `/data`. Take them as part of the matching stopped set described in [Backup and restore](#backup-and-restore).
 
 ### Verified on the OVH host (block 7)
 
@@ -180,6 +185,29 @@ Dynamic mode adds secrets to the list; losing one of them is not recoverable:
 - **Host:** the watchdog's lowest `MemAvailable` was 1,820 MiB (floor 600) and its lowest free disk 4.81 GB (floor 3). Afterwards the containers, network, volume and images of the test are gone; the before and after snapshots differ only in memory, swap and home size.
 
 Not covered: the Compose file itself (the flags were passed to `docker run`), Coolify, two instances at once under the container's `mem_limit`, a multi-day run, and a rolling update by an actual platform.
+
+## Platform PostgreSQL, the database gate and ManyForge Auth
+
+[ADR 0014](adr/0014-app-databases.md). `docker-compose.coolify.yml` runs PostgreSQL, its tenant gate and a one-shot volume initializer next to `manyforge`, so ManyForge Auth and the per-project app databases have a PostgreSQL to use. The features are optional: **with `MF_PG_ADMIN_PASSWORD` empty the compose file builds an empty `MANYFORGE_AUTH_DATABASE_URL` (empty means unset), the `postgres` container starts and idles (healthy, no cluster, no restart loop), and the static and dynamic modes behave as before.** Compose availability still depends on the one-shot `postgres-volume-init` **even when authentication and tenant app databases are disabled**: both `manyforge` and `postgres` declare `depends_on: postgres-volume-init: condition: service_completed_successfully`, so `manyforge` does not start if the initializer cannot create or validate the empty `statfs-probe` subpath it mounts (for example an unreadable or non-empty probe, an unexpected PGDATA layout, an unexpected `MF_PG_INITIALIZE` value, or an image/build failure). That is a dependency on the volume layout, not on PostgreSQL being enabled. With PostgreSQL enabled, `manyforge` still waits only for the initializer to complete, **not for PostgreSQL to be healthy or reachable**: PostgreSQL can come up late or be down while `manyforge` has started and its own healthcheck passes (**PostgreSQL-late**). Its connection-capacity check retries in the background and auth requests answer `503` until PostgreSQL answers; app-database operations cannot work until it does either.
+
+| Service | Image | What it is |
+| --- | --- | --- |
+| `postgres` | locally built `manyforge-postgres:latest` (build context `deploy/postgres`; the official `postgres:17` image pinned by digest, the digest `bun run test:pg` uses) | PostgreSQL 17, uid 999, read-only root (`/tmp` tmpfs), no capabilities, `no-new-privileges`, 256 MiB. `PATH` and `PGDATA` are pinned by the image; the entrypoint starts with an explicit allowlist and hands the admin password to the start script over an inherited pipe, never in `env`'s argv, and drops it before the long-running server. Both image healthchecks use `env -i`. The cluster uses the builtin `C.UTF-8` locale. |
+| `postgres-volume-init` | Same pinned image, one-shot `/bin/sh` entrypoint | Validates or initializes the cluster before either consumer starts, then creates the stable 0755 `statfs-probe` child. `initdb` runs here before the probe exists, with a scrubbed environment and a password file (never argv); an unexpected data layout and a non-empty **or unreadable** probe fail closed before any chmod and without deleting data. PostgreSQL never removes the probe, and ManyForge mounts only this read-only subpath, not PGDATA. It is also the service whose build produces the shared `manyforge-postgres:latest` tag: deploy with `docker compose up -d --build` (the `postgres` service has no build and carries `pull_policy: never`, so it cannot fall back to a registry even without `--pull never`). |
+| `pg-gate` | `deploy/pg-gate`: HAProxy 3.0 (LTS) on Alpine, pinned by digest | The only address a tenant microVM reaches. TCP mode, `maxconn 16` to PostgreSQL with a 10 s queue, 48 accepted; no statistics page, no admin socket. 48 MiB, read-only root, no capabilities. |
+| `manyforge` | the root `Dockerfile` | Mounts the `manyforge-pg-socket` volume **read-only** at `/run/manyforge-pg` and connects as `mf_admin` over the unix socket. For the free-space `statfs` check it sees only the empty `statfs-probe` subpath of the PostgreSQL volume, not PGDATA; the smoke test asserts `PG_VERSION` is unavailable. It waits only for the one-shot volume initializer, never PostgreSQL health or availability. Compose 5.7.0 / Docker 29.9.3 support the volume `subpath` mount used here. |
+
+**Networks.** Two internal networks (no route out), with fixed addresses: `mf-tenantdb` `10.250.47.0/29` (gate `.2`, manyforge `.3`) and `mf-pg` `10.250.47.8/29` (gate `.10`, postgres `.11`). PostgreSQL listens only on `10.250.47.11` and its unix socket; nothing is published to the host. The subnets were checked against the OVH host's Docker networks (`10.0.1.0/24` to `10.0.8.0/24`, `172.18.0.0/16`) and do not overlap; check again on another host (`docker network inspect` is read-only). The addresses also appear in `deploy/postgres/postgresql.conf`, `deploy/postgres/pg_hba.conf` and `deploy/pg-gate/haproxy.cfg`; a unit test (`packages/server/src/deploy-files.test.ts`) fails if the four drift apart.
+
+**What `mf_admin` is.** `LOGIN NOSUPERUSER CREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS`, `CONNECT` on `postgres` only, `pg_signal_backend`, and `SET` on `temp_file_limit`. `PUBLIC` has no `CONNECT` or `TEMPORARY` on `postgres` and `template1`, and the `postgres` role's password is `NULL`: nobody can log in as a superuser over the network (local peer access from inside the container only: `docker exec <postgres> psql -h /run/manyforge-pg -U postgres`). The password is applied at **every** start, so changing `MF_PG_ADMIN_PASSWORD` and redeploying rotates it.
+
+**`pg_hba.conf`** (baked into the image, PostgreSQL 16+ regular expressions; a pattern is everything after its leading slash, with no closing slash): `mf_admin` over the socket into `postgres` and the `mfa_`, `mfd_` and `mfp_` databases; a project's `mfa_<h>_rt` into its own `mfa_<h>`; `mfp_<h>` and `mfp_<h>_pv` into the database of their own name (`sameuser`), **from the gate's address only**; everything else rejected. Tenant roles never log in from anywhere else.
+
+**Connection budget.** `max_connections = 110`, `superuser_reserved_connections = 3`: 107 ordinary connections for the 103 ManyForge's startup check requires (auth 85 + app databases 18: 16 through the gate and 2 of the provisioner). With ManyForge Data on the requirement is 184 and does not fit; keep Data off. The check runs at startup and, while PostgreSQL cannot be reached yet, **retries in the background until it answers** (a server that answers and is too small refuses to start, as before).
+
+**First start in Coolify.** Set `MF_PG_ADMIN_PASSWORD` and `MANYFORGE_AUTH_KEY` (both "Literal") and, for app databases, `MANYFORGE_APP_DATABASE_ADDRESS=10.250.47.2` (needs `artifact-hosting` mode and `MANYFORGE_SECRETS_KEY`). Redeploy. On a **fresh** `manyforge-pg` volume (a new installation, or one that always had the password empty) the one-shot initializer runs `initdb` once before the server starts; every later deploy only validates the existing cluster and recreates the probe. Fresh initialization is not a restore: if a backup was taken while platform PostgreSQL, ManyForge Auth or app databases were enabled, restoring only `/data` and leaving `manyforge-pg` empty creates an unrelated empty cluster while the restored `manyforge.db` still references roles and databases that are not there. Restore the matching stopped PostgreSQL volume archive taken at the same point, or treat that state as lost; see [Backup and restore](#backup-and-restore). **Back up `manyforge-pg`** as part of the matching stopped set; nothing here takes automatic backups (issue #17).
+
+**Checks.** `scripts/smoke-pg-gate.sh` brings up the one-shot initializer, `postgres` and `pg-gate` locally with the real networks and checks the whole matrix: the initializer builds the shared image without pulling, initializes once, re-runs through an unconditional `env -i` (an inherited marker cannot skip it), refuses a restored probe that is not empty without deleting it, also refuses an unreadable non-empty probe as uid 999 without changing its mode or contents, is idempotent on the live cluster and scrubs its environment; a restart keeps the cluster and the uid 65532 probe; the admin only over the socket, a tenant only in its own database and only through the gate, no direct path to PostgreSQL from the tenant network, exactly 16 of 20 simultaneous contenders holding a server slot, and the empty-password topology (no cluster, but a usable probe). `bun run test:pg:socket` builds the image, initializes a disposable named volume with `mf-volume-init` exactly as Compose does, removes it afterwards, and runs the auth and app-database suites against it over the unix socket.
 
 ## Custom domains (Cloudflare for SaaS)
 
@@ -320,23 +348,62 @@ Then use the SDK or REST as described in [MCP and SDK](mcp.md) and [REST API](ap
 
 ## Backup and restore
 
-Everything stateful is the `/data` volume: `manyforge.db` (SQLite; control-plane state, token hashes, releases) and `store/` (artifacts). Back up the whole volume. **With `MANYFORGE_BLOB_STORE=s3` the artifacts are not on the volume** (`store/` holds only staging and a rebuildable cache): back up the bucket separately (see [Artifact storage in Cloudflare R2](#artifact-storage-in-cloudflare-r2-opt-in)), and note that a restored `manyforge.db` references artifacts that must still exist in the bucket. SQLite may be mid-write while the process runs, so take a consistent copy with the container **stopped**:
+Stateful data is **not only** the `/data` volume. Back up every component in use from the **same quiesced point**, and restore only a matching set; mixing a SQLite file from one time with a PostgreSQL cluster or artifact bucket from another leaves broken references.
+
+| State | Where it lives | What to back up |
+| --- | --- | --- |
+| Control-plane SQLite and local artifacts | `/data` volume: `manyforge.db` (SQLite; control-plane state, token hashes, releases) and `store/` (artifacts when `MANYFORGE_BLOB_STORE=fs`, the default) | Stop `manyforge` so SQLite is not mid-write, then archive the whole volume. |
+| Platform PostgreSQL | The `manyforge-pg` named volume (`PGDATA`), used when `MF_PG_ADMIN_PASSWORD` is set (ManyForge Auth and/or per-project app databases) | Stop PostgreSQL and archive the volume. It is **not inside `/data`**. |
+| Artifacts in R2/S3 | The bucket when `MANYFORGE_BLOB_STORE=s3` | A bucket copy, versioning or snapshot at the same stopped point. `/data` still holds `manyforge.db` (SQLite), plus upload staging and a rebuildable cache; a restored `manyforge.db` references objects that must still exist in the bucket. |
+| Keys and configuration | Outside every volume | Store separately from the volume and database backups: the **original** `MANYFORGE_SECRETS_KEY`, original `MANYFORGE_AUTH_KEY`, `MANYFORGE_PREVIEW_SECRET` (needed to keep existing preview links/cookies), R2 credentials (`MANYFORGE_S3_*`), the operator password/hash and the platform admin configuration. |
+
+**Back up the original keys separately from all data backups.** Restore the same original values, never newly generated ones: a new `MANYFORGE_SECRETS_KEY` cannot decrypt stored environment values, and a new `MANYFORGE_AUTH_KEY` cannot recover existing encrypted Auth secrets. Keeping a key in the same backup or next to the volume defeats its encryption; a backup without the key cannot be recovered. See [`MANYFORGE_SECRETS_KEY` and its backup](#manyforge_secrets_key-and-its-backup) and the Auth key warning in [auth](auth.md).
+
+For the volume-backed installation, stop ManyForge first, then PostgreSQL, using the same Compose file before copying so SQLite, PostgreSQL and local artifacts come from the same stopped point:
 
 ```sh
-docker stop <container>
-docker run --rm -v <volume>:/data:ro -v "$PWD":/backup ubuntu:24.04 \
+docker compose -f docker-compose.coolify.yml stop manyforge
+docker compose -f docker-compose.coolify.yml stop postgres
+docker run --rm -v <manyforge-data-volume>:/data:ro -v "$PWD":/backup ubuntu:24.04 \
   tar czpf /backup/manyforge-data.tgz -C /data .
-docker start <container>
+# Only when platform PostgreSQL is enabled:
+docker run --rm -v <manyforge-pg-volume>:/pgdata:ro -v "$PWD":/backup ubuntu:24.04 \
+  tar czpf /backup/manyforge-pg.tgz -C /pgdata .
 ```
 
-Restore by extracting into an empty volume as root with `-p` (preserving owner 65532 and mode `0700`) and starting the image on it:
+When `MANYFORGE_BLOB_STORE=s3`, copy or snapshot the bucket from that same stopped point; neither ManyForge nor PostgreSQL is writing while both are stopped. Do not restart the services between capturing components. Then start the stack through its normal deployment and keep the keys outside `/backup`.
+
+Restore into empty volumes as root with `-p` so owners (uid 65532 for `/data`, uid 999 for `PGDATA`) and modes (`0700`) are preserved, put the **original keys** back in the environment, and start the image on the restored volumes. If PostgreSQL is in use, restore its matching stopped-volume archive at the same time:
 
 ```sh
-docker run --rm -v <new-volume>:/data -v "$PWD":/backup:ro ubuntu:24.04 \
+docker run --rm -v <new-data-volume>:/data -v "$PWD":/backup:ro ubuntu:24.04 \
   tar xzpf /backup/manyforge-data.tgz -C /data
+# Only when the backup includes platform PostgreSQL:
+docker run --rm -v <new-pg-volume>:/pgdata -v "$PWD":/backup:ro ubuntu:24.04 \
+  tar xzpf /backup/manyforge-pg.tgz -C /pgdata
 ```
 
-On a restored volume the admin token is not reprinted, and the preview secret and `MANYFORGE_SECRETS_KEY` come from the environment, not the volume (without the same `MANYFORGE_SECRETS_KEY` the restored environment values cannot be read). The backup contains token hashes, not tokens; protect it like any credential store. Encryption of backups, scheduling and retention are yours to add. This was tried once on one host (stop, tar, restore into a new volume, start, published site served); it is not a tested disaster-recovery procedure, and no live (no-stop) backup procedure exists yet.
+**Missing PostgreSQL restore is not a fresh install.** If the backup was taken while ManyForge Auth or app databases were enabled, leaving `manyforge-pg` empty makes the initializer run `initdb` for a brand-new cluster; restored `manyforge.db` rows still reference roles and databases that are not there, so auth and app-database state is not recovered. Restore the matching stopped PostgreSQL volume archive. A fresh cluster is only correct for a brand-new installation or a backup from an installation that never used platform PostgreSQL/auth/app databases. If the PostgreSQL backup is missing, treat that data as lost and restore another backup or roll forward; do not call the fresh cluster a successful restore. Likewise restore the matching R2/S3 bucket or object version when `MANYFORGE_BLOB_STORE=s3`.
+
+### Verifying a restore
+
+Container health is **not** a restore check. The ManyForge healthcheck only probes the listener for a non-5xx response; it does not test SQLite, the artifact store or PostgreSQL, and Compose waits only for the volume initializer, not for PostgreSQL health. Because of PostgreSQL-late startup, `manyforge` can report healthy while PostgreSQL is still unavailable, with auth/app-database requests answering `503` until the background check succeeds. After starting the restored installation, verify real existing data end to end:
+
+- fetch a published site or preview artifact from the restored local store or bucket;
+- on a project with ManyForge Auth enabled, **sign in an existing account** (`POST /api/auth/sign-in/email` on its site host or through the browser) and confirm the session works; signing up creates new data and does not prove restored users, the original `MANYFORGE_AUTH_KEY` or the PostgreSQL restore;
+- when app databases are in use, exercise an existing database-backed app or query, not just the container health.
+
+On a restored volume the admin token is not reprinted, and the preview secret, `MANYFORGE_SECRETS_KEY` and `MANYFORGE_AUTH_KEY` come from the environment, not the volume. The backup contains token hashes, not tokens; protect it like any credential store. Encryption of backups, scheduling and retention are yours to add.
+
+### Migration downgrade/restore
+
+Take the complete consistent stopped backup described above **before** any upgrade, and record the original keys. After migration `0018_project_app_databases` (and later migrations), do not downgrade the binary against the same SQLite volume: the older binary may not understand the newer schema. Do not manually delete migration rows or edit the schema to simulate a rollback.
+
+To roll back to the pre-upgrade image, restore the entire pre-upgrade set together before starting that older image with its original configuration and keys: the pre-upgrade `/data` volume (SQLite and local artifacts), the matching pre-upgrade platform PostgreSQL volume archive when PostgreSQL was enabled, and the matching pre-upgrade R2/S3 bucket state when `MANYFORGE_BLOB_STORE=s3`. Never pair a pre-upgrade SQLite file with a post-upgrade PostgreSQL cluster or bucket (or the reverse), and do not start the upgraded image on restored pre-upgrade volumes before deciding to roll back. Otherwise roll forward with a corrected image.
+
+### What has actually been tested
+
+A stop/tar/restore of the `/data` volume into a new volume and start was tried once on one host (published site served). That run did not exercise restoring the matching platform PostgreSQL volume archive, an R2 bucket, existing-account sign-in, or a pre-upgrade migration rollback. This is **not a tested disaster-recovery procedure**; rehearse the complete restore on a clean host before relying on it, and report which components were actually restored and verified. No live (no-stop) backup procedure exists yet.
 
 Run exactly **one** container on a volume: SQLite and the artifact store are single-node by design. Avoid platform features that start a second container on the same volume while the first still runs (for example rolling updates). In `artifact-hosting` mode a second container is refused at startup by the runtime lock (validated, see above); in static mode nothing stops it, and the overlap was not validated.
 
@@ -346,8 +413,8 @@ Docker 29.9.3, Bun 1.4.5 build image. Build, run (`--read-only --cap-drop=ALL --
 
 ## Limits
 
-- **ManyForge Auth and Data are off** in this deployment (no PostgreSQL, no `MANYFORGE_AUTH_*`): the `/auth` management routes answer `503 auth_unavailable` and `/api/auth` on site hosts is `404`.
-- **No source builds** (`POST .../sources` is `501`). In static mode only compiled static artifacts are hosted and no tenant code runs; no KVM or BoxLite is involved. In `artifact-hosting` mode dynamic artifacts run in BoxLite microVMs (see [Dynamic hosting](#dynamic-hosting-artifact-hosting-mode)): at most two instances by default, no WebSockets, egress `none` unless the operator grants `public_internet`, and no per-project quota beyond the global budget.
+- **ManyForge Auth and Data are off unless platform PostgreSQL is enabled:** with `MF_PG_ADMIN_PASSWORD` and `MANYFORGE_AUTH_*` unset the `/auth` management routes answer `503 auth_unavailable` and `/api/auth` on site hosts is `404`; the Compose file still waits for the one-shot volume initializer even then (see [Platform PostgreSQL](#platform-postgresql-the-database-gate-and-manyforge-auth)).
+- **No source builds** (`POST .../sources` is `501`). In static mode only compiled static artifacts are hosted and no tenant code runs; no KVM or BoxLite is involved. In `artifact-hosting` mode dynamic artifacts run in BoxLite microVMs (see [Dynamic hosting](#dynamic-hosting-artifact-hosting-mode)): at most two instances by default, no WebSockets, egress `none` unless the operator grants `public_internet`, and per-project PostgreSQL app databases are limited to 1 GiB each by default / 10 GiB total.
 - **Exposure is not approved (ADR 0007).** Passing this verification does not clear the acceptance gates in the ADR (authentication, per-project authorization, quotas, artifact checks, routing and cleanup evidence) for customers. Treat a public deployment as an operator-only environment. The management host carries the admin API on the public Internet if you route it that way; consider restricting it at the edge (for example an access policy or IP allowlist) in addition to the bearer token.
 - No project deletion or token revocation endpoint yet, no domain verification, no audit log, no built-in TLS in this setup, no monitoring beyond the liveness probe.
 - Artifact storage in R2 was verified against an S3 fake and SeaweedFS, not against Cloudflare R2 itself; there is no garbage collection of the bucket and no deletion of artifacts.

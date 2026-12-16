@@ -6,11 +6,11 @@
  * - Tenant data (artifact paths and bytes, request URLs) is untrusted; nothing is executed or
  *   interpreted. Only files named by the verified manifest are ever served; request paths are
  *   resolved against the manifest map, never by probing the filesystem.
- * - The preview id is an opaque 128-bit random label, stored only hashed, and is NOT a
- *   credential. Access needs an HMAC token (`?mf_token=`) or the host-only cookie minted from
- *   one. The secret is trusted configuration. Anything unauthenticated gets an empty 404,
- *   before the preview is even looked up, so unknown, expired, deleted and unauthorized
- *   previews are indistinguishable.
+ * - Random preview ids are stored only as hashes. Readable slugs are stored verbatim and permanently
+ *   reserved to a project. Neither is a credential. New access codes/cookies bind to the immutable preview row, project and digest; old
+ *   HMAC credentials remain accepted only for legacy random ids. The secret is trusted configuration.
+ *   Unauthorized requests get an empty 404 or, for rate-limited attempts, 429. Unknown, expired,
+ *   deleted and unauthorized previews remain indistinguishable.
  * - The artifact store root is operator-private (see the store's trust model). Verified
  *   descriptors are cached per (projectId, digest) as immutable; each served file is
  *   additionally `lstat`ed (regular file, declared size) just before it is streamed, and a
@@ -22,7 +22,7 @@
 import type { AnyArtifactStore } from "@manyforge/artifacts";
 import type { PreviewStore } from "@manyforge/storage";
 import { clientBucketKey, ProcessRateLimiter } from "@manyforge/auth-service/rate-limit";
-import { assertSecret, PREVIEW_COOKIE_NAME, signAccess, verifyAccess } from "./access";
+import { assertSecret, PREVIEW_COOKIE_NAME, signAccess, verifyAccess, type PreviewAccessBinding } from "./access";
 import { classifyAuthPath, forwardAuth, selectClientIp, type AuthRoutes, type PeerInfo } from "./auth-route";
 import {
   assertFlatLayout,
@@ -120,10 +120,26 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
   const failedCodeByIp = new ProcessRateLimiter({ clock: now });
   const failedCodeByPreview = new ProcessRateLimiter({ clock: now });
 
-  function cookieAuthorizes(request: Request, previewId: string, nowMs: number): boolean {
+  function cookieAuthorizes(request: Request, previewId: string, nowMs: number, binding: PreviewAccessBinding, allowLegacy: boolean): boolean {
     return cookieValues(request.headers.get("cookie"), COOKIE_NAME).some(
-      (value) => verifyAccess("cookie", secret, previewId, value, nowMs) !== undefined,
+      (value) => verifyAccess("cookie", secret, previewId, value, nowMs, binding, allowLegacy) !== undefined,
     );
+  }
+
+  function failedAccessCode(request: Request, previewId: string, peer: PeerInfo | undefined): Response {
+    // A failed attempt: count it per client IP and per preview, including unknown and quarantined ids.
+    const clientIp = selectClientIp(
+      peer?.requestIP(request)?.address,
+      request.headers.get("x-forwarded-for"),
+      trustedProxies,
+    );
+    const byIp = failedCodeByIp.consume("", clientBucketKey(clientIp ?? null), FAILED_CODE_PER_IP);
+    const byPreview = failedCodeByPreview.consume("", previewId, FAILED_CODE_PER_PREVIEW);
+    if (!byIp.allowed || !byPreview.allowed) {
+      const retryAfter = Math.max(1, byIp.retryAfter ?? 60, byPreview.retryAfter ?? 60);
+      return bare(429, { "Retry-After": String(retryAfter) });
+    }
+    return bare(404);
   }
 
   /** `?k=` exchange: a valid code sets the cookie and 303s to the clean URL; a failed one is rate-limited. */
@@ -135,22 +151,11 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
     queryParts: string[],
     nowMs: number,
     peer: PeerInfo | undefined,
+    binding: PreviewAccessBinding,
   ): Response {
     const expiry = previews.verifyAccessCode(previewId, code);
     if (expiry === undefined || expiry <= nowMs) {
-      // A failed attempt: count it per client IP and per preview, and refuse once either window is full.
-      const clientIp = selectClientIp(
-        peer?.requestIP(request)?.address,
-        request.headers.get("x-forwarded-for"),
-        trustedProxies,
-      );
-      const byIp = failedCodeByIp.consume("", clientBucketKey(clientIp ?? null), FAILED_CODE_PER_IP);
-      const byPreview = failedCodeByPreview.consume("", previewId, FAILED_CODE_PER_PREVIEW);
-      if (!byIp.allowed || !byPreview.allowed) {
-        const retryAfter = Math.max(1, byIp.retryAfter ?? 60, byPreview.retryAfter ?? 60);
-        return bare(429, { "Retry-After": String(retryAfter) });
-      }
-      return bare(404);
+      return failedAccessCode(request, previewId, peer);
     }
     // Strip the code (and any legacy token) from the URL. The cookie never outlives the preview.
     const rest = queryParts
@@ -161,7 +166,7 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
       .join("&");
     if (/[\u0000- \u007f]/.test(rest)) return bare(400);
     const maxAge = Math.ceil((expiry - nowMs) / 1000);
-    const cookie = signAccess("cookie", secret, previewId, expiry);
+    const cookie = signAccess("cookie", secret, previewId, expiry, binding);
     return bare(303, {
       Location: rest ? `${target.rawPath}?${rest}` : target.rawPath,
       "Set-Cookie": `${COOKIE_NAME}=${cookie}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`,
@@ -173,15 +178,46 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
     const target = splitRequestTarget(request.url);
     const previewId = target && parsePreviewHost(target.authority, baseDomain, layout);
     if (!target || !previewId) return bare(404);
+    const queryParts = target.rawQuery === undefined ? [] : target.rawQuery.split("&");
+    const codeParts = queryParts.filter((part) => part.split("=", 1)[0] === ACCESS_CODE_PARAM);
+    // Resolve once and use this immutable generation for every authorization and route decision. A slug may
+    // be reused by its owner, but a credential from the prior preview row must never cross that boundary.
+    const preview = previews.resolve(previewId);
+    const authPath = classifyAuthPath(target.rawPath);
+    const binding: PreviewAccessBinding | undefined = preview === undefined
+      ? undefined
+      : {
+          generationId: preview.generationId,
+          projectId: preview.projectId,
+          digest: preview.digest,
+        };
+    const allowLegacy = preview?.slug === null;
+    const authorizedCookie = (nowMs: number) =>
+      preview !== undefined && binding !== undefined &&
+      cookieAuthorizes(request, previewId, nowMs, binding, allowLegacy);
+
+    if (codeParts.length > 0) {
+      const canExchange = (request.method === "GET" || request.method === "HEAD") && authPath === "none";
+      if (canExchange) {
+        if (preview === undefined || binding === undefined) return failedAccessCode(request, previewId, peer);
+        const codeValue = codeParts.length === 1 ? (codeParts[0] as string).slice(ACCESS_CODE_PARAM.length + 1) : undefined;
+        return exchangeAccessCode(request, target, previewId, codeValue ?? "", queryParts, now(), peer, binding);
+      }
+      // On a path/method that does not support exchange, preserve the existing authorized-cookie route.
+      // Without that authorization the supplied code failed to open this resource and counts identically
+      // regardless of whether the host resolves.
+      if (preview === undefined || !authorizedCookie(now())) return failedAccessCode(request, previewId, peer);
+    }
+
+    if (!preview) {
+      return bare(404);
+    }
 
     // Reserved before anything else, so no artifact file can ever answer it.
-    const authPath = classifyAuthPath(target.rawPath);
     if (authPath !== "none") {
       // Only a valid preview cookie opens it (no token exchange here), and everything else, an
       // unknown or expired preview included, is the usual empty 404.
-      if (options.auth === undefined || !cookieAuthorizes(request, previewId, now())) return bare(404);
-      const preview = previews.resolve(previewId);
-      if (!preview) return bare(404);
+      if (options.auth === undefined || !authorizedCookie(now())) return bare(404);
       if (authPath === "invalid") return bare(400);
       return forwardAuth({
         auth: options.auth,
@@ -195,49 +231,37 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
     }
     if (request.method !== "GET" && request.method !== "HEAD") {
       // Only a dynamic preview takes other methods, and only with a valid cookie (the token exchange is GET only).
-      if (options.dynamic !== undefined && cookieAuthorizes(request, previewId, now())) {
-        const resolved = previews.resolve(previewId);
-        if (resolved !== undefined && options.dynamic.isDynamic(resolved.projectId, resolved.digest)) {
+      if (options.dynamic !== undefined && authorizedCookie(now())) {
+        if (options.dynamic.isDynamic(preview.projectId, preview.digest)) {
           return options.dynamic.handle({
             request,
             target,
             surface: "preview",
-            projectId: resolved.projectId,
+            projectId: preview.projectId,
             previewId,
-            expectedDigest: resolved.digest,
+            previewGenerationId: preview.generationId,
+            expectedDigest: preview.digest,
             layout,
             peer,
             trustedProxies,
           });
         }
       }
-      return bare(405, { Allow: "GET, HEAD" });
+      // Do not disclose whether a host resolves merely because the method is unsupported.
+      return authorizedCookie(now()) ? bare(405, { Allow: "GET, HEAD" }) : bare(404);
     }
 
     const nowMs = now();
-    const queryParts = target.rawQuery === undefined ? [] : target.rawQuery.split("&");
-
-    // Short access code (`?k=`): a stored, reusable credential exchanged for the cookie exactly like
-    // `mf_token`. It is checked first, so a URL with both params resolves through the code. A code that
-    // does not exchange (wrong, revoked, expired, or a deleted/unknown preview) is a failed attempt and
-    // is rate-limited; a successful exchange never reaches that limiter.
-    const codeParts = queryParts.filter((part) => part.split("=", 1)[0] === ACCESS_CODE_PARAM);
-    const codeValue = codeParts.length === 1 ? (codeParts[0] as string).slice(ACCESS_CODE_PARAM.length + 1) : undefined;
-    if (codeParts.length > 0) {
-      // Presence of `k` always takes the exchange path. Duplicate/malformed parameters must not
-      // fall through to a previously issued cookie and leave a credential in the browser URL.
-      return exchangeAccessCode(request, target, previewId, codeValue ?? "", queryParts, nowMs, peer);
-    }
 
     const tokens = queryParts.filter((part) => part.split("=", 1)[0] === TOKEN_PARAM);
     const tokenValue = tokens.length === 1 ? (tokens[0] as string).slice(TOKEN_PARAM.length + 1) : undefined;
     const tokenExpiry =
-      tokenValue === undefined ? undefined : verifyAccess("token", secret, previewId, tokenValue, nowMs);
-    const cookieOk = cookieAuthorizes(request, previewId, nowMs);
+      tokenValue === undefined || binding === undefined
+        ? undefined
+        : verifyAccess("token", secret, previewId, tokenValue, nowMs, binding, allowLegacy);
+    const cookieOk = authorizedCookie(nowMs);
     if (tokenExpiry === undefined && !cookieOk) return bare(404);
 
-    const preview = previews.resolve(previewId);
-    if (!preview) return bare(404);
     const path = parseServePath(target.rawPath);
     if (!path) return bare(400);
 
@@ -250,7 +274,7 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
       const rest = queryParts.filter((part) => part.split("=", 1)[0] !== TOKEN_PARAM).join("&");
       if (/[\u0000- \u007f]/.test(rest)) return bare(400);
       const maxAge = Math.ceil((cookieExpiry - nowMs) / 1000);
-      const cookie = signAccess("cookie", secret, previewId, cookieExpiry);
+      const cookie = signAccess("cookie", secret, previewId, cookieExpiry, binding);
       return bare(303, {
         Location: rest ? `${target.rawPath}?${rest}` : target.rawPath,
         "Set-Cookie": `${COOKIE_NAME}=${cookie}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`,
@@ -265,6 +289,7 @@ export function createPreviewGateway(options: PreviewGatewayOptions): PreviewGat
         surface: "preview",
         projectId: preview.projectId,
         previewId,
+        previewGenerationId: preview.generationId,
         expectedDigest: preview.digest,
         layout,
         peer,

@@ -22,7 +22,7 @@ const PREVIEW_ID = z
 const PREVIEW_SLUG = z
   .string()
   .regex(/^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/, "malformed slug")
-  .describe("Readable slug for the preview host (lowercase letters, digits and hyphens, no leading or trailing hyphen, no --). The server refuses reserved names (www, api, app, admin, forge, mail, docs, static, cdn, anything starting with prj) and exactly 12 alphanumeric characters; on preview_slug_taken pick another.");
+  .describe("Readable slug for the preview host. It stays permanently reserved to the first project, which may reuse it after deletion or expiry. Another project and historically ambiguous slugs receive preview_slug_taken. Reserved names and generated-id look-alikes are refused.");
 const DIRECTORY = z
   .string()
   .min(1)
@@ -85,6 +85,27 @@ const authConfigShape = {
   callbackUrls: z.object({ google: z.string(), github: z.string() }).describe("Redirect URI to register with each provider"),
 };
 
+const APP_DATABASE_STATE = z.enum(["provisioning", "ready", "failed", "suspended"]).describe("The provisioning lifecycle: provisioning (being created), ready (usable), failed (provisioning failed; failureReason), suspended (over its quota, an operator must raise it). Workload adoption of the credential is reported separately in convergence");
+const APP_DATABASE_SCOPE = z.enum(["production", "preview"]);
+const APP_DATABASE_SCOPE_VIEW = z.object({
+  name: z.string().describe("The PostgreSQL database name (mfp_<id> for production, mfp_<id>_pv for preview)"),
+  state: APP_DATABASE_STATE,
+  url: z.string().describe("The connection URL with the password redacted (:****@): give the app nothing else, it reads DATABASE_URL itself"),
+  sizeBytes: z.number().int().nullable().describe("Size last measured by the quota watcher; null until it runs"),
+  measurementStale: z.boolean().describe("Whether the last size measurement is missing or older than ten minutes"),
+  convergence: z.enum(["converged", "converging", "not_running"]).describe("Separate from state: converged means every running workload uses the current credential version, converging means some still use an older one, not_running means no workload is running"),
+  quotaBytes: z.number().int(),
+  quotaWarning: z.boolean().describe("True when the last measured size is at least 80% of the quota"),
+  connectionLimit: z.number().int().describe("The role's connection limit; keep the app's pool at most 4"),
+  envName: z.literal("DATABASE_URL").describe("The environment variable the workload receives"),
+});
+const appDatabaseShape = {
+  projectId: z.string(),
+  state: z.literal("converging").optional().describe("Present only on a 202 after rotate_database_password: the credential changed but running workloads have not all adopted it. Wait Retry-After, then poll get_database; do not rotate again just to check status"),
+  production: APP_DATABASE_SCOPE_VIEW.nullable().describe("null when the production database was never created"),
+  preview: APP_DATABASE_SCOPE_VIEW.nullable().describe("null when the preview database was never created"),
+};
+
 const DOMAIN_HOSTNAME = z
   .string()
   .regex(/^[A-Za-z0-9.-]{4,253}$/, "malformed host name")
@@ -130,6 +151,7 @@ const envScopesShape = z.array(
     revision: z.number().int().describe("0 when nothing was ever set in this scope"),
     updatedAt: z.string().nullable().describe("When the newest revision was written; null if none"),
     names: z.array(z.string()).describe("Variable names, sorted. Values are never returned."),
+    managed: z.array(z.string()).optional().describe("Names the platform manages (DATABASE_URL of an app database); cannot be set with update_env"),
   }),
 );
 
@@ -314,12 +336,12 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
         name: "deploy_preview",
         title: "Deploy preview",
         description:
-          "Upload a compiled site from a local directory and create a time-limited preview. Optional slug: choose a readable name derived from the client or project (for example loja-do-ze); on 409 preview_slug_taken choose another. Returns the preview URL and a reusable accessUrl credential that works until expiresAt; share it only with the intended reviewer.",
+          "Upload a compiled site from a local directory and create a time-limited preview. A slug stays permanently reserved to its first project; that project may reuse it after deletion/expiry. Cross-project or historically ambiguous claims receive 409 preview_slug_taken. The returned accessUrl is bound to the preview generation, project and digest; after reuse, re-open the new link because old slug cookies are rejected. Secure legacy credentials for random ids remain compatible. Share links only with the intended reviewer.",
         inputSchema: z.strictObject({
           project_id: PROJECT_ID,
           directory: DIRECTORY,
           ttl_seconds: z.number().int().min(1).max(604_800).optional().describe("Preview lifetime in seconds (default 3600, max 604800)"),
-          slug: PREVIEW_SLUG.optional().describe("Optional readable name for the preview host (for example loja-do-ze), derived from the client or project. Without it the preview gets a random short id. Reserved names and ids that look generated are refused by the server; on preview_slug_taken pick another."),
+          slug: PREVIEW_SLUG.optional(),
         }),
         outputSchema: {
           ...uploadShape,
@@ -353,19 +375,19 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_preview",
       title: "Create preview",
       description:
-        "Create a time-limited preview of an artifact digest already uploaded to the project (unknown digest: 404 artifact_not_found). Optional slug: choose a readable name derived from the client or project (for example loja-do-ze); on 409 preview_slug_taken choose another. Returns the preview id, preview URL and reusable accessUrl. The `?k=` link is a credential until expiresAt; it can be used repeatedly and may be cut off with revoke_preview_access. Share it only with the intended reviewer. A preview is what makes a digest publishable: publish only after the customer approved this preview. For a dynamic app (an artifact with a runtime descriptor) a preview starts its own microVM with the preview environment: `instance.state` is `starting` until it is ready (poll get_runtime_status or wait before sharing the link; a request meanwhile gets 503 with Retry-After). A preview that cannot start is refused and not created: 409 env_incomplete (details.missing names the variables to set with update_env in the preview scope) or 503 runtime_capacity (retry later). A preview whose lifetime ended is paused (503): restart_preview brings it back.",
+        "Create a time-limited preview of an artifact digest already uploaded to the project (unknown digest: 404 artifact_not_found). A slug is permanently reserved to its first project; the same project may reuse it after delete/expiry, but another project and quarantined historically ambiguous claims get 409 preview_slug_taken. The `?k=` access link is bound to the immutable preview generation, project and digest; after reuse reopen the new link because old slug cookies are rejected. Secure legacy credentials for random ids remain compatible. The credential lasts until expiresAt, can be cut off with revoke_preview_access, and should be shared only with the intended reviewer. A preview makes a digest publishable: publish only after approval. Dynamic apps start their own microVM; `instance.state` is `starting` until ready. A preview that cannot start is refused and not created (`env_incomplete` or `runtime_capacity`).",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         digest: DIGEST.describe("Digest of an artifact already uploaded to this project"),
         ttl_seconds: z.number().int().min(1).max(604_800).optional().describe("Preview lifetime in seconds (default 3600, max 604800)"),
-        slug: PREVIEW_SLUG.optional().describe("Optional readable name for the preview host (for example loja-do-ze), derived from the client or project. Without it the preview gets a random short id. Reserved names and ids that look generated are refused by the server; on preview_slug_taken pick another."),
+        slug: PREVIEW_SLUG.optional(),
       }),
       outputSchema: {
         projectId: z.string(),
         digest: DIGEST,
         previewId: z.string().describe("The slug when provided, otherwise the generated short id; needed for get_logs, revoke_preview_access or delete_preview."),
         url: z.string(),
-        accessUrl: z.string().describe("Reusable `?k=` link; a credential until expiresAt. revoke_preview_access invalidates all issued links."),
+        accessUrl: z.string().describe("Reusable generation-bound `?k=` credential until expiresAt. Reopen the new link after slug reuse; revoke_preview_access invalidates all issued links."),
         expiresAt: timestamp,
         instance: instanceOutput.optional(),
       },
@@ -533,10 +555,14 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "get_runtime_status",
       title: "Get runtime status",
       description:
-        "Read-only. For a dynamic app (an artifact with a runtime descriptor): what is running. With project_id: the project's egress policy (none or public_internet), what production runs (digest, whether it is dynamic, state, and its instance: env revision, exits in the last 15 minutes, expiry), the latest rollout and every instance of the project. Without project_id (needs an admin grant, else 403): the whole server's capacity (instances, memory), host headroom (free memory and disk) and every instance and unfinished rollout. 503 runtime_unavailable on a server without dynamic hosting. For one preview use create_preview's instance state, or restart_preview.",
+        "Read-only. For a dynamic app (an artifact with a runtime descriptor): what is running. With project_id: the project's egress policy (none or public_internet), what production runs (digest, whether it is dynamic, state, and its instance: env revision, exits in the last 15 minutes, expiry), the latest rollout, every instance and app database quota status (including the 80% warning flag). Without project_id (needs an admin grant, else 403): the whole server's capacity (instances, memory), host headroom (free memory and disk) and every instance and unfinished rollout. 503 runtime_unavailable on a server without dynamic hosting. For one preview use create_preview's instance state, or restart_preview.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID.optional().describe("Omit for the server-wide view (admin only)") }),
       outputSchema: {
         projectId: z.string().optional(),
+        databases: z
+          .object({ production: APP_DATABASE_SCOPE_VIEW.nullable(), preview: APP_DATABASE_SCOPE_VIEW.nullable() })
+          .nullable()
+          .optional(),
         egress: z.enum(["none", "public_internet"]).optional(),
         production: z
           .object({ digest: DIGEST, dynamic: z.boolean(), state: INSTANCE_STATE, instance: INSTANCE_INFO.nullable() })
@@ -686,6 +712,36 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
         await client.removeAuthProvider(project_id, provider);
         return { projectId: project_id, provider, removed: true };
       },
+    }),
+    defineTool({
+      name: "create_database",
+      title: "Create app database",
+      description:
+        "Provision the project's app databases (production and preview) for a dynamic app that keeps state. Idempotent: repeating it returns the same databases. The app receives DATABASE_URL in its environment (it reads process.env.DATABASE_URL, runs its migrations at boot, and keeps its connection pool at most 4); previews have their own database, never the production one. The password is never returned (the url is redacted). Call this before deploy_preview or publish of an app that needs a database. Errors: env_name_conflict (the project already set DATABASE_URL itself: unset it with update_env first), app_database_capacity (the server's 10 GiB budget is exhausted), app_database_provisioning_failed/timeout, app_database_unavailable.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID }),
+      outputSchema: appDatabaseShape,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id }) => ({ projectId: project_id, ...(await client.createDatabase(project_id)) }),
+    }),
+    defineTool({
+      name: "get_database",
+      title: "Get app database",
+      description:
+        "Read-only. The project's app databases per scope (production and preview): name, provisioning state (provisioning, ready, failed, suspended), the redacted URL, the size last measured and whether it is stale (measurementStale), the quota and its 80% warning, the connection limit and the environment variable name. `convergence` is separate from `state`: converged means every running workload uses the current credential version, converging means some still use an older one, not_running means nothing is running. Never a password. Use it to check readiness before deploying and to poll after a password rotation (after Retry-After); do not rotate again just to check status.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID }),
+      outputSchema: appDatabaseShape,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id }) => ({ projectId: project_id, ...(await client.getDatabase(project_id)) }),
+    }),
+    defineTool({
+      name: "rotate_database_password",
+      title: "Rotate database password",
+      description:
+        "DESTRUCTIVE to running workloads: replaces one scope's database password with a fresh random one (the old one stops working) and waits for production recycling or preview restarts. 200 means the running workloads adopted it. 202 carries top-level state: converging: the credential already changed but at least one workload still uses the old one; wait Retry-After, then poll get_database (read-only) until the scope's convergence is converged or not_running. 504 app_database_provisioning_timeout means the server stopped waiting and the rotation may still be running: do not rotate again, poll get_database after Retry-After. Each scope's state is the provisioning lifecycle; convergence says whether running workloads use the current credential version. The password is never returned. Call it when a credential leaked, or on a schedule. Errors: app_database_provisioning_failed, app_database_busy.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, scope: APP_DATABASE_SCOPE.describe("Which scope's password to rotate") }),
+      outputSchema: appDatabaseShape,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      run: async ({ project_id, scope }) => ({ projectId: project_id, ...(await client.rotateDatabasePassword(project_id, scope)) }),
     }),
     defineTool({
       name: "add_domain",

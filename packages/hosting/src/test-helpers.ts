@@ -5,8 +5,8 @@ import type { Harness } from "./testing/harness";
 /** Lets all background work (provisioning, restarts) finish in fake time. */
 export const settle = (h: Harness) => h.clock.until(h.supervisor.idle());
 
-export async function startPreview(h: Harness, projectId: string, digest: string, ttlMs?: number) {
-  const { previewId, expiresAt } = h.approve(projectId, digest, ttlMs);
+export async function startPreview(h: Harness, projectId: string, digest: string, ttlMs?: number, slug?: string) {
+  const { previewId, expiresAt } = h.approve(projectId, digest, ttlMs, slug);
   const outcome = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
   await settle(h);
   return { previewId, expiresAt, outcome };

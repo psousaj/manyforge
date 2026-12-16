@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import type { StorageDb } from "./database";
-import { previewAccessCodes, previews, projects } from "./schema";
+import { previewAccessCodes, previewSlugReservations, previews, projects } from "./schema";
 import {
   generateAccessCode,
   generateShortPreviewId,
   hashAccessCode,
   isAccessCode,
   isPreviewId,
+  LEGACY_PREVIEW_ID,
   previewSlugProblem,
   type SlugProblem,
 } from "./preview-id";
@@ -44,6 +45,8 @@ export type CreatePreviewResult =
       readonly ok: true;
       /** The preview id: a slug when one was given, otherwise a 12-character short id. */
       readonly previewId: string;
+      /** Immutable previews.id generation; callers must carry it across asynchronous startup and cleanup. */
+      readonly generationId: number;
       readonly expiresAt: number;
     }
   | {
@@ -52,9 +55,12 @@ export type CreatePreviewResult =
     };
 
 export type ResolvedPreview = {
+  /** Immutable previews.id generation. Never infer identity from a reusable slug/hash. */
+  readonly generationId: number;
   readonly projectId: string;
   readonly digest: string;
   readonly expiresAt: number;
+  readonly slug: string | null;
 };
 
 export function hashPreviewId(previewId: string): string {
@@ -82,6 +88,23 @@ export class PreviewStore {
       throw new RangeError("clock() must return a non-negative safe integer of epoch milliseconds");
     }
     return now;
+  }
+
+  #isAmbiguousSlug(slug: string | null): boolean {
+    if (slug === null) return false;
+    return this.#db
+      .select({ ambiguous: previewSlugReservations.ambiguous })
+      .from(previewSlugReservations)
+      .where(eq(previewSlugReservations.slug, slug))
+      .get()?.ambiguous === true;
+  }
+
+  #hasAmbiguousIdentity(idHash: string): boolean {
+    return this.#db
+      .selectDistinct({ projectId: previews.projectId })
+      .from(previews)
+      .where(eq(previews.idHash, idHash))
+      .all().length > 1;
   }
 
   create(input: CreatePreviewInput): CreatePreviewResult {
@@ -114,19 +137,41 @@ export class PreviewStore {
         const createdAt = this.#now();
         const previewId = slug ?? generateShortPreviewId();
         if (slug !== undefined) {
-          // Live-slug uniqueness (not deleted, not expired) is enforced here, inside the same immediate
-          // transaction, so two concurrent creates cannot both take one slug. A deleted or expired preview
-          // releases its slug without any cleanup job. Compare the id hash as well as the slug column so a
-          // valid 32-hex slug cannot collide with a still-live legacy preview.
+          // The first project to claim a slug owns it permanently, even after deletion/expiry. The
+          // reservation and active-id checks share this immediate transaction, so concurrent claims serialize.
+          const reservation = tx
+            .select({ projectId: previewSlugReservations.projectId, ambiguous: previewSlugReservations.ambiguous })
+            .from(previewSlugReservations)
+            .where(eq(previewSlugReservations.slug, slug))
+            .get();
+          if (reservation !== undefined && (reservation.ambiguous || reservation.projectId !== input.projectId)) {
+            return { ok: false, error: { code: "slug_taken" } };
+          }
+          if (LEGACY_PREVIEW_ID.test(slug)) {
+            // Legacy random IDs and readable slugs share the same host-label namespace. If an old
+            // random ID is now expired, its rows still identify the original owner (or ambiguity),
+            // even if a later historical slug row already created a reservation for another project.
+            const owners = tx
+              .selectDistinct({ projectId: previews.projectId })
+              .from(previews)
+              .where(eq(previews.idHash, hashPreviewId(slug)))
+              .all();
+            if (owners.length > 1 || (owners.length === 1 && owners[0]?.projectId !== input.projectId)) {
+              return { ok: false, error: { code: "slug_taken" } };
+            }
+          }
           const existing = tx
             .select({ idHash: previews.idHash })
             .from(previews)
             .where(and(eq(previews.idHash, hashPreviewId(previewId)), isNull(previews.deletedAt), gt(previews.expiresAt, createdAt)))
             .get();
           if (existing) return { ok: false, error: { code: "slug_taken" } };
+          if (reservation === undefined) {
+            tx.insert(previewSlugReservations).values({ slug, projectId: input.projectId, ambiguous: false }).run();
+          }
         }
         const expiresAt = createdAt + input.ttlMs;
-        tx.insert(previews)
+        const inserted = tx.insert(previews)
           .values({
             idHash: hashPreviewId(previewId),
             projectId: input.projectId,
@@ -135,8 +180,10 @@ export class PreviewStore {
             expiresAt,
             slug: slug ?? null,
           })
-          .run();
-        return { ok: true, previewId, expiresAt };
+          .returning({ generationId: previews.id })
+          .get();
+        if (inserted === undefined) throw new Error("preview insert did not return its generation");
+        return { ok: true, previewId, generationId: inserted.generationId, expiresAt };
       },
       { behavior: "immediate" },
     );
@@ -151,8 +198,20 @@ export class PreviewStore {
       .where(and(eq(previews.idHash, hashPreviewId(previewId)), isNull(previews.deletedAt), gt(previews.expiresAt, this.#now())))
       .orderBy(desc(previews.id))
       .get();
-    if (!row) return undefined;
-    return { projectId: row.projectId, digest: row.digest, expiresAt: row.expiresAt };
+    if (!row || this.#isAmbiguousSlug(row.slug) || this.#hasAmbiguousIdentity(row.idHash)) return undefined;
+    return { generationId: row.id, projectId: row.projectId, digest: row.digest, expiresAt: row.expiresAt, slug: row.slug };
+  }
+
+  /** The immutable generation owned by a project, including its expired-but-not-deleted preview. */
+  generationForProject(projectId: string, previewId: string): number | undefined {
+    if (!PROJECT_ID.test(projectId) || !isPreviewId(previewId)) return undefined;
+    const row = this.#db
+      .select({ id: previews.id })
+      .from(previews)
+      .where(and(eq(previews.idHash, hashPreviewId(previewId)), eq(previews.projectId, projectId), isNull(previews.deletedAt)))
+      .orderBy(desc(previews.id))
+      .get();
+    return row?.id;
   }
 
   /**
@@ -168,8 +227,8 @@ export class PreviewStore {
       .where(and(eq(previews.idHash, idHash), isNull(previews.deletedAt), gt(previews.expiresAt, now)))
       .orderBy(desc(previews.id))
       .get();
-    if (!row) return undefined;
-    return { projectId: row.projectId, digest: row.digest, expiresAt: row.expiresAt };
+    if (!row || this.#isAmbiguousSlug(row.slug) || this.#hasAmbiguousIdentity(idHash)) return undefined;
+    return { generationId: row.id, projectId: row.projectId, digest: row.digest, expiresAt: row.expiresAt, slug: row.slug };
   }
 
   /** Idempotent. Returns true only when this call deleted a live preview. */
@@ -187,7 +246,13 @@ export class PreviewStore {
     return this.#delete(previewId, projectId);
   }
 
-  #delete(previewId: string, projectId: string | undefined): boolean {
+  /** Deletes only the exact immutable preview generation. */
+  deleteForProjectGeneration(projectId: string, previewId: string, generationId: number): boolean {
+    if (typeof projectId !== "string" || !PROJECT_ID.test(projectId) || !Number.isSafeInteger(generationId) || generationId < 1) return false;
+    return this.#delete(previewId, projectId, generationId);
+  }
+
+  #delete(previewId: string, projectId: string | undefined, generationId?: number): boolean {
     if (!isPreviewId(previewId)) return false;
     return this.#db.transaction(
       (tx) => {
@@ -209,12 +274,14 @@ export class PreviewStore {
                       eq(previews.idHash, hashPreviewId(previewId)),
                       isNull(previews.deletedAt),
                       projectId === undefined ? undefined : eq(previews.projectId, projectId),
+                      generationId === undefined ? undefined : eq(previews.id, generationId),
                     ),
                   )
                   .orderBy(desc(previews.id))
                   .limit(1),
               ),
               projectId === undefined ? undefined : eq(previews.projectId, projectId),
+              generationId === undefined ? undefined : eq(previews.id, generationId),
             ),
           )
           .returning({ idHash: previews.idHash })
@@ -237,12 +304,12 @@ export class PreviewStore {
       (tx) => {
         const now = this.#now();
         const preview = tx
-          .select({ id: previews.id, expiresAt: previews.expiresAt })
+          .select({ id: previews.id, expiresAt: previews.expiresAt, slug: previews.slug })
           .from(previews)
           .where(and(eq(previews.idHash, idHash), isNull(previews.deletedAt), gt(previews.expiresAt, now)))
           .orderBy(desc(previews.id))
           .get();
-        if (!preview) return undefined;
+        if (!preview || this.#isAmbiguousSlug(preview.slug) || this.#hasAmbiguousIdentity(idHash)) return undefined;
         const code = generateAccessCode();
         tx.insert(previewAccessCodes)
           .values({
@@ -268,12 +335,12 @@ export class PreviewStore {
     const idHash = hashPreviewId(previewId);
     const now = this.#now();
     const preview = this.#db
-      .select({ id: previews.id, expiresAt: previews.expiresAt })
+      .select({ id: previews.id, expiresAt: previews.expiresAt, slug: previews.slug })
       .from(previews)
       .where(and(eq(previews.idHash, idHash), isNull(previews.deletedAt), gt(previews.expiresAt, now)))
       .orderBy(desc(previews.id))
       .get();
-    if (!preview) return undefined;
+    if (!preview || this.#isAmbiguousSlug(preview.slug) || this.#hasAmbiguousIdentity(idHash)) return undefined;
     const row = this.#db
       .select({ expiresAt: previewAccessCodes.expiresAt, revokedAt: previewAccessCodes.revokedAt })
       .from(previewAccessCodes)

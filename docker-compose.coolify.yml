@@ -16,18 +16,48 @@
 # gap on each deploy): stop the old container, then start the new one.
 #
 # Configuration comes from Coolify environment variables. Coolify injects EVERY application variable into the
-# container, and ManyForge rejects unknown MANYFORGE_* names, so never add non-ManyForge settings with that prefix.
-# the container; leave optional ones empty in Coolify rather than deleting them (empty = unset).
+# container, and ManyForge rejects unknown MANYFORGE_* names, so never add non-ManyForge settings with that prefix
+# (the PostgreSQL password is MF_PG_ADMIN_PASSWORD for that reason). Leave optional ones empty in Coolify rather
+# than deleting them (empty = unset).
+#
+# ManyForge Auth and the per-project app databases (ADR 0014) use the platform PostgreSQL of this file, three services:
+#   postgres  PostgreSQL 17 (deploy/postgres). ManyForge reaches it over a unix socket (the manyforge-pg-socket volume,
+#             mounted read-only into manyforge). It listens only on the internal network mf-pg.
+#   pg-gate   HAProxy (deploy/pg-gate), the only address a tenant microVM may reach: it caps tenant connections at 16.
+#   manyforge MANYFORGE_AUTH_DATABASE_URL is built here from MF_PG_ADMIN_PASSWORD. Auth stays OPTIONAL: with
+#             MF_PG_ADMIN_PASSWORD empty the URL is empty (= unset), PostgreSQL stays off, and the static and dynamic
+#             modes start exactly as before. Generate the password with `openssl rand -hex 24` (URL-safe characters only).
+# The two networks are internal (no route out) with fixed addresses; the addresses are also in deploy/postgres/pg_hba.conf,
+# deploy/postgres/postgresql.conf and deploy/pg-gate/haproxy.cfg. Changing a subnet means changing all four.
 services:
   manyforge:
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "127.0.0.1:3080:8080"
     volumes:
       - manyforge-data:/data
+      - manyforge-pg-socket:/run/manyforge-pg:ro
+      - type: volume
+        source: manyforge-pg
+        target: /run/manyforge-pgdata
+        read_only: true
+        volume:
+          subpath: statfs-probe
+    # Volume initialization creates the stable probe before either ManyForge or PostgreSQL starts.
+    depends_on:
+      postgres-volume-init:
+        condition: service_completed_successfully
+    networks:
+      default: {}
+      mf-tenantdb:
+        ipv4_address: 10.250.47.3
     devices:
       - /dev/kvm:/dev/kvm
     group_add:
@@ -62,6 +92,12 @@ services:
       MANYFORGE_CF_ZONE_ID: "${MANYFORGE_CF_ZONE_ID:-}"
       MANYFORGE_CF_ZONE_NAME: "${MANYFORGE_CF_ZONE_NAME:-}"
       MANYFORGE_CF_API_TOKEN: "${MANYFORGE_CF_API_TOKEN:-}"
+      # ManyForge Auth and app databases (empty = unset = off; docs/auth.md, docs/data.md). The URL is empty unless the
+      # PostgreSQL password is set. MANYFORGE_AUTH_KEY: 32+ bytes of hex (`openssl rand -hex 32`).
+      MANYFORGE_AUTH_DATABASE_URL: "${MF_PG_ADMIN_PASSWORD:+postgres://mf_admin:${MF_PG_ADMIN_PASSWORD}@%2Frun%2Fmanyforge-pg/postgres}"
+      MANYFORGE_AUTH_KEY: "${MANYFORGE_AUTH_KEY:-}"
+      # Where tenant microVMs reach the database gate: IPv4 or IPv4:port. 10.250.47.2:5432 with this file's networks.
+      MANYFORGE_APP_DATABASE_ADDRESS: "${MANYFORGE_APP_DATABASE_ADDRESS:-}"
       # artifact-hosting only (empty = unset; refused in other modes when set)
       MANYFORGE_SECRETS_KEY: "${MANYFORGE_SECRETS_KEY:-}"
       MANYFORGE_RUNTIME_JAILER: "${MANYFORGE_RUNTIME_JAILER:-}"
@@ -72,5 +108,102 @@ services:
       MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB: "${MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB:-}"
       MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "${MANYFORGE_RUNTIME_MAX_REQUEST_BYTES:-}"
 
+  postgres:
+    # Built once by postgres-volume-init's build (the same tag): Compose builds before it creates any consumer, so this
+    # service never pulls a registry image named manyforge-postgres. pull_policy makes the no-registry guarantee part of
+    # the compose file itself, not something a caller has to add with --pull never.
+    image: manyforge-postgres:latest
+    pull_policy: never
+    restart: unless-stopped
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    user: "999:999"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 256
+    stop_grace_period: 30s
+    environment:
+      MF_PG_ADMIN_PASSWORD: "${MF_PG_ADMIN_PASSWORD:-}"
+      MF_SMOKE_CANARY: "${MF_SMOKE_CANARY:-}"
+    volumes:
+      - manyforge-pg:/var/lib/postgresql/data
+      - manyforge-pg-socket:/run/manyforge-pg
+    depends_on:
+      postgres-volume-init:
+        condition: service_completed_successfully
+    networks:
+      mf-pg:
+        ipv4_address: 10.250.47.11
+
+  # Validate or initialize the cluster before either consumer starts, then create the same-filesystem, empty statfs
+  # subpath. initdb runs here before the probe exists (its target must be empty), so the server never removes it and the
+  # read-only subpath bind stays on the same filesystem without exposing PGDATA. Without a password it creates the probe
+  # only; the server then idles. This is also the service whose build produces manyforge-postgres:latest for both.
+  postgres-volume-init:
+    image: manyforge-postgres:latest
+    build:
+      context: deploy/postgres
+    restart: "no"
+    entrypoint: ["/bin/sh", "/usr/local/bin/mf-volume-init"]
+    user: "999:999"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - manyforge-pg:/var/lib/postgresql/data
+    environment:
+      MF_PG_INITIALIZE: "${MF_PG_ADMIN_PASSWORD:+1}"
+
+  pg-gate:
+    build:
+      context: deploy/pg-gate
+    restart: unless-stopped
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 48m
+    pids_limit: 64
+    environment:
+      MF_SMOKE_CANARY: "${MF_SMOKE_CANARY:-}"
+    networks:
+      mf-tenantdb:
+        ipv4_address: 10.250.47.2
+      mf-pg:
+        ipv4_address: 10.250.47.10
+
+networks:
+  # Tenant side: the gate (.2) and ManyForge (.3); the guests' database traffic leaves ManyForge's network namespace towards the gate.
+  mf-tenantdb:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.250.47.0/29
+  # Server side: the gate (.10) and PostgreSQL (.11) only.
+  mf-pg:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.250.47.8/29
+
 volumes:
   manyforge-data:
+  manyforge-pg:
+  manyforge-pg-socket:

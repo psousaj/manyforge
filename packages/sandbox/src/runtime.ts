@@ -41,11 +41,18 @@ export type NetworkDestination = {
  * - `allowlist`: only the listed host:port destinations. Needs per-destination and per-port enforcement.
  * - `public_internet`: egress to public internet addresses only; never private, loopback, link-local,
  *   shared (CGNAT), metadata, multicast or host addresses. No port or hostname granularity.
+ *
+ * `none` and `public_internet` accept `privateAddresses`: an operator-only exception that opens egress to
+ * exactly those RFC 1918 IPv4 addresses (each a single-host `/32`, at most `MAX_PRIVATE_ADDRESSES`), on top
+ * of the mode. It is address-level only: every port of such an address is reachable from the sandbox, so the
+ * operator must put a service on it that is safe to expose on any port (a port-filtering gate). Never
+ * derived from tenant input. An adapter that cannot enforce it must report `network_private_address` as
+ * unsupported rather than ignore it.
  */
 export type NetworkIntent =
-  | { readonly mode: "none" }
+  | { readonly mode: "none"; readonly privateAddresses?: readonly string[] }
   | { readonly mode: "allowlist"; readonly destinations: readonly NetworkDestination[] }
-  | { readonly mode: "public_internet" };
+  | { readonly mode: "public_internet"; readonly privateAddresses?: readonly string[] };
 
 export type SandboxVolumeMount = {
   readonly projectId: string;

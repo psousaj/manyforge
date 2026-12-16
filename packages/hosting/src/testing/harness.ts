@@ -27,6 +27,7 @@ import { FakeClock } from "./fake-clock";
 import { FakeWorld, type FakeWorldOptions } from "./fake-world";
 import { hostingConfig, type HostingConfig } from "../config";
 import { createSupervisor, type Supervisor } from "../supervisor";
+import type { ManagedEnvSource } from "../managed-env";
 
 const enc = new TextEncoder();
 const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
@@ -63,7 +64,7 @@ export type Harness = {
   dynamicArtifact(projectId: string, marker: string, descriptor?: TestDescriptor): Promise<string>;
   staticArtifact(projectId: string, marker: string): Promise<string>;
   /** Records a preview of the digest (what makes it publishable) without starting anything. */
-  approve(projectId: string, digest: string, ttlMs?: number): { previewId: string; expiresAt: number };
+  approve(projectId: string, digest: string, ttlMs?: number, slug?: string): { previewId: string; expiresAt: number };
   cleanup(): Promise<void>;
 };
 
@@ -72,6 +73,8 @@ export async function harness(
     readonly config?: Partial<HostingConfig>;
     readonly world?: FakeWorldOptions;
     readonly hosts?: boolean;
+    /** The platform-managed variables (the app database's `DATABASE_URL`); absent means none. */
+    readonly managed?: ManagedEnvSource;
   } = {},
 ): Promise<Harness> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-hosting-")));
@@ -121,6 +124,7 @@ export async function harness(
       clock,
       probe: world.probe,
       host: world.host,
+      ...(options.managed !== undefined ? { managed: options.managed } : {}),
       ...(options.hosts === false ? {} : { hosts: { site: (id: string) => `${id}.sites.test`, preview: (id: string) => `${id}.previews.test` } }),
       newId: (prefix) => `${prefix}_${(++idCounter).toString(16).padStart(6, "0")}`,
       onEvent: (event) => events.push(event),
@@ -173,8 +177,8 @@ export async function harness(
     staticArtifact(projectId, marker) {
       return commit(projectId, { "index.html": `<h1>${marker}</h1>` });
     },
-    approve(projectId, digest, ttlMs = 60 * 60 * 1000) {
-      const created = previews.create({ projectId, digest, ttlMs });
+    approve(projectId, digest, ttlMs = 60 * 60 * 1000, slug) {
+      const created = previews.create({ projectId, digest, ttlMs, ...(slug !== undefined ? { slug } : {}) });
       if (!created.ok) throw new Error("could not create the preview");
       return { previewId: created.previewId, expiresAt: created.expiresAt };
     },

@@ -1481,6 +1481,321 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0018_project_app_databases",
+    // Appended. Per-project PostgreSQL databases for dynamic workloads (ADR 0014): one row per project and scope, `production` for
+    // `mfp_<h>` and `preview` for `mfp_<h>_pv` (the role of each carries the database's name). The row is the *intent*: it exists, with its
+    // sealed password, before PostgreSQL is touched, and the provisioner converges the server to it. Rows are never deleted (`deleted_at` is a
+    // tombstone that nothing writes yet: there is no DELETE route), identity never moves, `secret_version` only grows and moves whenever the
+    // password does, and `failure_reason` is one of a fixed list of codes (never a message). `size_bytes` is what the quota watcher last measured.
+    sql: `
+CREATE TABLE project_app_databases (
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  scope TEXT NOT NULL CHECK (scope IN ('production', 'preview')),
+  db_name TEXT NOT NULL,
+  role_name TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('provisioning', 'ready', 'failed', 'suspended')),
+  failure_reason TEXT CHECK (
+    failure_reason IS NULL
+    OR failure_reason IN (
+      'postgres_unreachable', 'secrets_unreadable', 'roles_failed', 'database_failed', 'database_grants_failed',
+      'settings_failed', 'login_probe_failed', 'preexisting_state_unsafe', 'finalize_failed'
+    )
+  ),
+  password_enc TEXT NOT NULL CHECK (length(password_enc) BETWEEN 8 AND 2048 AND substr(password_enc, 1, 5) = 'mfe1.'),
+  key_version INTEGER NOT NULL CHECK (key_version >= 1),
+  secret_version INTEGER NOT NULL CHECK (secret_version >= 1),
+  size_bytes INTEGER CHECK (size_bytes IS NULL OR size_bytes >= 0),
+  size_checked_at INTEGER CHECK (size_checked_at IS NULL OR size_checked_at >= 0),
+  quota_bytes INTEGER NOT NULL CHECK (quota_bytes >= 1048576),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= created_at),
+  deleted_at INTEGER CHECK (deleted_at IS NULL OR deleted_at >= created_at),
+  PRIMARY KEY (project_id, scope),
+  CHECK ((state = 'failed') = (failure_reason IS NOT NULL)),
+  CHECK ((size_bytes IS NULL) = (size_checked_at IS NULL)),
+  -- Names derive only from the canonical project id: prj_<8>-<4>-<4>-<4>-<12 lowercase hex>.
+  CHECK (
+    length(project_id) = 40
+    AND project_id GLOB 'prj_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+  ),
+  CHECK (db_name = 'mfp_' || replace(substr(project_id, 5), '-', '') || (CASE scope WHEN 'preview' THEN '_pv' ELSE '' END)),
+  CHECK (role_name = db_name)
+) STRICT;
+
+CREATE INDEX project_app_databases_pending ON project_app_databases (state) WHERE state IN ('provisioning', 'failed') AND deleted_at IS NULL;
+
+CREATE TRIGGER project_app_databases_no_delete
+BEFORE DELETE ON project_app_databases
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases rows are never deleted');
+END;
+
+CREATE TRIGGER project_app_databases_guard_update
+BEFORE UPDATE ON project_app_databases
+WHEN NEW.project_id <> OLD.project_id
+  OR NEW.scope <> OLD.scope
+  OR NEW.db_name <> OLD.db_name
+  OR NEW.role_name <> OLD.role_name
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.updated_at < OLD.updated_at
+  OR NEW.secret_version < OLD.secret_version
+  OR (OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NOT OLD.deleted_at)
+  -- A new sealed password under the same key is a new secret: its version must move. (Re-sealing under a new key keeps the plaintext and
+  -- the version.)
+  OR (NEW.password_enc <> OLD.password_enc AND NEW.key_version = OLD.key_version AND NEW.secret_version <= OLD.secret_version)
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases: identity is immutable, time and secret_version never go back, and a new password moves secret_version');
+END;
+
+CREATE TRIGGER project_app_databases_guard_state
+BEFORE UPDATE OF state ON project_app_databases
+WHEN NEW.state <> OLD.state
+  AND NOT (
+    (OLD.state = 'provisioning' AND NEW.state IN ('ready', 'failed'))
+    OR (OLD.state = 'failed' AND NEW.state = 'provisioning')
+    OR (OLD.state = 'ready' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'suspended' AND NEW.state IN ('ready', 'provisioning'))
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases: this state change is not allowed');
+END;
+`,
+  },
+
+  {
+    id: "0019_app_database_quota_suspension",
+    // Quota closure is durable intent independent of provisioning lifecycle state. Existing suspended rows are quota suspensions.
+    sql: `
+ALTER TABLE project_app_databases
+  ADD COLUMN quota_suspended INTEGER NOT NULL DEFAULT 0 CHECK (quota_suspended IN (0, 1));
+
+UPDATE project_app_databases SET quota_suspended = 1 WHERE state = 'suspended';
+
+DROP TRIGGER project_app_databases_guard_state;
+CREATE TRIGGER project_app_databases_guard_state
+BEFORE UPDATE OF state ON project_app_databases
+WHEN NEW.state <> OLD.state
+  AND NOT (
+    (OLD.state = 'provisioning' AND NEW.state IN ('ready', 'failed', 'suspended'))
+    OR (OLD.state = 'failed' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'ready' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'suspended' AND NEW.state IN ('ready', 'provisioning'))
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases: this state change is not allowed');
+END;
+`,
+  },
+  {
+    id: "0020_preview_slug_reservations",
+    // Slugs are durable names, not leases. Historical cross-project reuse is quarantined rather than assigned
+    // to either project; the operator/customer must choose a different address.
+    sql: `
+CREATE TABLE preview_slug_reservations (
+  slug TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT REFERENCES projects (id) ON DELETE RESTRICT,
+  ambiguous INTEGER NOT NULL CHECK (ambiguous IN (0, 1)),
+  CHECK ((ambiguous = 1 AND project_id IS NULL) OR (ambiguous = 0 AND project_id IS NOT NULL))
+) STRICT;
+
+INSERT INTO preview_slug_reservations (slug, project_id, ambiguous)
+SELECT slug,
+  CASE WHEN count(DISTINCT project_id) = 1 THEN min(project_id) ELSE NULL END,
+  CASE WHEN count(DISTINCT project_id) = 1 THEN 0 ELSE 1 END
+FROM previews
+WHERE slug IS NOT NULL
+GROUP BY slug;
+
+CREATE TRIGGER preview_slug_reservations_no_delete
+BEFORE DELETE ON preview_slug_reservations
+BEGIN
+  SELECT RAISE(ABORT, 'preview slug reservations are permanent');
+END;
+
+CREATE TRIGGER preview_slug_reservations_guard_update
+BEFORE UPDATE ON preview_slug_reservations
+BEGIN
+  SELECT RAISE(ABORT, 'preview slug reservations are immutable');
+END;
+
+CREATE TRIGGER previews_slug_reservation_guard_insert
+BEFORE INSERT ON previews
+WHEN NEW.slug IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM preview_slug_reservations r
+    WHERE r.slug = NEW.slug
+      AND r.project_id = NEW.project_id
+      AND r.ambiguous = 0
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'previews: slug is not reserved to this project');
+END;
+`,
+  },
+  {
+    id: "0021_managed_preview_retries",
+    // These are explicit credential-adoption intents only; ordinary paused/expired/evicted previews are not recovery work.
+    sql: `
+CREATE TABLE managed_preview_retries (
+  preview_id_hash TEXT PRIMARY KEY NOT NULL CHECK (length(preview_id_hash) = 64 AND preview_id_hash NOT GLOB '*[^0-9a-f]*'),
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  expires_at INTEGER NOT NULL CHECK (expires_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
+) STRICT;
+`,
+  },
+  {
+    id: "0022_preview_generation_identity",
+    // Bind every hosting instance and managed retry to the immutable previews.id, not the reusable URL label/hash.
+    sql: `
+ALTER TABLE runtime_instances ADD COLUMN preview_generation_id INTEGER CHECK (preview_generation_id IS NULL OR preview_generation_id >= 1);
+ALTER TABLE managed_preview_retries ADD COLUMN preview_generation_id INTEGER CHECK (preview_generation_id IS NULL OR preview_generation_id >= 1);
+DROP TRIGGER runtime_instances_guard_update;
+
+-- Backfill old runtime rows only when their creation time falls in exactly one non-quarantined preview
+-- generation. Uncertain legacy rows remain unbound and are therefore never routed or auto-recovered.
+UPDATE runtime_instances
+SET preview_generation_id = (
+  SELECT p.id FROM previews p
+  WHERE p.id_hash = runtime_instances.preview_id_hash
+    AND p.project_id = runtime_instances.project_id
+    AND p.digest = runtime_instances.digest
+    AND p.created_at <= runtime_instances.created_at
+    AND runtime_instances.created_at < min(p.expires_at, coalesce(p.deleted_at, p.expires_at))
+    AND (p.slug IS NULL OR NOT EXISTS (
+      SELECT 1 FROM preview_slug_reservations r WHERE r.slug = p.slug AND r.ambiguous = 1
+    ))
+  LIMIT 1
+)
+WHERE runtime_instances.kind = 'preview'
+  AND (
+    SELECT count(*) FROM previews p
+    WHERE p.id_hash = runtime_instances.preview_id_hash
+      AND p.project_id = runtime_instances.project_id
+      AND p.digest = runtime_instances.digest
+      AND p.created_at <= runtime_instances.created_at
+      AND runtime_instances.created_at < min(p.expires_at, coalesce(p.deleted_at, p.expires_at))
+      AND (p.slug IS NULL OR NOT EXISTS (
+        SELECT 1 FROM preview_slug_reservations r WHERE r.slug = p.slug AND r.ambiguous = 1
+      ))
+  ) = 1;
+
+-- Preserve only retries that can be tied to exactly one historical preview row. A default generation
+-- would silently attach an old retry to the wrong reuse of the same slug/hash.
+UPDATE managed_preview_retries
+SET preview_generation_id = (
+  SELECT p.id FROM previews p
+  WHERE p.id_hash = managed_preview_retries.preview_id_hash
+    AND p.project_id = managed_preview_retries.project_id
+    AND p.digest = managed_preview_retries.digest
+    AND p.expires_at = managed_preview_retries.expires_at
+    AND (p.slug IS NULL OR NOT EXISTS (
+      SELECT 1 FROM preview_slug_reservations r WHERE r.slug = p.slug AND r.ambiguous = 1
+    ))
+  LIMIT 1
+)
+WHERE (
+  SELECT count(*) FROM previews p
+  WHERE p.id_hash = managed_preview_retries.preview_id_hash
+    AND p.project_id = managed_preview_retries.project_id
+    AND p.digest = managed_preview_retries.digest
+    AND p.expires_at = managed_preview_retries.expires_at
+    AND (p.slug IS NULL OR NOT EXISTS (
+      SELECT 1 FROM preview_slug_reservations r WHERE r.slug = p.slug AND r.ambiguous = 1
+    ))
+) = 1;
+
+DELETE FROM managed_preview_retries WHERE preview_generation_id IS NULL;
+
+CREATE TRIGGER runtime_instances_preview_generation_insert
+BEFORE INSERT ON runtime_instances
+WHEN NEW.kind = 'preview'
+  AND (
+    NEW.preview_generation_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM previews p
+      WHERE p.id = NEW.preview_generation_id
+        AND p.id_hash = NEW.preview_id_hash
+        AND p.project_id = NEW.project_id
+        AND p.digest = NEW.digest
+        AND p.deleted_at IS NULL
+        AND p.expires_at > NEW.created_at
+        AND NEW.expires_at <= p.expires_at
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instances: preview generation does not match preview identity');
+END;
+
+CREATE TRIGGER managed_preview_retries_guard_insert
+BEFORE INSERT ON managed_preview_retries
+WHEN NEW.preview_generation_id IS NULL
+  OR NOT EXISTS (
+    SELECT 1 FROM previews p
+    WHERE p.id = NEW.preview_generation_id
+      AND p.id_hash = NEW.preview_id_hash
+      AND p.project_id = NEW.project_id
+      AND p.digest = NEW.digest
+      AND p.expires_at = NEW.expires_at
+      AND p.deleted_at IS NULL
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'managed_preview_retries: preview generation does not match preview identity');
+END;
+
+CREATE TRIGGER managed_preview_retries_guard_update
+BEFORE UPDATE ON managed_preview_retries
+WHEN NEW.preview_id_hash <> OLD.preview_id_hash
+  OR NEW.preview_generation_id IS NULL
+  OR NOT EXISTS (
+    SELECT 1 FROM previews p
+    WHERE p.id = NEW.preview_generation_id
+      AND p.id_hash = NEW.preview_id_hash
+      AND p.project_id = NEW.project_id
+      AND p.digest = NEW.digest
+      AND p.expires_at = NEW.expires_at
+      AND p.deleted_at IS NULL
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'managed_preview_retries: preview generation does not match preview identity');
+END;
+
+CREATE TRIGGER runtime_instances_guard_update
+BEFORE UPDATE ON runtime_instances
+WHEN NEW.id <> OLD.id
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.kind <> OLD.kind
+  OR NEW.digest <> OLD.digest
+  OR NEW.preview_id_hash IS NOT OLD.preview_id_hash
+  OR NEW.preview_generation_id IS NOT OLD.preview_generation_id
+  OR NEW.env_revision <> OLD.env_revision
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+  OR NEW.updated_at < OLD.updated_at
+  OR OLD.status IN ('failed', 'lost', 'destroyed')
+  OR (OLD.was_ready = 1 AND NEW.was_ready = 0)
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instances: identity is immutable and a terminal status is final');
+END;
+`,
+  },
+  {
+    id: "0023_preview_slug_reservations_no_replace",
+    // SQLite REPLACE deletes the conflicting row without firing DELETE triggers when recursive_triggers is off.
+    // Reject a duplicate key in BEFORE INSERT so reservation ownership cannot be replaced in either mode.
+    sql: `
+CREATE TRIGGER preview_slug_reservations_no_replace
+BEFORE INSERT ON preview_slug_reservations
+WHEN EXISTS (
+  SELECT 1 FROM preview_slug_reservations WHERE slug = NEW.slug
+)
+BEGIN
+  SELECT RAISE(ABORT, 'preview_slug_reservations: rows are immutable');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

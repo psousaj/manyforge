@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { AuthConfigError, loadAuthConfig } from "./config";
+import { Client } from "pg";
+import { AuthConfigError, loadAuthConfig, socketDirectoryOf } from "./config";
 
 const URL_OK = "postgres://mf_admin:s3cr3t-pw@db.internal:5432/postgres?sslmode=verify-full";
 const KEY_OK = "ab".repeat(32);
@@ -62,6 +63,17 @@ describe("loadAuthConfig", () => {
     expect(loadAuthConfig({ MANYFORGE_AUTH_DATABASE_URL: URL_OK, MANYFORGE_AUTH_KEY: KEY_OK })).toBeDefined();
   });
 
+  test("rejects duplicate sslmode parameters", () => {
+    const duplicate = "postgres://u:p@127.0.0.1/postgres?sslmode=disable&sslmode=require";
+    // The effective pg-connection-string parser collapses repeated keys; this can silently change TLS behavior.
+    const effective = new Client({ connectionString: duplicate }) as Client & { readonly connectionParameters: { readonly ssl: unknown } };
+    expect(effective.connectionParameters.ssl).toEqual({});
+    expect(problems({
+      MANYFORGE_AUTH_DATABASE_URL: duplicate,
+      MANYFORGE_AUTH_KEY: KEY_OK,
+    })).toHaveLength(1);
+  });
+
   test("a non-loopback host requires sslmode=verify-full; loopback does not", () => {
     const withUrl = (url: string) => ({ MANYFORGE_AUTH_DATABASE_URL: url, MANYFORGE_AUTH_KEY: KEY_OK });
     for (const url of [
@@ -91,9 +103,64 @@ describe("loadAuthConfig", () => {
   });
 
   test("rejects malformed trusted proxies, even when auth is otherwise off", () => {
-    for (const value of ["", "10.0.0.0/8", "proxy.example.com", "1.2.3.4,", "999.1.1.1"]) {
+    for (const value of ["10.0.0.0/8", "proxy.example.com", "1.2.3.4,", "999.1.1.1"]) {
       expect(problems({ MANYFORGE_TRUSTED_PROXIES: value })).toHaveLength(1);
     }
+  });
+
+  test("empty means unset, for each of the three variables", () => {
+    // What a compose file hands over for variables an operator left blank.
+    expect(loadAuthConfig({ MANYFORGE_AUTH_DATABASE_URL: "", MANYFORGE_AUTH_KEY: "", MANYFORGE_TRUSTED_PROXIES: "" })).toBeUndefined();
+    // Proxies are independent of auth being on.
+    expect(loadAuthConfig({ MANYFORGE_AUTH_DATABASE_URL: URL_OK, MANYFORGE_AUTH_KEY: KEY_OK, MANYFORGE_TRUSTED_PROXIES: "" })?.trustedProxies).toEqual([]);
+    // A half-configured pair is still an error: an empty URL beside a real key is a missing password, not "off".
+    expect(problems({ MANYFORGE_AUTH_DATABASE_URL: "", MANYFORGE_AUTH_KEY: KEY_OK })).toEqual(["MANYFORGE_AUTH_DATABASE_URL is required"]);
+    expect(problems({ MANYFORGE_AUTH_DATABASE_URL: URL_OK, MANYFORGE_AUTH_KEY: "" })).toEqual(["MANYFORGE_AUTH_KEY is required"]);
+  });
+
+  test("a percent-encoded socket directory host is local: no TLS needed, sslmode only absent or disable", () => {
+    const withUrl = (url: string) => ({ MANYFORGE_AUTH_DATABASE_URL: url, MANYFORGE_AUTH_KEY: KEY_OK });
+    for (const url of [
+      "postgres://mf_admin:pw@%2Frun%2Fmanyforge-pg/postgres",
+      "postgres://mf_admin:pw@%2Frun%2Fmanyforge-pg/postgres?sslmode=disable",
+      "postgres://mf_admin:pw@%2fvar%2frun%2fpostgresql:5432/postgres",
+    ]) {
+      expect(loadAuthConfig(withUrl(url))?.databaseUrl).toBe(url);
+    }
+    for (const url of [
+      "postgres://mf_admin:pw@%2Frun%2Fmanyforge-pg/postgres?sslmode=require",
+      "postgres://mf_admin:pw@%2Frun%2Fmanyforge-pg/postgres?sslmode=verify-full",
+      "postgres://mf_admin:pw@%2Frun%2Fmanyforge-pg/postgres?sslmode=prefer",
+    ]) {
+      expect(problems(withUrl(url))).toHaveLength(1);
+    }
+  });
+
+  test("socketDirectoryOf accepts only a plain normalized absolute directory written in encoded form", () => {
+    expect(socketDirectoryOf("%2Frun%2Fmanyforge-pg")).toBe("/run/manyforge-pg");
+    expect(socketDirectoryOf("%2Ftmp%2Fa.b_c-d")).toBe("/tmp/a.b_c-d");
+    for (const host of [
+      "db.internal",
+      "127.0.0.1",
+      "/run/manyforge-pg", // a raw path is not a URL host
+      "run%2Fmanyforge-pg", // not absolute
+      "%2Frun%2F..%2Fetc", // dot-dot
+      "%2Frun%2F%2Fpg", // empty segment
+      "%2Frun%2Fpg%2F", // trailing slash
+      "%2F", // the root itself
+      "%2Frun%2Fpg%00x", // NUL
+      "%2Frun%2Fa%20b", // a space
+      "%2Frun%2Fpg%5C", // a backslash
+      "%2Frun%2F%E0%A4%A", // malformed encoding
+    ]) {
+      expect(socketDirectoryOf(host)).toBeUndefined();
+    }
+  });
+
+  test("a hostile host that merely contains an encoded slash is not treated as a socket", () => {
+    const withUrl = (url: string) => ({ MANYFORGE_AUTH_DATABASE_URL: url, MANYFORGE_AUTH_KEY: KEY_OK });
+    // A DNS-looking name with an encoded path in it must still satisfy the TLS rule for remote hosts.
+    expect(problems(withUrl("postgres://u:p@evil.example%2Frun%2Fpg/postgres"))).toHaveLength(1);
   });
 
   test("rejects unknown MANYFORGE_AUTH_* names", () => {

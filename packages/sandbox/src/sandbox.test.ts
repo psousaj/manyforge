@@ -5,6 +5,7 @@ import {
   assertSupportedSpec,
   assertValidSandboxSpec,
   formatSandboxError,
+  isRfc1918Ipv4,
   isSandboxError,
   requiredCapabilities,
   validateSandboxSpec,
@@ -105,6 +106,73 @@ describe("validateSandboxSpec", () => {
     ]);
   });
 
+  test("accepts up to four RFC 1918 private addresses on none and public_internet", () => {
+    expect(validateSandboxSpec(validSpec({ network: { mode: "none", privateAddresses: [] } }))).toEqual([]);
+    expect(
+      validateSandboxSpec(
+        validSpec({ network: { mode: "none", privateAddresses: ["10.250.47.2", "172.16.0.1", "172.31.255.254", "192.168.5.5"] } }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateSandboxSpec(validSpec({ network: { mode: "public_internet", privateAddresses: ["10.0.0.1"] } })),
+    ).toEqual([]);
+  });
+
+  test("rejects private addresses that are not canonical RFC 1918 IPv4 literals", () => {
+    const bad = ["1.1.1.1", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254", "11.0.0.1",
+      "10.0.0.0/32", "10.0.0.0/8", "10.0.0.256", "10.0.0.01", "10.0.0", "10.0.0.1.1", " 10.0.0.1", "example.com", "::1", "::ffff:10.0.0.1", ""];
+    for (const address of bad) {
+      expect(fields(validSpec({ network: { mode: "none", privateAddresses: [address] } }))).toEqual([
+        "network.privateAddresses[0]:invalid_destination",
+      ]);
+    }
+    expect(fields(validSpec({ network: { mode: "none", privateAddresses: [5 as never] } }))).toEqual([
+      "network.privateAddresses[0]:invalid_destination",
+    ]);
+  });
+
+  test("bounds the private address list and rejects duplicates and non-lists", () => {
+    const five = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"];
+    expect(fields(validSpec({ network: { mode: "public_internet", privateAddresses: five } }))).toEqual([
+      "network.privateAddresses:invalid_network",
+    ]);
+    expect(fields(validSpec({ network: { mode: "none", privateAddresses: ["10.0.0.1", "10.0.0.2", "10.0.0.1"] } }))).toEqual([
+      "network.privateAddresses[2]:invalid_network",
+    ]);
+    expect(fields(validSpec({ network: { mode: "none", privateAddresses: "10.0.0.1" as never } }))).toEqual([
+      "network.privateAddresses:invalid_network",
+    ]);
+  });
+
+  test("private addresses are not allowed on an allowlist", () => {
+    const network = {
+      mode: "allowlist",
+      destinations: [{ host: "a.example", port: 443 }],
+      privateAddresses: ["10.0.0.1"],
+    } as never;
+    expect(fields(validSpec({ network }))).toEqual(["network.privateAddresses:invalid_network"]);
+  });
+
+  test("issues never echo a rejected private address", () => {
+    const spec = validSpec({ network: { mode: "none", privateAddresses: ["8.8.4.4"] } });
+    expect(JSON.stringify(validateSandboxSpec(spec))).not.toContain("8.8.4.4");
+    try {
+      assertValidSandboxSpec(spec);
+      throw new Error("expected rejection");
+    } catch (error) {
+      expect((error as Error).message).not.toContain("8.8.4.4");
+    }
+  });
+
+  test("isRfc1918Ipv4 covers the three blocks and their edges", () => {
+    for (const ok of ["10.0.0.0", "10.255.255.255", "172.16.0.0", "172.31.255.255", "192.168.0.0", "192.168.255.255"]) {
+      expect(isRfc1918Ipv4(ok)).toBe(true);
+    }
+    for (const no of ["9.255.255.255", "11.0.0.0", "172.15.255.255", "172.32.0.0", "192.167.255.255", "192.169.0.0", "0.0.0.0", "255.255.255.255", 10, null, undefined]) {
+      expect(isRfc1918Ipv4(no)).toBe(false);
+    }
+  });
+
   test("scopes volumes to the owning project with safe, unique mount paths", () => {
     const mount = { projectId: "proj_1", volumeId: "vol_1", readOnly: false };
     expect(
@@ -173,6 +241,21 @@ describe("capabilities", () => {
       requiredCapabilities(validSpec({ network: { mode: "public_internet" }, ports: [8080] })),
     ).toEqual(["network_public_internet", "expose_port"]);
     expect(requiredCapabilities(validSpec({ ports: [] }))).toEqual(["network_none"]);
+  });
+
+  test("private addresses need network_private_address, an empty list does not", () => {
+    expect(
+      requiredCapabilities(validSpec({ network: { mode: "none", privateAddresses: ["10.250.47.2"] }, ports: [3000] })),
+    ).toEqual(["network_none", "network_private_address", "expose_port"]);
+    expect(
+      requiredCapabilities(validSpec({ network: { mode: "public_internet", privateAddresses: ["10.250.47.2"] } })),
+    ).toEqual(["network_public_internet", "network_private_address"]);
+    expect(requiredCapabilities(validSpec({ network: { mode: "none", privateAddresses: [] } }))).toEqual(["network_none"]);
+    const spec = validSpec({ network: { mode: "none", privateAddresses: ["10.250.47.2"] } });
+    expect(() => assertSupportedSpec(spec, { ...none, network_none: true })).toThrow(
+      expect.objectContaining({ detail: { code: "unsupported_capability", capability: "network_private_address" } }),
+    );
+    expect(() => assertSupportedSpec(spec, { ...none, network_none: true, network_private_address: true })).not.toThrow();
   });
 
   test("fails explicitly instead of silently ignoring an unsupported capability", () => {

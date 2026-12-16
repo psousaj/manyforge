@@ -14,6 +14,14 @@ import {
 import { startFakeS3, type FakeS3 } from "@manyforge/artifacts/test-support";
 import { projectSiteLabel, type HostLayout } from "@manyforge/gateway";
 import { createAuthCrypto, type ProvisionError, type ProvisionResult } from "@manyforge/auth-service";
+import {
+  DEFAULT_DATABASE_QUOTA_BYTES,
+  createAppDatabaseCrypto,
+  deriveAppDatabaseNames,
+  type AppDatabaseCrypto,
+  type AppDatabaseProvisionError,
+  type AppDatabaseProvisionResult,
+} from "@manyforge/app-database";
 import { createSupervisor, hostingConfig, type HostingConfig, type Supervisor } from "@manyforge/hosting";
 import { FakeClock, FakeWorld } from "@manyforge/hosting/test-support";
 import { createSecretBox, type SecretBox } from "@manyforge/secrets";
@@ -21,6 +29,7 @@ import {
   ArtifactRuntimeStore,
   ENV_HKDF_INFO,
   PreviewStore,
+  ProjectAppDatabaseStore,
   ProjectAuthStore,
   ProjectEnvStore,
   ProjectRuntimeStore,
@@ -28,10 +37,11 @@ import {
   RolloutStore,
   RuntimeInstanceStore,
   openStorage,
+  type AppDatabaseScope,
   type Storage,
 } from "@manyforge/storage";
 import type { HostingBackend } from "./hosting-api";
-import type { AuthAdmin } from "./app";
+import type { AppDatabaseAdmin, AuthAdmin } from "./app";
 import type { McpConfig, ServerMode } from "./config";
 import { prepareStagingRoot } from "./mcp-uploads";
 import { FakeDomainProvider, FakeTxtVerifier } from "./domains/testing";
@@ -194,6 +204,138 @@ export function fakeAuthAdmin(storage: Storage, options: { provisionTimeoutMs?: 
   return fake;
 }
 
+/** The password the fake app-database provisioner seals, so a canary test can assert it never leaves a response. */
+export const FAKE_APP_DATABASE_PASSWORD = "CANARY_PASSWORD_3f9a1b2c8d4e5f60718293a4b5c6d7e8";
+/** The gate address the fake provisions with (an RFC 1918 literal). */
+export const FAKE_APP_DATABASE_GATE = { address: "10.250.47.2", port: 5432 } as const;
+export const FAKE_APP_DATABASE_KEY = new Uint8Array(32).fill(11);
+
+/**
+ * The management API's view of the per-project app databases with a real store and real encryption but no PostgreSQL.
+ * It provisions both scopes with `ensureBoth` (single-flight, idempotent, `suspended` refused), records `failed` with a
+ * fixed reason, and supports rotation. The gate and the password never touch PostgreSQL. Tests only.
+ */
+export type FakeAppDatabase = AppDatabaseAdmin & {
+  readonly store: ProjectAppDatabaseStore;
+  readonly crypto: AppDatabaseCrypto;
+  readonly provisionCalls: string[];
+  failWith: AppDatabaseProvisionError | undefined;
+  /** Opens an async window before the intent rows are written; `entered` resolves when the first run reaches it. */
+  holdProvisioning(): { readonly release: () => void; readonly entered: Promise<void> };
+};
+
+export function fakeAppDatabaseAdmin(storage: Storage, options: { provisionTimeoutMs?: number } = {}): FakeAppDatabase {
+  const store = new ProjectAppDatabaseStore(storage.db);
+  const crypto = createAppDatabaseCrypto({ masterKey: FAKE_APP_DATABASE_KEY });
+  let hold: { readonly released: Promise<void>; readonly enter: () => void } | undefined;
+
+  function provision(projectId: string, scope: AppDatabaseScope): Promise<AppDatabaseProvisionResult> {
+    return (async (): Promise<AppDatabaseProvisionResult> => {
+      const current = store.get(projectId, scope);
+      if (current !== undefined && current.deletedAt === null) {
+        if (current.state === "ready") return { ok: true, projectId, scope, alreadyReady: true };
+        if (current.state === "suspended") return { ok: false, error: { code: "suspended" } };
+      }
+      if (hold !== undefined) {
+        hold.enter();
+        await hold.released;
+      }
+      const names = deriveAppDatabaseNames(projectId, scope);
+      const intent = store.ensureIntent(projectId, scope, () => ({
+        dbName: names.database,
+        roleName: names.role,
+        passwordEnc: crypto.seal(FAKE_APP_DATABASE_PASSWORD, { projectId, scope }),
+        keyVersion: crypto.keyVersion,
+        quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES,
+      }));
+      if (!intent.ok) return { ok: false, error: { code: "project_not_found" } };
+      const fresh = store.get(projectId, scope);
+      if (fresh === undefined || fresh.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
+      if (fresh.state === "ready") return { ok: true, projectId, scope, alreadyReady: true };
+      if (fresh.state === "suspended") return { ok: false, error: { code: "suspended" } };
+      const failure = fake.failWith;
+      if (failure !== undefined) {
+        if (failure.code === "provisioning_failed") store.markFailed(projectId, scope, failure.reason);
+        return { ok: false, error: failure };
+      }
+      store.markReady(projectId, scope);
+      return { ok: true, projectId, scope, alreadyReady: false };
+    })();
+  }
+
+  const fake: FakeAppDatabase = {
+    store,
+    crypto,
+    provisionCalls: [],
+    failWith: undefined,
+    ...(options.provisionTimeoutMs !== undefined ? { provisionTimeoutMs: options.provisionTimeoutMs } : {}),
+    envName: "DATABASE_URL",
+    capacityState: () => "ok",
+    setQuota: async (projectId, scope, quotaBytes) => store.setQuota(projectId, scope, quotaBytes),
+    applyQuota: async (projectId, scope) => store.get(projectId, scope),
+    holdProvisioning() {
+      let release!: () => void;
+      let enter!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const entered = new Promise<void>((resolve) => (enter = resolve));
+      const mine = { released, enter };
+      hold = mine;
+      return {
+        entered,
+        release: () => {
+          if (hold === mine) hold = undefined;
+          release();
+        },
+      };
+    },
+    provisioner: {
+      get gate() {
+        return FAKE_APP_DATABASE_GATE;
+      },
+      get defaultQuotaBytes() {
+        return DEFAULT_DATABASE_QUOTA_BYTES;
+      },
+      async ensureBoth(projectId) {
+        fake.provisionCalls.push(projectId);
+        const production = await provision(projectId, "production");
+        const preview = await provision(projectId, "preview");
+        return { production, preview };
+      },
+      reserveBoth(projectId) {
+        for (const scope of ["production", "preview"] as const) {
+          const names = deriveAppDatabaseNames(projectId, scope);
+          const reserved = store.ensureIntent(projectId, scope, () => ({
+            dbName: names.database,
+            roleName: names.role,
+            passwordEnc: crypto.seal(FAKE_APP_DATABASE_PASSWORD, { projectId, scope }),
+            keyVersion: crypto.keyVersion,
+            quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES,
+          }));
+          if (!reserved.ok) return false;
+        }
+        return true;
+      },
+      rotate(projectId, scope) {
+        const current = store.get(projectId, scope);
+        if (current === undefined || current.deletedAt !== null) {
+          return Promise.resolve({ ok: false, error: { code: "project_not_found" } } as AppDatabaseProvisionResult);
+        }
+        if (current.state === "suspended") {
+          return Promise.resolve({ ok: false, error: { code: "suspended" } } as AppDatabaseProvisionResult);
+        }
+        const row = store.beginRotation(projectId, scope, {
+          passwordEnc: crypto.seal(FAKE_APP_DATABASE_PASSWORD, { projectId, scope }),
+          keyVersion: crypto.keyVersion,
+        });
+        if (row === undefined) return Promise.resolve({ ok: false, error: { code: "busy" } } as AppDatabaseProvisionResult);
+        store.markReady(projectId, scope);
+        return Promise.resolve({ ok: true, projectId, scope, alreadyReady: false } as AppDatabaseProvisionResult);
+      },
+    },
+  };
+  return fake;
+}
+
 /**
  * The hosting supervisor over a fake sandbox runtime and a manual clock (tests only): the real supervisor, stores and
  * gateway proxy, but no microVM. Drive it with `settle(promise)`, which advances the fake clock until the promise ends.
@@ -257,6 +399,8 @@ export type EnvOf<A extends AnyArtifactStore> = {
   readonly server: Server;
   /** Present when `setup` was given `authAdmin`. */
   readonly auth?: FakeAuth;
+  /** Present when `setup` was given `appDatabaseAdmin`. */
+  readonly appDatabase?: FakeAppDatabase;
   readonly storage: Storage;
   readonly artifacts: A;
   readonly workDir: string;
@@ -274,6 +418,8 @@ export type Env = EnvOf<ArtifactStore>;
 
 type SetupTuning = TuningOptions & {
     readonly authAdmin?: (storage: Storage) => FakeAuth;
+    /** Turns the per-project app database routes on, over the fake provisioner (ADR 0014). */
+    readonly appDatabaseAdmin?: (storage: Storage) => FakeAppDatabase;
     /** The gateways' `/api/auth` handler (ManyForge Auth's runtime side); without it those paths are 404. */
     readonly auth?: CreateServerOptions["auth"];
     readonly mode?: ServerMode;
@@ -341,7 +487,7 @@ async function buildEnv<A extends AnyArtifactStore>(
   tuning: SetupTuning,
   makeStore: (storeRoot: string, limits: ArtifactLimits) => Promise<A>,
 ): Promise<EnvOf<A>> {
-  const { authAdmin: makeAuth, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, domains: domainsOptions, auth: authRoutes, ...serverTuning } = tuning;
+  const { authAdmin: makeAuth, appDatabaseAdmin: makeAppDatabase, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, domains: domainsOptions, auth: authRoutes, ...serverTuning } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
   const storeRoot = join(workDir, "store");
@@ -357,6 +503,7 @@ async function buildEnv<A extends AnyArtifactStore>(
   const clock = { now: NOW };
   const internalErrors: unknown[] = [];
   const auth = makeAuth?.(storage);
+  const appDatabase = makeAppDatabase?.(storage);
   const envBox = serverTuning.envBox ?? (hostingOptions !== undefined ? testEnvBox() : undefined);
   const hosting =
     hostingOptions === undefined || envBox === undefined
@@ -385,6 +532,7 @@ async function buildEnv<A extends AnyArtifactStore>(
     observePeer: () => undefined, // the default is a line on stderr
     ...(serverTuning.mcp !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     ...(auth !== undefined ? { authAdmin: auth } : {}),
+    ...(appDatabase !== undefined ? { appDatabaseAdmin: appDatabase } : {}),
     ...(authRoutes !== undefined ? { auth: authRoutes } : {}),
     ...serverTuning,
     ...(envBox !== undefined ? { envBox } : {}),
@@ -409,6 +557,7 @@ async function buildEnv<A extends AnyArtifactStore>(
     server,
     ...(hosting !== undefined ? { hosting } : {}),
     ...(auth !== undefined ? { auth } : {}),
+    ...(appDatabase !== undefined ? { appDatabase } : {}),
     storage,
     artifacts,
     workDir,

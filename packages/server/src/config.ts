@@ -196,6 +196,11 @@ export type ServerConfig = {
    * identity comes from auth, and it raises the PostgreSQL connection requirement.
    */
   readonly dataEnabled?: true;
+  /**
+   * Per-project app databases (ADR 0014; `MANYFORGE_APP_DATABASE_ADDRESS`). Present only together with `auth` (the platform PostgreSQL
+   * admin URL) and `artifact-hosting` mode (the secrets key that seals the database passwords, and the workloads that use them).
+   */
+  readonly appDatabase?: AppDatabaseConfig;
   /** TLS termination by Caddy; absent means plain HTTP on the listener only. */
   readonly tls?: TlsConfig;
   /** Artifact blobs in S3-compatible object storage; absent means the filesystem store (the default). */
@@ -207,6 +212,47 @@ export type ServerConfig = {
   /** Customer-owned domains (issue #15); absent means the feature is off (the domain routes answer `503 domains_unavailable`). */
   readonly domains?: DomainsConfig;
 };
+
+export const APP_DATABASE_ENV_NAMES = ["MANYFORGE_APP_DATABASE_ADDRESS"] as const;
+/** The database gate listens on PostgreSQL's usual port; tenants are given an address, never a port (the sandbox opens an address). */
+export const APP_DATABASE_PORT = 5432;
+
+/** Per-project app databases (ADR 0014). */
+export type AppDatabaseConfig = {
+  /** The gate's address as a tenant microVM reaches it: an RFC 1918 IPv4 literal. Tenant connection URLs use it as the host. */
+  readonly address: string;
+  readonly port: typeof APP_DATABASE_PORT;
+};
+
+/** True for a canonical dotted-quad IPv4 literal (no leading zeros) inside 10/8, 172.16/12 or 192.168/16. */
+function isPrivateIpv4(value: string): boolean {
+  if (!/^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/.test(value)) return false;
+  const octets = value.split(".").map(Number);
+  if (octets.some((octet) => octet > 255)) return false;
+  const [a, b] = octets as [number, number, number, number];
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+/**
+ * `MANYFORGE_APP_DATABASE_ADDRESS` (empty = unset = app databases off): the database gate's RFC 1918 IPv4 address. It requires ManyForge
+ * Auth (the platform PostgreSQL URL) and `artifact-hosting` mode (no workload runs without it, and the passwords are sealed with its key).
+ */
+function readAppDatabase(
+  env: Readonly<Record<string, string | undefined>>,
+  mode: string | undefined,
+  auth: AuthConfig | undefined,
+  problems: string[],
+): AppDatabaseConfig | undefined {
+  const value = env.MANYFORGE_APP_DATABASE_ADDRESS;
+  if (value === undefined || value === "") return undefined;
+  if (!isPrivateIpv4(value)) {
+    problems.push("MANYFORGE_APP_DATABASE_ADDRESS must be a private IPv4 address literal (10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16), such as 10.250.47.2");
+    return undefined;
+  }
+  if (auth === undefined) problems.push("MANYFORGE_APP_DATABASE_ADDRESS requires ManyForge Auth (MANYFORGE_AUTH_DATABASE_URL and MANYFORGE_AUTH_KEY)");
+  if (mode !== ARTIFACT_HOSTING_MODE) problems.push(`MANYFORGE_APP_DATABASE_ADDRESS is only used with MANYFORGE_MODE=${ARTIFACT_HOSTING_MODE}; remove it`);
+  return Object.freeze({ address: value, port: APP_DATABASE_PORT });
+}
 
 /** Where the hosting runtime keeps its state under the data root (ADR 0012). Both stay on the data volume. */
 export const BOXLITE_HOME_DIRECTORY = "boxlite";
@@ -259,6 +305,7 @@ const KNOWN = new Set([
   "MANYFORGE_LISTEN_PORT",
   // Owned and validated by @manyforge/auth-service (`loadAuthConfig`).
   ...AUTH_ENV_NAMES,
+  ...APP_DATABASE_ENV_NAMES,
   // Owned and validated by @manyforge/data-service (`readDataEnabled`).
   ...DATA_ENV_NAMES,
   // Owned and validated here (`readTls`).
@@ -350,7 +397,7 @@ const MAX_ALLOWED_ORIGINS = 16;
 /** Same rule and message as the auth config, so the two never disagree and duplicate problems collapse. */
 function readTrustedProxies(env: Readonly<Record<string, string | undefined>>, problems: string[]): readonly string[] {
   const text = env.MANYFORGE_TRUSTED_PROXIES;
-  if (text === undefined) return Object.freeze([]);
+  if (text === undefined || text === "") return Object.freeze([]); // empty means unset, as in the auth config
   const items = text.split(",").map((item) => item.trim());
   if (items.some((item) => item === "" || isIP(item) === 0) || items.length > MAX_PROXIES) {
     const message = `MANYFORGE_TRUSTED_PROXIES must be a comma-separated list of 1-${MAX_PROXIES} IPv4 or IPv6 literals`;
@@ -789,6 +836,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
   const blobStore = readBlobStore(env, problems);
   const secretsKey = readSecretsKey(env, mode, problems);
   const runtime = readRuntime(env, mode, dataRoot, problems);
+  const appDatabase = readAppDatabase(env, mode, auth, problems);
 
   const tls = readTls(env, problems);
   if (tls !== undefined) {
@@ -848,6 +896,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     trustedProxies,
     ...(mcp !== undefined ? { mcp } : {}),
     ...(data.enabled ? { dataEnabled: true as const } : {}),
+    ...(appDatabase !== undefined ? { appDatabase } : {}),
     ...(tls !== undefined ? { tls } : {}),
     ...(blobStore !== undefined ? { blobStore } : {}),
     ...(secretsKey !== undefined ? { secretsKey } : {}),

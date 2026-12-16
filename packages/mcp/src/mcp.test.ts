@@ -15,11 +15,13 @@ const SITE_V1 = { "index.html": "<h1>one</h1>", "_astro/app.css": "body{}", "log
 const SITE_V2 = { ...SITE_V1, "index.html": "<h1>two</h1>" };
 const TOOL_NAMES = [
   "add_domain",
+  "create_database",
   "create_preview",
   "create_project",
   "delete_preview",
   "deploy_preview",
   "get_auth_config",
+  "get_database",
   "get_domain",
   "get_domains",
   "get_logs",
@@ -33,6 +35,7 @@ const TOOL_NAMES = [
   "restart_preview",
   "revoke_preview_access",
   "rollback",
+  "rotate_database_password",
   "set_auth_enabled",
   "set_auth_provider",
   "update_env",

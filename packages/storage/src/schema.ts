@@ -161,6 +161,23 @@ export const previewAccessCodes = sqliteTable("preview_access_codes", {
   revokedAt: integer("revoked_at"),
 });
 
+/** Migration 0020. A slug permanently belongs to one project; ambiguous historical claims are quarantined. */
+export const previewSlugReservations = sqliteTable("preview_slug_reservations", {
+  slug: text("slug").primaryKey(),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "restrict" }),
+  ambiguous: integer("ambiguous", { mode: "boolean" }).notNull(),
+});
+
+/** Migration 0021. Durable, explicit retries for previews still adopting rotated managed credentials. */
+export const managedPreviewRetries = sqliteTable("managed_preview_retries", {
+  previewIdHash: text("preview_id_hash").primaryKey(),
+  previewGenerationId: integer("preview_generation_id").notNull(),
+  projectId: text("project_id").notNull().references(() => projects.id, { onDelete: "restrict" }),
+  digest: text("digest").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const ARTIFACT_RUNTIME_KINDS = ["astro-ssr", "elysia"] as const;
 
 /**
@@ -307,6 +324,54 @@ export const projectData = sqliteTable("project_data", {
   /** Migration 0007. NULL: not held. Otherwise why the project is held out of service. */
   holdReason: text("hold_reason", { enum: PROJECT_DATA_HOLD_REASONS }),
 });
+
+export const APP_DATABASE_SCOPES = ["production", "preview"] as const;
+export type AppDatabaseScope = (typeof APP_DATABASE_SCOPES)[number];
+export const APP_DATABASE_STATES = ["provisioning", "ready", "failed", "suspended"] as const;
+export type AppDatabaseState = (typeof APP_DATABASE_STATES)[number];
+/** The only reasons a provisioning run is recorded as failed (migration 0018's CHECK lists exactly these). */
+export const APP_DATABASE_FAILURE_REASONS = [
+  "postgres_unreachable",
+  "secrets_unreadable",
+  "roles_failed",
+  "database_failed",
+  "database_grants_failed",
+  "settings_failed",
+  "login_probe_failed",
+  "preexisting_state_unsafe",
+  "finalize_failed",
+] as const;
+export type AppDatabaseFailureReason = (typeof APP_DATABASE_FAILURE_REASONS)[number];
+
+/**
+ * Migration 0018. One PostgreSQL database and role per (project, scope) for dynamic workloads (ADR 0014). `passwordEnc` is a
+ * versioned AES-256-GCM envelope (`mfe1.`); the control plane never stores the password in clear. Times are epoch milliseconds.
+ */
+export const projectAppDatabases = sqliteTable(
+  "project_app_databases",
+  {
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
+    scope: text("scope", { enum: APP_DATABASE_SCOPES }).notNull(),
+    dbName: text("db_name").notNull(),
+    roleName: text("role_name").notNull(),
+    state: text("state", { enum: APP_DATABASE_STATES }).notNull(),
+    failureReason: text("failure_reason", { enum: APP_DATABASE_FAILURE_REASONS }),
+    passwordEnc: text("password_enc").notNull(),
+    keyVersion: integer("key_version").notNull(),
+    secretVersion: integer("secret_version").notNull(),
+    sizeBytes: integer("size_bytes"),
+    sizeCheckedAt: integer("size_checked_at"),
+    quotaBytes: integer("quota_bytes").notNull(),
+    /** Migration 0019: durable suspension intent, independent of provisioning state. */
+    quotaSuspended: integer("quota_suspended", { mode: "boolean" }).notNull().default(false),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    deletedAt: integer("deleted_at"),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.scope] })],
+);
 
 export const OAUTH_AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"] as const;
 export type OAuthAuthMethod = (typeof OAUTH_AUTH_METHODS)[number];

@@ -9,6 +9,18 @@
         "typescript": "6.0.3",
       },
     },
+    "packages/app-database": {
+      "name": "@manyforge/app-database",
+      "dependencies": {
+        "@manyforge/auth-service": "workspace:*",
+        "@manyforge/secrets": "workspace:*",
+        "@manyforge/storage": "workspace:*",
+        "pg": "8.23.1",
+      },
+      "devDependencies": {
+        "@types/pg": "8.23.1",
+      },
+    },
     "packages/artifacts": {
       "name": "@manyforge/artifacts",
     },
@@ -124,6 +136,7 @@
     "packages/server": {
       "name": "@manyforge/server",
       "dependencies": {
+        "@manyforge/app-database": "workspace:*",
         "@manyforge/artifacts": "workspace:*",
         "@manyforge/auth-service": "workspace:*",
         "@manyforge/boxlite-runtime": "workspace:*",
@@ -187,6 +200,8 @@
     "@boxlite-ai/boxlite-linux-x64-gnu": ["@boxlite-ai/boxlite-linux-x64-gnu@0.16.4", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-CtZ3MD6nxLjTkF1O9P5olQrFcB69BDKMYZwj5/eZmh+uGS+eaN7+GqJyxxISYFB9LHaauGslCI/xprI0KmjCUA=="],
 
     "@hono/node-server": ["@hono/node-server@2.1.11", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog=="],
+
+    "@manyforge/app-database": ["@manyforge/app-database@workspace:packages/app-database"],
 
     "@manyforge/artifacts": ["@manyforge/artifacts@workspace:packages/artifacts"],
 

@@ -36,6 +36,46 @@ function isDestinationHost(value: unknown): boolean {
   return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$/.test(value);
 }
 
+/** At most this many `network.privateAddresses` per sandbox. */
+export const MAX_PRIVATE_ADDRESSES = 4;
+
+const IPV4_LITERAL = /^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/;
+
+/** The four octets of a canonical dotted-quad IPv4 literal (no CIDR suffix, no leading zeros), or `undefined`. */
+function ipv4Octets(value: unknown): readonly [number, number, number, number] | undefined {
+  if (typeof value !== "string" || !IPV4_LITERAL.test(value)) return undefined;
+  const octets = value.split(".").map(Number);
+  if (octets.some((octet) => octet > 255)) return undefined;
+  return octets as unknown as [number, number, number, number];
+}
+
+/** True for a canonical IPv4 literal inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16 (RFC 1918). */
+export function isRfc1918Ipv4(value: unknown): boolean {
+  const octets = ipv4Octets(value);
+  if (!octets) return false;
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+function validatePrivateAddresses(
+  value: unknown,
+  add: (field: string, reason: SpecIssueReason) => void,
+): void {
+  if (!Array.isArray(value) || value.length > MAX_PRIVATE_ADDRESSES) {
+    add("network.privateAddresses", "invalid_network");
+    return;
+  }
+  const seen = new Set<unknown>();
+  value.forEach((address, index) => {
+    if (!isRfc1918Ipv4(address)) {
+      add(`network.privateAddresses[${index}]`, "invalid_destination");
+    } else if (seen.has(address)) {
+      add(`network.privateAddresses[${index}]`, "invalid_network");
+    }
+    seen.add(address);
+  });
+}
+
 /**
  * Pure structural validation of the invariants documented for create specs.
  * It does not decide policy (which images, how large, which destinations).
@@ -84,8 +124,11 @@ export function validateSandboxSpec(spec: SandboxCreateSpec): readonly SpecIssue
         }
       });
     }
+    if ((network as { privateAddresses?: unknown }).privateAddresses !== undefined) add("network.privateAddresses", "invalid_network");
   } else if (network?.mode !== "none" && network?.mode !== "public_internet") {
     add("network", "invalid_network");
+  } else if (network.privateAddresses !== undefined) {
+    validatePrivateAddresses(network.privateAddresses, add);
   }
 
   if (spec.ports !== undefined) {
@@ -142,6 +185,9 @@ export function requiredCapabilities(spec: SandboxCreateSpec): readonly SandboxC
         ? "network_public_internet"
         : "network_allowlist",
   ];
+  if (spec.network.mode !== "allowlist" && (spec.network.privateAddresses ?? []).length > 0) {
+    required.push("network_private_address");
+  }
   if (spec.volumes.length > 0) required.push("volumes");
   if ((spec.ports ?? []).length > 0) required.push("expose_port");
   return required;

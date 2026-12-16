@@ -135,6 +135,26 @@ export function publicInternetAllowlist(hostAddresses: readonly string[]): strin
   return ipv4Complement([...NON_PUBLIC_IPV4_CIDRS, ...hostAddresses.map((address) => `${address}/32`)]);
 }
 
+/**
+ * gvproxy's virtual network inside every guest: its gateway and DNS (`.1`) and the `.254` alias of the host
+ * (M0: `192.168.127.254:22` reached the host's sshd under the default policy). It is RFC 1918 space but never a
+ * legitimate private destination, so an operator-chosen private address may not be inside it.
+ */
+export const GUEST_VIRTUAL_NETWORK_CIDR = "192.168.127.0/24";
+
+/**
+ * True when an operator-chosen private address must be refused: it is an address of this host or container
+ * (`hostAddresses` holds the discovered ones plus the configured extras) or lies in the guest's virtual network.
+ */
+export function isForbiddenPrivateAddress(address: string, hostAddresses: readonly string[]): boolean {
+  return allowlistContains([GUEST_VIRTUAL_NETWORK_CIDR, ...hostAddresses.map((host) => `${host}/32`)], address);
+}
+
+/** The single-host `allowNet` entries for operator-chosen private addresses (each already validated). */
+export function privateAddressAllowNet(addresses: readonly string[]): string[] {
+  return addresses.map((address) => `${address}/32`);
+}
+
 /** True when the address is allowed by the allowlist, using the same range semantics. */
 export function allowlistContains(allowlist: readonly string[], address: string): boolean {
   const value = parseIpv4(address);

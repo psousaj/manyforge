@@ -35,9 +35,11 @@ function activate(domain: DomainRecord): DomainRecord {
 const exec = (sql: string) => storage.sqlite.exec(sql);
 
 describe("migration 0015", () => {
-  test("is appended after 0014 (0016 follows it) and creates the table with its indexes and triggers", () => {
-    expect(MIGRATIONS.at(-3)?.id).toBe("0015_project_domains");
-    expect(MIGRATIONS.at(-4)?.id).toBe("0014_project_runtime");
+  test("is appended after 0014 with later migrations preserved and creates the table with its indexes and triggers", () => {
+    const domainMigrationIndex = MIGRATIONS.findIndex((migration) => migration.id === "0015_project_domains");
+    expect(domainMigrationIndex).toBeGreaterThan(0);
+    expect(MIGRATIONS[domainMigrationIndex - 1]?.id).toBe("0014_project_runtime");
+    expect(MIGRATIONS[domainMigrationIndex + 1]?.id).toBe("0016_release_source");
     const names = (type: string) =>
       storage.sqlite.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = ? AND tbl_name = 'project_domains'").all(type).map((row) => row.name);
     expect(names("index")).toEqual(expect.arrayContaining(["project_domains_claim", "project_domains_per_project", "project_domains_primary"]));

@@ -18,6 +18,199 @@ const statusOf = (id: string) => h.instances.get(id)?.status;
 const previewRoute = (previewId: string) => h.supervisor.routeFor({ kind: "preview", previewId });
 
 describe("an instance", () => {
+  test("preview runtime expiry stays on the absolute preview deadline when env loading advances time", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "deadline");
+    const { previewId, expiresAt } = h.approve(projectId, digest, 10_000);
+    const actualNow = h.clock.now.bind(h.clock);
+    const originalValues = h.env.values.bind(h.env);
+    h.env.values = ((...args: Parameters<typeof h.env.values>) => {
+      // Model time passing synchronously between admission and the instance insert.
+      h.clock.now = () => actualNow() + 6_000;
+      return originalValues(...args);
+    }) as typeof h.env.values;
+
+    const outcome = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
+    expect(outcome).toMatchObject({ ok: true, state: "starting" });
+    const instanceId = (outcome as { instanceId: string }).instanceId;
+    expect(h.instances.get(instanceId)?.expiresAt).toBe(expiresAt);
+
+    // The VM expires after only the 4 seconds that remained when env loading completed.
+    await h.clock.advance(4_000);
+    expect(h.instances.get(instanceId)?.status).toBe("destroyed");
+    expect(h.supervisor.routeFor({ kind: "preview", previewId })).toEqual({ ok: false, reason: "unknown" });
+  });
+
+  test("crash recovery keeps the persisted preview deadline and expires the recovered VM on it", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "restart-deadline");
+    const { previewId, expiresAt, outcome } = await startPreview(h, projectId, digest, 60_000);
+    const firstId = (outcome as { instanceId: string }).instanceId;
+    expect(h.instances.get(firstId)?.expiresAt).toBe(expiresAt);
+
+    h.instances.markUnfinishedLost();
+    h.restart();
+    const actualNow = h.clock.now.bind(h.clock);
+    const originalValues = h.env.values.bind(h.env);
+    let advanced = false;
+    h.env.values = ((...args: Parameters<typeof h.env.values>) => {
+      if (!advanced) {
+        advanced = true;
+        h.clock.now = () => actualNow() + 6_000;
+      }
+      return originalValues(...args);
+    }) as typeof h.env.values;
+    const report = await h.clock.until(h.supervisor.reconcile());
+    expect(report.previewsRecreated).toHaveLength(1);
+    const recovered = h.instances.forPreview((await import("@manyforge/storage")).hashPreviewId(previewId))
+      .find((instance) => instance.status === "ready");
+    expect(recovered?.expiresAt).toBe(expiresAt);
+
+    await h.clock.advance(expiresAt - h.clock.now());
+    expect(h.instances.get(recovered!.id)?.status).toBe("destroyed");
+    expect(h.supervisor.routeFor({ kind: "preview", previewId })).toEqual({ ok: false, reason: "unknown" });
+  });
+
+  test("crash recovery preserves the 24-hour instance cap at hour 23 of a seven-day preview", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "long-preview-recovery");
+    const { previewId, expiresAt, outcome } = await startPreview(h, projectId, digest, 7 * 24 * 60 * 60 * 1000);
+    const firstId = (outcome as { instanceId: string }).instanceId;
+    const originalDeadline = h.instances.get(firstId)!.expiresAt;
+    expect(originalDeadline).toBeLessThan(expiresAt);
+    expect(expiresAt - originalDeadline).toBe(6 * 24 * 60 * 60 * 1000);
+
+    h.instances.markUnfinishedLost();
+    h.restart();
+    await h.clock.advance(23 * 60 * 60 * 1000);
+    const report = await h.clock.until(h.supervisor.reconcile());
+
+    expect(report.previewsRecreated).toHaveLength(1);
+    const recovered = h.instances.forPreview((await import("@manyforge/storage")).hashPreviewId(previewId))
+      .find((instance) => instance.status === "ready");
+    expect(recovered?.expiresAt).toBe(originalDeadline);
+    expect(recovered?.expiresAt).toBeLessThan(expiresAt);
+  });
+
+  test("crash recovery skips an instance whose persisted 24-hour cap elapsed but explicit restart renews it", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "expired-recovery");
+    const { previewId, expiresAt, outcome } = await startPreview(h, projectId, digest, 7 * 24 * 60 * 60 * 1000);
+    const firstId = (outcome as { instanceId: string }).instanceId;
+    const originalDeadline = h.instances.get(firstId)!.expiresAt;
+
+    h.instances.markUnfinishedLost();
+    h.restart();
+    await h.clock.advance(25 * 60 * 60 * 1000);
+    const report = await h.clock.until(h.supervisor.reconcile());
+    expect(report.previewsPaused).toContain((await import("@manyforge/storage")).hashPreviewId(previewId));
+    expect(h.instances.forPreview((await import("@manyforge/storage")).hashPreviewId(previewId))
+      .filter((instance) => instance.id !== firstId)).toHaveLength(0);
+
+    const explicit = await h.supervisor.restartPreview(previewId);
+    expect(explicit).toMatchObject({ ok: true, state: "starting" });
+    const newId = (explicit as { instanceId: string }).instanceId;
+    expect(h.instances.get(newId)?.expiresAt).toBe(Math.min(expiresAt, h.clock.now() + PREVIEW_MAX_LIFETIME_MS));
+    expect(h.instances.get(newId)?.expiresAt).toBeGreaterThan(originalDeadline);
+  });
+
+  test("a runtime created after preview deletion is destroyed once without start or delivery", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "late-create-delete");
+    const { previewId, expiresAt } = h.approve(projectId, digest);
+    const originalCreate = h.world.runtime.create;
+    let releaseCreate!: () => void;
+    let enteredCreate!: () => void;
+    const createEntered = new Promise<void>((resolve) => { enteredCreate = resolve; });
+    const createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+    h.world.runtime.create = async (spec) => {
+      enteredCreate();
+      await createGate;
+      return originalCreate(spec);
+    };
+
+    const generationId = h.previews.resolve(previewId)!.generationId;
+    await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
+    await createEntered;
+    h.previews.deleteForProject(projectId, previewId);
+    await h.supervisor.previewDeleted(previewId, generationId);
+    releaseCreate();
+    await h.clock.until(h.supervisor.idle());
+
+    expect(h.world.created).toHaveLength(1);
+    expect(h.world.destroyed).toHaveLength(1);
+    expect(h.world.serveCalls).toHaveLength(0);
+    expect(h.world.deliveries).toHaveLength(0);
+    expect(h.events.filter((event) => event.event === "destroy_failed")).toHaveLength(0);
+  });
+
+  test("a runtime created after preview expiry is destroyed once without start or delivery", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "late-create-expiry");
+    const { previewId, expiresAt } = h.approve(projectId, digest, 1_000);
+    const originalCreate = h.world.runtime.create;
+    h.world.runtime.destroy = async () => { throw new Error("destroy failed"); };
+    let releaseCreate!: () => void;
+    let enteredCreate!: () => void;
+    const createEntered = new Promise<void>((resolve) => { enteredCreate = resolve; });
+    const createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+    h.world.runtime.create = async (spec) => {
+      enteredCreate();
+      await createGate;
+      return originalCreate(spec);
+    };
+
+    await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
+    await createEntered;
+    await h.clock.advance(1_000);
+    releaseCreate();
+    await h.clock.until(h.supervisor.idle());
+
+    expect(h.world.created).toHaveLength(1);
+    expect(h.world.destroyed).toHaveLength(0);
+    expect(h.world.serveCalls).toHaveLength(0);
+    expect(h.world.deliveries).toHaveLength(0);
+    expect(h.events.filter((event) => event.event === "destroy_failed")).toMatchObject([
+      { event: "destroy_failed", instanceId: expect.any(String), projectId },
+    ]);
+  });
+
+  test("reused slug generations never share or stale-delete an instance, even for the same digest", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "same-bytes");
+    const first = await startPreview(h, projectId, digest, undefined, "same-review");
+    const oldGeneration = h.previews.resolve("same-review")!.generationId;
+    const oldRoute = previewRoute(first.previewId);
+    expect(oldRoute.ok).toBe(true);
+    if (oldRoute.ok) oldRoute.release();
+
+    expect(h.previews.deleteForProject(projectId, first.previewId)).toBe(true);
+    await h.supervisor.previewDeleted(first.previewId, oldGeneration);
+    const second = await startPreview(h, projectId, digest, undefined, "same-review");
+    const newGeneration = h.previews.resolve("same-review")!.generationId;
+    expect(newGeneration).not.toBe(oldGeneration);
+
+    // A delayed deletion targeting the first generation cannot remove the replacement's VM.
+    await h.supervisor.previewDeleted(first.previewId, oldGeneration);
+    expect(h.supervisor.routeFor({
+      kind: "preview",
+      previewId: second.previewId,
+      previewGenerationId: oldGeneration,
+    })).toEqual({ ok: false, reason: "unknown" });
+    const replacement = previewRoute(second.previewId);
+    expect(replacement).toMatchObject({ ok: true, liveDigest: digest });
+    if (replacement.ok) replacement.release();
+    expect(h.instances.forPreview((await import("@manyforge/storage")).hashPreviewId("same-review"))
+      .filter((instance) => instance.previewGenerationId === newGeneration && instance.status === "ready")).toHaveLength(1);
+  });
+
   test("is one sandbox owned by rin_<id>, from the catalog image, with the descriptor port and the lean budget", async () => {
     h = await harness();
     const project = h.project();

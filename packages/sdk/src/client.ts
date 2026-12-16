@@ -77,7 +77,7 @@ export type UploadedArtifact = {
 };
 export type EnvScopeName = "preview" | "production";
 /** One scope's environment as the API reports it: names only, never a value, a length or a fingerprint. */
-export type EnvScopeInfo = { scope: EnvScopeName; revision: number; updatedAt: string | null; names: string[] };
+export type EnvScopeInfo = { scope: EnvScopeName; revision: number; updatedAt: string | null; names: string[]; /** Names the platform manages (the app database's `DATABASE_URL`); present only when a database exists. */ managed?: string[] };
 export type EnvListing = { scopes: EnvScopeInfo[] };
 /**
  * `updated` lists the scopes this call created a new revision for. `rollout` (dynamic hosting only) is the
@@ -239,6 +239,33 @@ export type AuthProviderCredentials = {
   /** Default true. */
   readonly enabled?: boolean;
 };
+export type AppDatabaseScopeName = "production" | "preview";
+export type AppDatabaseState = "provisioning" | "ready" | "failed" | "suspended";
+/** One scope of the project's app database. The URL is redacted (`:****@`): the password is never returned. */
+export type AppDatabaseScopeInfo = {
+  name: string;
+  /** The provisioning lifecycle. Workload adoption of the credential is `convergence`, not `state`. */
+  state: AppDatabaseState;
+  url: string;
+  sizeBytes: number | null;
+  measurementStale: boolean;
+  /** `converged` when every running workload uses the current credential version; `not_running` when none runs. */
+  convergence: "converged" | "converging" | "not_running";
+  quotaBytes: number;
+  quotaWarning: boolean;
+  connectionLimit: number;
+  envName: string;
+};
+/**
+ * A project's app databases, per scope; `null` for a scope that has none. `state: "converging"` is present only on
+ * the `202` of a rotation: the credential already changed but running workloads have not all adopted it. Poll
+ * `getDatabase` after `Retry-After` instead of rotating again.
+ */
+export type AppDatabaseView = {
+  production: AppDatabaseScopeInfo | null;
+  preview: AppDatabaseScopeInfo | null;
+  state?: "converging";
+};
 /** A custom domain's lifecycle state. Only `active` serves traffic. */
 export type DomainState = "pending_verification" | "verifying" | "active" | "failed" | "removed";
 export type DomainFailureReason = "verification_expired" | "activation_timeout" | "dns_moved" | "provider_blocked" | "claimed_elsewhere";
@@ -368,13 +395,44 @@ function envScopeInfo(value: unknown): EnvScopeInfo {
   const scope = str(o, "scope");
   if (scope !== "preview" && scope !== "production") return invalidResponse("scope");
   if (!Number.isSafeInteger(o.revision) || (o.revision as number) < 0) return invalidResponse("revision");
-  return { scope, revision: o.revision as number, updatedAt: nullableStr(o, "updatedAt"), names: strings(o.names, "names") };
+  return {
+    scope,
+    revision: o.revision as number,
+    updatedAt: nullableStr(o, "updatedAt"),
+    names: strings(o.names, "names"),
+    ...(o.managed !== undefined ? { managed: strings(o.managed, "managed") } : {}),
+  };
 }
 
 function envListing(value: unknown): EnvListing {
   const o = rec(value, "env");
   if (!Array.isArray(o.scopes)) return invalidResponse("scopes");
   return { scopes: o.scopes.map(envScopeInfo) };
+}
+
+const APP_DATABASE_STATES: readonly AppDatabaseState[] = ["provisioning", "ready", "failed", "suspended"];
+function appDatabaseScopeInfo(value: unknown): AppDatabaseScopeInfo {
+  const o = rec(value, "database scope");
+  return {
+    name: str(o, "name"),
+    state: oneOf(o, "state", APP_DATABASE_STATES),
+    url: str(o, "url"),
+    sizeBytes: o.sizeBytes === null ? null : int(o, "sizeBytes"),
+    measurementStale: bool(o, "measurementStale"),
+    convergence: oneOf(o, "convergence", ["converged", "converging", "not_running"] as const),
+    quotaBytes: int(o, "quotaBytes"),
+    quotaWarning: o.quotaWarning === undefined ? false : bool(o, "quotaWarning"),
+    connectionLimit: int(o, "connectionLimit"),
+    envName: str(o, "envName"),
+  };
+}
+function appDatabaseView(value: unknown): AppDatabaseView {
+  const o = rec(value, "database");
+  return {
+    production: o.production === null ? null : appDatabaseScopeInfo(o.production),
+    preview: o.preview === null ? null : appDatabaseScopeInfo(o.preview),
+    ...(o.state === "converging" ? { state: "converging" as const } : {}),
+  };
 }
 
 /** Validates the update locally. Messages never include a name or a value the caller passed. */
@@ -1035,6 +1093,47 @@ export function createClient(options: ClientOptions) {
       const segment = projectSegment(projectId);
       authProviderArg(provider);
       await json("DELETE", `/v1/projects/${segment}/auth/providers/${provider}`, undefined, opts);
+    },
+
+    /**
+     * Provisions the project's app databases (production and preview), idempotently. The workload reads
+     * `process.env.DATABASE_URL`; the password is never returned (the URL is redacted). Call it before deploying an
+     * Astro SSR or Elysia app that needs a database. Errors: `env_name_conflict` (the project set `DATABASE_URL`
+     * itself: `updateEnv` unset it first), `app_database_capacity` (the quota budget is exhausted), and the
+     * `502`/`504`/`503` provisioning failures.
+     */
+    async createDatabase(projectId: string, opts?: RequestOptions): Promise<AppDatabaseView> {
+      const segment = projectSegment(projectId);
+      return appDatabaseView((await json("POST", `/v1/projects/${segment}/database`, undefined, opts)).json);
+    },
+
+    /** Read-only. The project's app databases per scope (`null` for a scope that has none). Never a password. */
+    async getDatabase(projectId: string, opts?: RequestOptions): Promise<AppDatabaseView> {
+      const segment = projectSegment(projectId);
+      return appDatabaseView((await json("GET", `/v1/projects/${segment}/database`, undefined, opts)).json);
+    },
+
+    /**
+     * Destructive to running workloads: rotates one scope's database password. The stored password is replaced and
+     * applied to PostgreSQL, then the running instances are rolled forward (production is recycled, previews are
+     * restarted) so none keeps the old one. The call returns through the deadline when every workload adopted it.
+     * When the credential changed but a workload did not, it resolves with `state: "converging"` (the API's `202`):
+     * wait `Retry-After`, then poll `getDatabase` until `convergence` is `converged` or `not_running`; do not rotate
+     * again just to check status. A `504 app_database_provisioning_timeout` means the rotation may still be running:
+     * poll, never repeat the rotation for status. The password is never returned.
+     */
+    async rotateDatabasePassword(projectId: string, scope: AppDatabaseScopeName, opts?: RequestOptions): Promise<AppDatabaseView> {
+      const segment = projectSegment(projectId);
+      if (scope !== "production" && scope !== "preview") invalidArgument("scope must be production or preview");
+      return appDatabaseView((await json("POST", `/v1/projects/${segment}/database/rotate`, { scope }, opts)).json);
+    },
+
+    /** Operator-only: change one scope's storage quota. Raising a suspended database above its measured size resumes it. */
+    async setDatabaseQuota(projectId: string, scope: AppDatabaseScopeName, quotaBytes: number, opts?: RequestOptions): Promise<AppDatabaseView> {
+      const segment = projectSegment(projectId);
+      if (scope !== "production" && scope !== "preview") invalidArgument("scope must be production or preview");
+      if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 1024 * 1024) invalidArgument("quotaBytes must be an integer of at least 1 MiB");
+      return appDatabaseView((await json("POST", `/v1/projects/${segment}/database/quota`, { scope, quotaBytes }, opts)).json);
     },
 
     /**

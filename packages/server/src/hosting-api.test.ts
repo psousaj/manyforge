@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { PreviewStore, ReleaseStore } from "@manyforge/storage";
 import { createServer } from "./server";
 import { projectSiteLabel } from "@manyforge/gateway";
-import { api, call, createProject, MGMT, setup, uploadInit, type Env } from "./test-support";
+import { api, call, createProject, fakeAppDatabaseAdmin, MGMT, setup, uploadInit, type Env } from "./test-support";
 import { encodeArtifactUpload } from "./upload-format";
 
 const DESCRIPTOR = {
@@ -36,8 +36,15 @@ afterEach(async () => {
   env = undefined;
 });
 
-async function start(hosting: NonNullable<Parameters<typeof setup>[0]>["hosting"] = {}): Promise<Fixture> {
-  env = (await setup({ mode: "artifact-hosting", hosting })) as Fixture;
+async function start(
+  hosting: NonNullable<Parameters<typeof setup>[0]>["hosting"] = {},
+  withAppDatabase = false,
+): Promise<Fixture> {
+  env = (await setup({
+    mode: "artifact-hosting",
+    hosting,
+    ...(withAppDatabase ? { appDatabaseAdmin: (storage) => fakeAppDatabaseAdmin(storage) } : {}),
+  })) as Fixture;
   return env;
 }
 
@@ -149,6 +156,78 @@ describe("previews of dynamic artifacts", () => {
     await rest(e, token, "PATCH", `/v1/projects/${id}/env`, { scope: "preview", set: { DATABASE_URL: "test-value-2" } });
     expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).status).toBe(201);
   });
+
+  for (const failure of ["returned failure", "thrown failure"] as const) {
+    test(`a delayed failed start only cleans up its own preview generation (${failure})`, async () => {
+      const e = await start();
+      const { id, token } = await createProject(e);
+      const digest = await uploadSite(e, id, token, site("same-bytes"));
+      let enteredResolve!: () => void;
+      const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+      let releaseResolve!: () => void;
+      const held = new Promise<void>((resolve) => { releaseResolve = resolve; });
+      const supervisor = e.hosting.supervisor;
+      const originalStart = supervisor.previewCreated.bind(supervisor);
+      let holdFirstStart = true;
+      supervisor.previewCreated = async (args) => {
+        if (holdFirstStart) {
+          holdFirstStart = false;
+          enteredResolve();
+          await held;
+          if (failure === "thrown failure") throw new Error("simulated startup failure");
+          return originalStart(args);
+        }
+        return originalStart(args);
+      };
+
+      const firstCreate = api(e.server, `/v1/projects/${id}/previews`, token, "POST", {
+        digest,
+        ttlSeconds: 3600,
+        slug: "same-review",
+      });
+      await entered;
+      const firstGeneration = e.storage.sqlite.query<{ id: number }, [string]>(
+        "SELECT id FROM previews WHERE slug = ? AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
+      ).get("same-review")?.id;
+      expect(firstGeneration).toBeDefined();
+
+      expect((await api(e.server, `/v1/projects/${id}/previews/same-review`, token, "DELETE")).status).toBe(204);
+      const replacement = await rest(e, token, "POST", `/v1/projects/${id}/previews`, {
+        digest,
+        ttlSeconds: 3600,
+        slug: "same-review",
+      });
+      expect(replacement.status).toBe(201);
+      const secondGeneration = e.storage.sqlite.query<{ id: number }, [string]>(
+        "SELECT id FROM previews WHERE slug = ? AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
+      ).get("same-review")?.id;
+      expect(secondGeneration).toBeDefined();
+      expect(secondGeneration).not.toBe(firstGeneration);
+      if (secondGeneration === undefined) throw new Error("replacement generation missing");
+
+      releaseResolve();
+      const failed = await firstCreate;
+      expect(failed.status).toBe(failure === "thrown failure" ? 500 : 404);
+      if (failure === "thrown failure") {
+        expect(e.internalErrors.some((error) => String(error).includes("simulated startup failure"))).toBe(true);
+        e.internalErrors.length = 0; // This is the deliberately injected internal failure.
+      }
+      await waitFor(e, async () => {
+        const state = await previewState(e, id, token, "same-review");
+        return state === "ready" ? true : undefined;
+      });
+      const stillThere = await api(e.server, `/v1/projects/${id}/previews/same-review`, token);
+      expect(stillThere.status).toBe(200);
+      expect(stillThere.json.instance.state).toBe("ready");
+      const routed = e.hosting.supervisor.routeFor({
+        kind: "preview",
+        previewId: "same-review",
+        previewGenerationId: secondGeneration,
+      });
+      expect(routed).toMatchObject({ ok: true, liveDigest: digest });
+      if (routed.ok) routed.release();
+    });
+  }
 
   test("too many preview starts for one project is 429 too_many_previews with Retry-After, and the preview is not created", async () => {
     const e = await start({ config: { maxInstances: 16, maxMemoryMiB: 8192 } });
@@ -416,7 +495,8 @@ describe("runtime, logs and rollouts", () => {
     const { id, token, digest } = await liveRelease(e);
     const view = await api(e.server, `/v1/projects/${id}/runtime`, token);
     expect(view.status).toBe(200);
-    expect(Object.keys(view.json).sort()).toEqual(["egress", "instances", "lastRollout", "production"]);
+    expect(Object.keys(view.json).sort()).toEqual(["databases", "egress", "instances", "lastRollout", "production"]);
+    expect(view.json.databases).toBeNull();
     expect(view.json).toMatchObject({ egress: "none", production: { digest, dynamic: true, state: "ready", instance: { kind: "production", digest, state: "ready" } } });
     expect(view.json.instances.length).toBeGreaterThanOrEqual(1);
 
@@ -433,6 +513,15 @@ describe("runtime, logs and rollouts", () => {
     expect((await api(e.server, "/v1/runtime", undefined)).status).toBe(401);
     const other = await createProject(e);
     expect((await api(e.server, `/v1/projects/${id}/runtime`, other.token)).status).toBe(404);
+  });
+
+  test("the project runtime view includes app database quota warning status", async () => {
+    const e = await start({}, true);
+    const { id, token } = await liveRelease(e);
+    await api(e.server, `/v1/projects/${id}/database`, token, "POST");
+    e.appDatabase!.store.recordSize(id, "production", Math.ceil(1024 ** 3 * 0.8));
+    const status = await api(e.server, `/v1/projects/${id}/runtime`, token);
+    expect(status.json.databases.production).toMatchObject({ quotaWarning: true, state: "ready" });
   });
 
   test("without a hosting backend the runtime routes are 503 runtime_unavailable and a dynamic digest cannot be previewed or published", async () => {

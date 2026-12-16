@@ -17,6 +17,7 @@ import {
   createSupervisor,
   httpHealthProbe,
   systemClock,
+  type ManagedEnvSource,
   type ReconcileReport,
   type Supervisor,
 } from "@manyforge/hosting";
@@ -40,7 +41,7 @@ export type HostingRuntime = {
   readonly backend: HostingBackend;
   readonly supervisor: Supervisor;
   /** Recreates what SQLite says should run. Resolves with the report; never rejects (a failure is logged and reported). */
-  reconcile(): Promise<ReconcileReport | undefined>;
+  reconcile(managedCredentialsReady?: Promise<unknown>): Promise<ReconcileReport | undefined>;
   /** Stops the supervisor's timers, waits for a reconcile in flight, then closes the adapter (VMs end with it). */
   close(): Promise<void>;
 };
@@ -51,6 +52,8 @@ export type HostingRuntimeInput = {
   readonly storage: Storage;
   readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
   readonly envBox: SecretBox;
+  /** The app database's `DATABASE_URL` (ADR 0014); absent means no managed variable. */
+  readonly managed?: ManagedEnvSource;
   readonly log?: (line: string) => void;
 };
 
@@ -125,6 +128,7 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       releases: new ReleaseStore(storage.db),
       previews: new PreviewStore(storage.db),
       env: new ProjectEnvStore(storage.db, input.envBox),
+      ...(input.managed !== undefined ? { managed: input.managed } : {}),
       projectRuntime,
       config: runtime.hosting,
       clock: systemClock,
@@ -155,8 +159,8 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       host,
       maxRequestBytes: runtime.maxRequestBytes,
     },
-    reconcile() {
-      reconciling ??= supervisor.reconcile().then(
+    reconcile(managedCredentialsReady) {
+      reconciling ??= supervisor.reconcile({ ...(managedCredentialsReady !== undefined ? { managedCredentialsReady } : {}) }).then(
         (report) => {
           log(
             `manyforge-runtime: reconciled: ${report.productionRecreated.length} production and ${report.previewsRecreated.length} preview instances recreated, ` +

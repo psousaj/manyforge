@@ -86,9 +86,9 @@ describe("remote MCP end to end, with the SDK client", () => {
     expect(provider.saved?.access_token).toMatch(/^mfat_/);
     const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
     expect(names).toEqual([
-      "abort_upload", "add_domain", "begin_upload", "create_preview", "create_project", "delete_preview", "finish_upload", "get_auth_config", "get_domain", "get_domains", "get_guide",
+      "abort_upload", "add_domain", "begin_upload", "create_database", "create_preview", "create_project", "delete_preview", "finish_upload", "get_auth_config", "get_database", "get_domain", "get_domains", "get_guide",
       "get_logs", "get_releases", "get_rollout", "get_runtime_status", "list_env", "list_oauth_clients", "publish", "put_files", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_oauth_client", "revoke_preview_access", "rollback",
-      "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
+      "rotate_database_password", "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");

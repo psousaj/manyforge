@@ -38,6 +38,7 @@ describe("capabilities and spec policy", () => {
     expect(await runtime.capabilities()).toEqual({
       exec: true, copy_in: true, copy_out: true, expose_port: true, stats: true, serve: true,
       volumes: false, network_allowlist: false, network_none: true, network_public_internet: true,
+      network_private_address: true,
     });
   });
 
@@ -151,6 +152,76 @@ describe("BoxLite options", () => {
       expect(allowlistContains(allow, blocked)).toBe(false);
     }
     expect(JSON.stringify(allow)).not.toContain("example.com"); // never a hostname rule
+  });
+
+  const GATE = "10.250.47.2";
+  const allowNetOf = (h: Harness): string[] => {
+    const outbound = h.fake.createCalls[0]!.network.outbound;
+    return outbound.mode === "enabled" ? outbound.allowNet : [];
+  };
+
+  test("none with ports and private addresses allows exactly those /32s, replacing the sink", async () => {
+    const h = make();
+    await (await h.open()).create(spec({ ports: [3000], network: { mode: "none", privateAddresses: [GATE, "172.20.0.9"] } }));
+    expect(h.fake.createCalls[0]?.network).toEqual({ outbound: { mode: "enabled", allowNet: [`${GATE}/32`, "172.20.0.9/32"] } });
+    expect(h.fake.createCalls[0]?.ports).toEqual([{ guestPort: 3000, protocol: "tcp", hostIp: "127.0.0.1" }]);
+  });
+
+  test("none with ports and an empty private list keeps the deny-all sink", async () => {
+    const h = make();
+    await (await h.open()).create(spec({ ports: [3000], network: { mode: "none", privateAddresses: [] } }));
+    expect(h.fake.createCalls[0]?.network).toEqual({ outbound: { mode: "enabled", allowNet: ["192.0.2.1/32"] } });
+  });
+
+  test("none without ports but with a private address gets a NIC restricted to it; with none it stays disabled", async () => {
+    const h = make();
+    await (await h.open()).create(spec({ network: { mode: "none", privateAddresses: [GATE] } }));
+    expect(h.fake.createCalls[0]?.network).toEqual({ outbound: { mode: "enabled", allowNet: [`${GATE}/32`] } });
+    expect(h.fake.createCalls[0]?.ports).toBeUndefined();
+    const h2 = make();
+    await (await h2.open()).create(spec({ network: { mode: "none", privateAddresses: [] } }));
+    expect(h2.fake.createCalls[0]?.network).toEqual({ outbound: { mode: "disabled" } });
+  });
+
+  test("public_internet plus private addresses is the public complement plus those /32s, nothing else private", async () => {
+    const h = make();
+    await (await h.open()).create(spec({ network: { mode: "public_internet", privateAddresses: [GATE] } }));
+    const allow = allowNetOf(h);
+    expect(allow).toContain(`${GATE}/32`);
+    expect(allow.at(-1)).toBe(`${GATE}/32`);
+    expect(allowlistContains(allow, GATE)).toBe(true);
+    expect(allowlistContains(allow, "1.1.1.1")).toBe(true);
+    for (const blocked of ["10.250.47.1", "10.250.47.3", "10.250.47.11", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "127.0.0.1", "192.168.127.254"]) {
+      expect(allowlistContains(allow, blocked)).toBe(false);
+    }
+  });
+
+  test("refuses an address of this host or container and the guest's virtual network", async () => {
+    const h = make();
+    const runtime = await h.open({ extraExcludedAddresses: ["10.250.47.3"] });
+    for (const address of ["10.250.47.3", "192.168.127.1", "192.168.127.254"]) {
+      const error = await rejectsWith(runtime.create(spec({ network: { mode: "none", privateAddresses: [GATE, address] } })), "invalid_spec");
+      expect(error.detail).toEqual({ code: "invalid_spec", issues: [{ field: "network.privateAddresses[1]", reason: "invalid_destination" }] });
+      expect(error.message).not.toContain(address);
+    }
+    expect(h.fake.createCalls).toEqual([]);
+  });
+
+  test("refuses malformed private addresses before BoxLite is called", async () => {
+    const h = make();
+    const runtime = await h.open();
+    for (const privateAddresses of [["1.1.1.1"], ["10.0.0.0/8"], ["10.0.0.1/32"], ["example.com"], ["10.0.0.01"], ["::1"], ["10.0.0.1", "10.0.0.1"], ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"]]) {
+      await rejectsWith(runtime.create(spec({ network: { mode: "public_internet", privateAddresses } })), "invalid_spec");
+    }
+    expect(h.fake.createCalls).toEqual([]);
+  });
+
+  test("a private address makes a different spec for the same owner a conflict, the same spec is the same sandbox", async () => {
+    const h = make();
+    const runtime = await h.open();
+    const first = await runtime.create(spec({ network: { mode: "none", privateAddresses: [GATE] } }));
+    expect((await runtime.create(spec({ network: { mode: "none", privateAddresses: [GATE] } }))).id).toBe(first.id);
+    await rejectsWith(runtime.create(spec({ network: { mode: "none" } })), "conflict");
   });
 });
 
