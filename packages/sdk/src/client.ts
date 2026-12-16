@@ -244,17 +244,23 @@ export type AppDatabaseState = "provisioning" | "ready" | "failed" | "suspended"
 /** One scope of the project's app database. The URL is redacted (`:****@`): the password is never returned. */
 export type AppDatabaseScopeInfo = {
   name: string;
+  /** The provisioning lifecycle. Workload adoption of the credential is `convergence`, not `state`. */
   state: AppDatabaseState;
   url: string;
   sizeBytes: number | null;
   measurementStale: boolean;
+  /** `converged` when every running workload uses the current credential version; `not_running` when none runs. */
   convergence: "converged" | "converging" | "not_running";
   quotaBytes: number;
   quotaWarning: boolean;
   connectionLimit: number;
   envName: string;
 };
-/** A project's app databases, per scope; `null` for a scope that has none. */
+/**
+ * A project's app databases, per scope; `null` for a scope that has none. `state: "converging"` is present only on
+ * the `202` of a rotation: the credential already changed but running workloads have not all adopted it. Poll
+ * `getDatabase` after `Retry-After` instead of rotating again.
+ */
 export type AppDatabaseView = {
   production: AppDatabaseScopeInfo | null;
   preview: AppDatabaseScopeInfo | null;
@@ -1110,7 +1116,11 @@ export function createClient(options: ClientOptions) {
     /**
      * Destructive to running workloads: rotates one scope's database password. The stored password is replaced and
      * applied to PostgreSQL, then the running instances are rolled forward (production is recycled, previews are
-     * restarted) so none keeps the old one. The password is never returned.
+     * restarted) so none keeps the old one. The call returns through the deadline when every workload adopted it.
+     * When the credential changed but a workload did not, it resolves with `state: "converging"` (the API's `202`):
+     * wait `Retry-After`, then poll `getDatabase` until `convergence` is `converged` or `not_running`; do not rotate
+     * again just to check status. A `504 app_database_provisioning_timeout` means the rotation may still be running:
+     * poll, never repeat the rotation for status. The password is never returned.
      */
     async rotateDatabasePassword(projectId: string, scope: AppDatabaseScopeName, opts?: RequestOptions): Promise<AppDatabaseView> {
       const segment = projectSegment(projectId);

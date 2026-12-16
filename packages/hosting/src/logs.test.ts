@@ -321,6 +321,37 @@ describe("a supervised instance's logs", () => {
     expect(["retained", "persisted"]).toContain(snapshot.source);
     expect(snapshot.lines.map((l) => l.text).some((t) => t.includes("booting"))).toBe(true);
   });
+
+  test("persisted failed preview logs follow the exact current generation after retained rings expire", async () => {
+    h = await harness();
+    const project = h.project();
+    const digest = await h.dynamicArtifact(project, "reused-preview-logs", { health: { path: "/healthz", timeoutSeconds: 5 } });
+    const currentHarness = h;
+    const world = currentHarness.world;
+    let boot = "old-generation";
+    world.onServed = (id) => {
+      world.setHealth(id, 500);
+      world.emit(id, "stdout", `${boot}\n`);
+    };
+    const old = await startPreview(currentHarness, project, digest, 3 * 60 * 60 * 1000, "reused-logs");
+    const oldGeneration = currentHarness.previews.resolve(old.previewId)!.generationId;
+    currentHarness.previews.deleteForProject(project, old.previewId);
+    await currentHarness.supervisor.previewDeleted(old.previewId, oldGeneration);
+
+    boot = "current-generation";
+    const current = await startPreview(currentHarness, project, digest, 3 * 60 * 60 * 1000, "reused-logs");
+    const currentGeneration = currentHarness.previews.resolve(current.previewId)!.generationId;
+    expect(currentGeneration).not.toBe(oldGeneration);
+    const currentInstance = (current.outcome as { instanceId: string }).instanceId;
+
+    await currentHarness.clock.advance(RETIRED_RING_RETENTION_MS + 1_000);
+    const snapshot = await currentHarness.supervisor.logs({ kind: "preview", previewId: current.previewId });
+
+    expect(snapshot.source).toBe("persisted");
+    expect(snapshot.instanceId).toBe(currentInstance);
+    expect(snapshot.lines.map((line) => line.text)).toContain("current-generation");
+    expect(snapshot.lines.map((line) => line.text)).not.toContain("old-generation");
+  });
 });
 
 

@@ -35,7 +35,13 @@ The defaults are 1 GiB per database and 10 GiB total. Creation reserves the quot
 
 `POST /v1/projects/:id/database/quota` is an operator-only route with `{scope, quotaBytes}`; the SDK exposes `setDatabaseQuota`. `get_database` and the project runtime status carry `quotaWarning`.
 
-**Rotation** (`rotate`) is intent-first too: the new sealed password is stored (`secret_version + 1`, state `provisioning`), then applied and verified. If it fails or the process dies, the stored password is the one the next run applies. Only a `ready` or `failed` database can be rotated.
+## Rotation
+
+**Rotation** (`rotate`) is intent-first: the new sealed password is stored (`secret_version + 1`, state `provisioning`), then applied and verified. If it fails or the process dies, the stored password is the one the next run applies. Only a `ready` or `failed` database can be rotated. The password is never returned by any surface.
+
+The management call (`POST /v1/projects/:id/database/rotate`, `rotate_database_password`) waits for production recycling or preview restarts. `200` means every running instance adopted the new credential. `202` with top-level `state: "converging"` (`Retry-After`) means the credential already changed but at least one workload still uses the previous version: wait, then poll `GET /v1/projects/:id/database` (`get_database`, read-only) until that scope's `convergence` is `converged` or `not_running`. `504 app_database_provisioning_timeout` means the server stopped waiting and the rotation may still be running: poll the same read-only route after `Retry-After`; **never repeat the rotation just to check status**, because a second rotation replaces the password again and restarts workloads.
+
+Per scope, `state` is the provisioning lifecycle (`provisioning`, `ready`, `failed`, `suspended`) while `convergence` (`converged`, `converging`, `not_running`) says whether running workloads use the current credential version. `measurementStale` is the separate signal for the last size measurement.
 
 ## Tests
 

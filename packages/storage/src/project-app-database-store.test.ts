@@ -35,9 +35,18 @@ const refused = (fn: () => unknown) => {
 
 describe("migration 0018 and 0019", () => {
   test("the app database schema follows immutable preview migration 0017", () => {
-    expect(MIGRATIONS.at(-2)?.id).toBe("0018_project_app_databases");
-    expect(MIGRATIONS.at(-3)?.id).toBe("0017_preview_slugs_and_access_codes");
-    expect(MIGRATIONS.at(-1)?.id).toBe("0019_app_database_quota_suspension");
+    const previewMigrationIndex = MIGRATIONS.findIndex((migration) => migration.id === "0017_preview_slugs_and_access_codes");
+    expect(previewMigrationIndex).toBeGreaterThan(0);
+    expect(MIGRATIONS[previewMigrationIndex - 1]?.id).toBe("0016_release_source");
+    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 7).map((migration) => migration.id)).toEqual([
+      "0017_preview_slugs_and_access_codes",
+      "0018_project_app_databases",
+      "0019_app_database_quota_suspension",
+      "0020_preview_slug_reservations",
+      "0021_managed_preview_retries",
+      "0022_preview_generation_identity",
+      "0023_preview_slug_reservations_no_replace",
+    ]);
   });
 });
 

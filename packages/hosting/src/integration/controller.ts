@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { chmod, mkdir, readFile, readdir, stat } from "node:fs/promises";
+import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { BoxliteSandboxRuntime } from "@manyforge/boxlite-runtime";
@@ -55,16 +56,26 @@ const keyHex = await readFile(keyFile, "utf8").catch(async () => {
 const env = new ProjectEnvStore(storage.db, createSecretBox({ masterKey: Buffer.from(keyHex, "hex"), info: ENV_HKDF_INFO }));
 
 const hooks = createRuntimeHooks();
+const singleVm = process.env.MANYFORGE_HOSTING_KVM_SINGLE_VM === "1";
+const runtimeLimits = {
+  maxSandboxes: singleVm ? 1 : 2,
+  maxTotalMemoryMiB: singleVm ? 256 : 512,
+  maxCpuCount: 1,
+  maxMemoryMiB: 256,
+  maxDiskMiB: 1024,
+};
 const runtime = await BoxliteSandboxRuntime.open({
   homeDir: join(work, "boxlite-home"),
   stateDir: join(work, "state"),
   jailerEnabled: false,
+  // These are reconciliation scan roots, not BoxLite socket placement. The focused test runs under
+  // systemd PrivateTmp, so only its private /tmp/bl-<uid> is scanned; jailer-off means no cgroup cleanup.
+  ...(singleVm ? {
+    socketDirs: [`/tmp/bl-${process.getuid?.() ?? 0}`],
+    cgroupDirs: [],
+  } : {}),
   limits: {
-    maxSandboxes: 2, // the M0 budget: at most two VMs...
-    maxTotalMemoryMiB: 512,
-    maxCpuCount: 1,
-    maxMemoryMiB: 256, // ...of 256 MiB
-    maxDiskMiB: 1024,
+    ...runtimeLimits,
     maxLifetimeSeconds: 7 * 24 * 3600,
     maxExecOutputBytes: 1024 * 1024,
     maxTransferBytes: 192 * 1024 * 1024,
@@ -74,7 +85,12 @@ const runtime = await BoxliteSandboxRuntime.open({
   onServeExit: hooks.onServeExit,
   onDiagnostic: (text, code) => emit({ event: "diagnostic", text: text.slice(0, 200), code }),
 });
-emit({ event: "runtime_open", ms: Date.now() - t0, reconciliation: JSON.parse(JSON.stringify(runtime.reconciliation ?? null)) });
+emit({
+  event: "runtime_open",
+  ms: Date.now() - t0,
+  limits: runtimeLimits,
+  reconciliation: JSON.parse(JSON.stringify(runtime.reconciliation ?? null)),
+});
 
 const supervisor = createSupervisor({
   runtime,
@@ -87,7 +103,10 @@ const supervisor = createSupervisor({
   previews,
   env,
   projectRuntime,
-  config: hostingConfig({ logDir: join(dataDir, "runtime", "logs") }),
+  config: hostingConfig({
+    logDir: join(dataDir, "runtime", "logs"),
+    ...(singleVm ? { maxInstances: 1, maxMemoryMiB: 256 } : {}),
+  }),
   clock: systemClock,
   probe: httpHealthProbe,
   host: createHostProbe({ dataDir }),
@@ -245,6 +264,35 @@ function vmRssMiB(): number {
   return Math.round(total / 1024);
 }
 
+function controllerChildren(): Array<{ pid: number; startTicks: number }> {
+  const children = new Map<number, Array<{ pid: number; startTicks: number }>>();
+  for (const name of readdirSync("/proc")) {
+    if (!/^[0-9]+$/.test(name)) continue;
+    const pid = Number(name);
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
+      const ppid = Number(fields[1]); // fields[0] starts at proc stat field 3.
+      const startTicks = Number(fields[19]); // proc stat field 22.
+      if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(startTicks)) continue;
+      const list = children.get(ppid) ?? [];
+      list.push({ pid, startTicks });
+      children.set(ppid, list);
+    } catch {
+      // The process exited while /proc was being sampled.
+    }
+  }
+  const found: Array<{ pid: number; startTicks: number }> = [];
+  const queue = [process.pid];
+  for (let index = 0; index < queue.length; index++) {
+    for (const child of children.get(queue[index] as number) ?? []) {
+      queue.push(child.pid);
+      found.push({ pid: child.pid, startTicks: child.startTicks });
+    }
+  }
+  return found;
+}
+
 const handlers: Record<string, (args: Record<string, unknown>) => Promise<unknown> | unknown> = {
   mintToken: (a) => mintToken(a as never),
   setEgress: (a) => projectRuntime.setEgress(a.projectId as string, a.egress as never),
@@ -259,14 +307,23 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<unknow
   approve: (a) => {
     const created = previews.create({ projectId: a.projectId as string, digest: a.digest as string, ttlMs: (a.ttlMs as number | undefined) ?? 3_600_000 });
     if (!created.ok) throw new Error("preview not created");
-    return { previewId: created.previewId, expiresAt: created.expiresAt };
+    return { previewId: created.previewId, previewGenerationId: created.generationId, expiresAt: created.expiresAt };
   },
   previewCreated: (a) => supervisor.previewCreated(a as never),
   restartPreview: (a) => supervisor.restartPreview(a.previewId as string),
   deletePreview: async (a) => {
-    await supervisor.previewDeleted(a.previewId as string);
-    previews.delete(a.previewId as string);
-    return {};
+    const previewId = a.previewId as string;
+    if (a.previewGenerationId !== undefined) {
+      if (typeof a.previewGenerationId !== "number" || typeof a.projectId !== "string") {
+        throw new TypeError("generation-specific preview deletion requires projectId and numeric previewGenerationId");
+      }
+      await supervisor.previewDeleted(previewId, a.previewGenerationId);
+      return {
+        deleted: previews.deleteForProjectGeneration(a.projectId, previewId, a.previewGenerationId),
+      };
+    }
+    await supervisor.previewDeleted(previewId);
+    return { deleted: previews.delete(previewId) };
   },
   publish: (a) => supervisor.publish(a as never),
   rollback: (a) => supervisor.rollback(a as never),
@@ -291,6 +348,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<unknow
     const meminfo = /MemAvailable:\s+([0-9]+) kB/.exec(Bun.spawnSync(["cat", "/proc/meminfo"]).stdout.toString());
     return { vmRssMiB: vmRssMiB(), memAvailableMiB: meminfo ? Math.round(Number(meminfo[1]) / 1024) : null };
   },
+  controllerChildren: () => controllerChildren(),
   shutdown: async () => {
     await supervisor.close();
     await runtime.close();

@@ -89,8 +89,8 @@ export type AuthRoutes = {
   handle(projectId: string, request: Request, options?: { readonly surface: "site" | "preview" }): Promise<Response>;
   /**
    * Resolves the signed-in user of a request from its `Cookie` header, for the dynamic proxy (ADR 0014 B6). Never
-   * returns a session token; the result is a fixed set of fields or a fixed state. Cache misses are charged to the
-   * project's token bucket.
+   * returns a session token; the result is a fixed set of fields or a fixed state. Fresh cache hits bypass both
+   * token buckets; cache misses are charged to the per-client and then the project bucket.
    */
   resolveSession(projectId: string, cookieHeader: string | null, surface: "site" | "preview"): Promise<SessionResolution>;
 };
@@ -112,6 +112,8 @@ export type AuthInstanceManagerOptions = {
   readonly drainTimeoutMs?: number;
   /** For tests: replaces Better Auth's `getSession` lookup (the cache, bucket and eviction logic are unchanged). */
   readonly sessionLookup?: (projectId: string, headers: Headers) => Promise<SessionLookup | null>;
+  /** Process-wide bound on cached session resolutions; defaults to {@link SESSION_CACHE_MAX_ENTRIES}. */
+  readonly sessionCacheMaxEntries?: number;
 };
 
 /** Better Auth's `api.getSession` output, reduced to what the gateway needs. */
@@ -121,13 +123,20 @@ type SessionLookup = {
 };
 type Auth = {
   handler: (request: Request) => Promise<Response>;
-  api: { getSession(options: { readonly headers: Headers }): Promise<SessionLookup | null> };
+  api: {
+    getSession(options: {
+      readonly headers: Headers;
+      readonly query?: { readonly disableRefresh?: boolean };
+    }): Promise<SessionLookup | null>;
+  };
 };
 
 /** The `__Host-mf_auth.session_token` cookie, whose value is the session token. */
 const SESSION_TOKEN_COOKIE_NAME = `${AUTH_COOKIE_NAME_PREFIX}session_token`;
 /** Per project: at most this many cached session resolutions, keyed by `sha256(token)`. */
 export const SESSION_CACHE_MAX = 4096;
+/** Process-wide: at most this many cached session resolutions across all projects. */
+export const SESSION_CACHE_MAX_ENTRIES = 16_384;
 /** A cached resolution is trusted for this long before the token is looked up again. */
 export const SESSION_CACHE_TTL_MS = 15_000;
 
@@ -139,9 +148,12 @@ function sessionTokenFromCookie(header: string | null): string | undefined {
     if (eq !== -1 && part.slice(0, eq).trim() === SESSION_TOKEN_COOKIE_NAME) {
       let raw = part.slice(eq + 1).trim();
       if (raw === "") return undefined;
-      if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) raw = raw.slice(1, -1);
+      // Match better-call's parser: an opening quote causes the first and final byte to be
+      // stripped even when the final byte is not a quote. Cookie identity must agree with the
+      // auth handler or equivalent accepted spellings can occupy separate SSR cache entries.
+      if (raw.codePointAt(0) === 34) raw = raw.slice(1, -1);
       try {
-        return decodeURIComponent(raw);
+        return raw.includes("%") ? decodeURIComponent(raw) : raw;
       } catch {
         return raw;
       }
@@ -160,6 +172,19 @@ type Entry = {
   inFlight: number;
   lastUsed: number;
   waiters: (() => void)[];
+};
+
+type SessionCacheEntry = {
+  readonly projectId: string;
+  readonly hash: string;
+  readonly expiresAt: number;
+  readonly value: SessionResolution;
+};
+type ProjectSessionCache = {
+  readonly projectId: string;
+  generation: number;
+  inFlight: number;
+  readonly entries: Map<string, SessionCacheEntry>;
 };
 
 class BusyError extends Error {
@@ -241,9 +266,11 @@ export class AuthInstanceManager implements AuthRoutes {
   readonly #limiter: ProcessRateLimiter;
   readonly #buckets: TokenBuckets;
   readonly #clientBuckets: TokenBuckets;
-  /** Per-project session-resolution cache (ADR 0014 B6): `projectId -> sha256(token) -> {at, value}`, capped and TTL'd. */
-  readonly #sessionCache = new Map<string, Map<string, { readonly at: number; readonly value: SessionResolution }>>();
-  readonly #sessionGeneration = new Map<string, number>();
+  /** Per-project session-resolution cache (ADR 0014 B6), bounded per project and process-wide. */
+  readonly #sessionCache = new Map<string, ProjectSessionCache>();
+  /** Global recency order of cached resolutions; oldest entries are evicted first. */
+  readonly #sessionOrder = new Map<SessionCacheEntry, true>();
+  readonly #sessionMaxEntries: number;
   readonly #maxInstances: number;
   readonly #idleEvictMs: number;
   readonly #clock: () => number;
@@ -255,6 +282,10 @@ export class AuthInstanceManager implements AuthRoutes {
     assertSafeBetterAuthEnvironment(options.env ?? process.env);
     this.#options = options;
     this.#maxInstances = options.maxInstances ?? MAX_INSTANCES;
+    const sessionMaxEntries = options.sessionCacheMaxEntries ?? SESSION_CACHE_MAX_ENTRIES;
+    this.#sessionMaxEntries = Number.isFinite(sessionMaxEntries)
+      ? Math.max(0, Math.floor(sessionMaxEntries))
+      : SESSION_CACHE_MAX_ENTRIES;
     this.#idleEvictMs = options.idleEvictMs ?? IDLE_EVICT_MS;
     this.#clock = options.clock ?? Date.now;
     this.#log = options.onLog ?? ((line) => console.error(line));
@@ -272,6 +303,11 @@ export class AuthInstanceManager implements AuthRoutes {
   /** Live instances (and pools). For diagnostics and tests. */
   get size(): number {
     return this.#entries.size;
+  }
+
+  /** Cached session resolutions across all projects. For diagnostics and tests. */
+  get sessionCacheSize(): number {
+    return this.#sessionOrder.size;
   }
 
   has(projectId: string): boolean {
@@ -319,9 +355,10 @@ export class AuthInstanceManager implements AuthRoutes {
     }
     if (entry === undefined) return json(503, { error: { code: "auth_busy" } }, { "Retry-After": "2" });
 
-    // A sign-out ends the session, so the resolution cache entry for its token is dropped right after it succeeds.
-    const signOutToken =
-      request.method === "POST" && pathname === `${AUTH_BASE_PATH}/sign-out` ? sessionTokenFromCookie(request.headers.get("cookie")) : undefined;
+    // A sign-out can be accepted by Better Auth under cookie spellings that are ambiguous to
+    // other parsers (quotes, duplicate names and percent-encoding). Clear the project's whole
+    // resolution cache rather than guessing which cached token representation it consumed.
+    const isSignOut = request.method === "POST" && pathname === `${AUTH_BASE_PATH}/sign-out`;
 
     // From here to the increment there is no await: nothing can evict the instance in between.
     entry.inFlight++;
@@ -338,10 +375,10 @@ export class AuthInstanceManager implements AuthRoutes {
       () => this.#settled(entry),
       () => this.#settled(entry),
     );
-    if (signOutToken !== undefined) {
+    if (isSignOut) {
       work.then(
-        () => this.#evictSession(projectId, signOutToken),
-        () => this.#evictSession(projectId, signOutToken),
+        () => this.#clearProjectSessions(projectId),
+        () => this.#clearProjectSessions(projectId),
       );
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -365,88 +402,172 @@ export class AuthInstanceManager implements AuthRoutes {
    * `Cookie`, never a response: the session token is hashed and used only as a cache key, and the answer holds fixed
    * fields or a fixed state, never a token.
    *
-   * - Auth not enabled and ready for the project: `disabled`.
-   * - No session cookie: `anonymous` (nothing is charged to the bucket).
-   * - A cached resolution younger than {@link SESSION_CACHE_TTL_MS}: returned as-is.
-   * - A cache miss charges the project's token bucket; an empty bucket answers `unavailable` (fail closed).
-   * - Otherwise Better Auth's `getSession` resolves the token; a null answer is `anonymous`.
+   * - Auth not enabled and ready for the project: `disabled` (and its cached resolutions are dropped).
+   * - No session cookie: `anonymous` (nothing is charged to either bucket).
+   * - A fresh cached resolution: returned as-is without consuming either the per-client or project bucket.
+   * - A cache miss charges the per-client bucket first, then the project bucket; an empty bucket answers `unavailable`
+   *   (fail closed). Lookups stay read-only: `getSession` gets `disableRefresh: true`, so an SSR render never extends
+   *   a session's expiry (the browser `/api/auth/get-session` route still refreshes as usual).
+   * - Otherwise Better Auth's `getSession` resolves the token; a null or expired answer is `anonymous`. Results are
+   *   cached for at most {@link SESSION_CACHE_TTL_MS} and never past the session's own expiry. Sign-out, disabling
+   *   or retiring a project drops all its entries; lookups invalidated while in flight are not stored.
    */
   async resolveSession(projectId: string, cookieHeader: string | null, surface: "site" | "preview", clientIp?: string): Promise<SessionResolution> {
     void surface;
     if (this.#closed) return "unavailable";
     const row = this.#options.store.get(projectId);
-    if (row === undefined || !row.enabled || row.state !== "ready") return "disabled";
+    if (row === undefined || !row.enabled || row.state !== "ready") {
+      this.#clearProjectSessions(projectId);
+      return "disabled";
+    }
     const token = sessionTokenFromCookie(cookieHeader);
     if (token === undefined) return "anonymous";
-    // The gateway-derived client address is charged before the project bucket to preserve per-client fairness.
+    const hash = createHash("sha256").update(token).digest("hex");
+    const cached = this.#sessionCacheLookup(projectId, hash, this.#clock());
+    if (cached !== undefined) return cached;
+
+    // Cache misses stay interactive: charge the gateway-derived client before the project bucket.
     const client = clientBucketKey(clientIp ?? null);
     if (!this.#clientBuckets.take(`${projectId}|${client}`)) return "unavailable";
-    const hash = createHash("sha256").update(token).digest("hex");
-    let cache = this.#sessionCache.get(projectId);
-    if (cache !== undefined) {
-      const hit = cache.get(hash);
-      const expiresAt = typeof hit?.value === "object" ? Date.parse(hit.value.expiresAt) : Number.POSITIVE_INFINITY;
-      if (hit !== undefined && this.#clock() - hit.at < SESSION_CACHE_TTL_MS && expiresAt > this.#clock()) {
-        // Bump recency: it is the most recently used entry.
-        cache.delete(hash);
-        cache.set(hash, hit);
-        return hit.value;
-      }
-    }
     if (!this.#buckets.take(projectId)) return "unavailable";
 
-    const generation = this.#sessionGeneration.get(projectId) ?? 0;
+    let state = this.#sessionCache.get(projectId);
+    if (state === undefined) {
+      state = { projectId, generation: 0, inFlight: 0, entries: new Map() };
+      this.#sessionCache.set(projectId, state);
+    }
+    state.inFlight++;
+    const generation = state.generation;
     let resolution: SessionResolution;
     let leased: Entry | undefined;
     try {
-      const lookup = this.#options.sessionLookup;
-      if (lookup === undefined) {
-        for (let attempt = 0; attempt < 3 && leased === undefined; attempt++) {
-          const candidate = await this.#acquire(projectId, row);
-          // Match handle(): an instance may be evicted while #acquire awaits its build.
-          if (this.#entries.get(projectId) === candidate) leased = candidate;
+      try {
+        const lookup = this.#options.sessionLookup;
+        if (lookup === undefined) {
+          for (let attempt = 0; attempt < 3 && leased === undefined; attempt++) {
+            const candidate = await this.#acquire(projectId, row);
+            // Match handle(): an instance may be evicted while #acquire awaits its build.
+            if (this.#entries.get(projectId) === candidate) leased = candidate;
+          }
+          if (leased === undefined) throw new BusyError("auth instance changed while acquiring a session lease");
+          // No await between checking currentness and taking the lease.
+          leased.inFlight++;
         }
-        if (leased === undefined) throw new BusyError("auth instance changed while acquiring a session lease");
-        // No await between checking currentness and taking the lease.
-        leased.inFlight++;
+        const headers = new Headers({ cookie: cookieHeader ?? "" });
+        const result = lookup !== undefined
+          ? await lookup(projectId, headers)
+          : await (leased as Entry).auth.api.getSession({ headers, query: { disableRefresh: true } });
+        if (result === null) resolution = "anonymous";
+        else if (new Date(result.session.expiresAt).getTime() <= this.#clock()) resolution = "anonymous";
+        else {
+          resolution = {
+            userId: result.user.id,
+            email: result.user.email,
+            name: result.user.name,
+            emailVerified: result.user.emailVerified,
+            sessionId: result.session.id,
+            expiresAt: new Date(result.session.expiresAt).toISOString(),
+          };
+        }
+      } catch {
+        resolution = "unavailable";
+      } finally {
+        if (leased !== undefined) this.#settled(leased);
       }
-      const headers = new Headers({ cookie: cookieHeader ?? "" });
-      const result = lookup !== undefined ? await lookup(projectId, headers) : await (leased as Entry).auth.api.getSession({ headers });
-      if (result === null) resolution = "anonymous";
-      else if (new Date(result.session.expiresAt).getTime() <= this.#clock()) resolution = "anonymous";
-      else {
-        resolution = {
-          userId: result.user.id,
-          email: result.user.email,
-          name: result.user.name,
-          emailVerified: result.user.emailVerified,
-          sessionId: result.session.id,
-          expiresAt: new Date(result.session.expiresAt).toISOString(),
-        };
+      if (this.#sessionCache.get(projectId) === state && state.generation === generation) {
+        this.#storeSessionEntry(state, hash, resolution, this.#clock());
       }
-    } catch {
-      resolution = "unavailable";
     } finally {
-      if (leased !== undefined) this.#settled(leased);
+      state.inFlight--;
+      this.#maybeDropSessionState(state);
     }
-    cache = this.#sessionCache.get(projectId) ?? new Map();
-    if ((this.#sessionGeneration.get(projectId) ?? 0) === generation) {
-      cache.set(hash, { at: this.#clock(), value: resolution });
-    }
-    while (cache.size > SESSION_CACHE_MAX) {
-      const oldest = cache.keys().next().value;
-      if (oldest === undefined) break;
-      cache.delete(oldest);
-    }
-    this.#sessionCache.set(projectId, cache);
     return resolution;
   }
 
-  /** Drops a cached resolution (a sign-out ended the session). */
-  #evictSession(projectId: string, token: string): void {
-    const hash = createHash("sha256").update(token).digest("hex");
-    this.#sessionCache.get(projectId)?.delete(hash);
-    this.#sessionGeneration.set(projectId, (this.#sessionGeneration.get(projectId) ?? 0) + 1);
+  /** A fresh cached resolution, bumping both recency orders; an expired entry is released and treated as a miss. */
+  #sessionCacheLookup(projectId: string, hash: string, now: number): SessionResolution | undefined {
+    const state = this.#sessionCache.get(projectId);
+    const entry = state?.entries.get(hash);
+    if (state === undefined || entry === undefined) return undefined;
+    if (now >= entry.expiresAt) {
+      this.#removeSessionEntry(state, entry);
+      return undefined;
+    }
+    state.entries.delete(hash);
+    state.entries.set(hash, entry);
+    this.#sessionOrder.delete(entry);
+    this.#sessionOrder.set(entry, true);
+    return entry.value;
+  }
+
+  #storeSessionEntry(state: ProjectSessionCache, hash: string, value: SessionResolution, at: number): void {
+    if (this.#sessionMaxEntries <= 0) return;
+    const existing = state.entries.get(hash);
+    if (existing !== undefined) this.#removeSessionEntry(state, existing);
+    while (state.entries.size >= SESSION_CACHE_MAX) {
+      const oldest = state.entries.values().next().value;
+      if (oldest === undefined) break;
+      this.#removeSessionEntry(state, oldest);
+    }
+    while (this.#sessionOrder.size >= this.#sessionMaxEntries) {
+      const oldest = this.#sessionOrder.keys().next().value;
+      if (oldest === undefined) break;
+      const oldestState = this.#sessionCache.get(oldest.projectId);
+      if (oldestState !== undefined) this.#removeSessionEntry(oldestState, oldest);
+      else this.#sessionOrder.delete(oldest);
+    }
+    let expiresAt = at + SESSION_CACHE_TTL_MS;
+    if (typeof value === "object") {
+      const sessionExpiresAt = Date.parse(value.expiresAt);
+      if (Number.isFinite(sessionExpiresAt)) expiresAt = Math.min(expiresAt, sessionExpiresAt);
+    }
+    const entry: SessionCacheEntry = { projectId: state.projectId, hash, expiresAt, value };
+    state.entries.set(hash, entry);
+    this.#sessionOrder.set(entry, true);
+  }
+
+  #removeSessionEntry(state: ProjectSessionCache, entry: SessionCacheEntry): void {
+    if (state.entries.get(entry.hash) === entry) state.entries.delete(entry.hash);
+    this.#sessionOrder.delete(entry);
+    this.#maybeDropSessionState(state);
+  }
+
+  #maybeDropSessionState(state: ProjectSessionCache): void {
+    if (state.entries.size === 0 && state.inFlight === 0 && this.#sessionCache.get(state.projectId) === state) {
+      this.#sessionCache.delete(state.projectId);
+    }
+  }
+
+  /** Invalidates lookups in flight for the project and drops one token's entry or all of its entries. */
+  #invalidateSessions(projectId: string, hash?: string): void {
+    const state = this.#sessionCache.get(projectId);
+    if (state === undefined) return;
+    state.generation++;
+    if (hash !== undefined) {
+      const entry = state.entries.get(hash);
+      if (entry !== undefined) this.#removeSessionEntry(state, entry);
+    } else {
+      for (const entry of [...state.entries.values()]) this.#removeSessionEntry(state, entry);
+    }
+    this.#maybeDropSessionState(state);
+  }
+
+  #clearProjectSessions(projectId: string): void {
+    this.#invalidateSessions(projectId);
+  }
+
+  #pruneExpiredSessions(now: number): void {
+    for (const entry of [...this.#sessionOrder.keys()]) {
+      if (entry.expiresAt > now) continue;
+      const state = this.#sessionCache.get(entry.projectId);
+      if (state !== undefined) this.#removeSessionEntry(state, entry);
+      else this.#sessionOrder.delete(entry);
+    }
+  }
+
+  #clearAllSessions(): void {
+    for (const projectId of [...this.#sessionCache.keys()]) this.#invalidateSessions(projectId);
+    this.#sessionOrder.clear();
   }
 
   /**
@@ -455,6 +576,7 @@ export class AuthInstanceManager implements AuthRoutes {
    * idle sweep. A no-op when there is no instance; the next request rebuilds one if auth is on.
    */
   async retire(projectId: string): Promise<void> {
+    this.#clearProjectSessions(projectId);
     const entry = this.#entries.get(projectId);
     if (entry !== undefined) await this.#retireIfCurrent(entry);
     else await this.#closing.get(projectId);
@@ -462,6 +584,7 @@ export class AuthInstanceManager implements AuthRoutes {
 
   /** Retires every instance idle for longer than the idle limit. Runs on a timer; callable for tests. */
   async sweepIdle(): Promise<number> {
+    this.#pruneExpiredSessions(this.#clock());
     const cutoff = this.#clock() - this.#idleEvictMs;
     const stale = [...this.#entries.values()].filter((entry) => entry.inFlight === 0 && entry.lastUsed <= cutoff);
     await Promise.all(stale.map((entry) => this.#retireIfCurrent(entry)));
@@ -471,6 +594,7 @@ export class AuthInstanceManager implements AuthRoutes {
   /** Ends every pool. In-flight requests get {@link DRAIN_TIMEOUT_MS} to finish. */
   async close(): Promise<void> {
     this.#closed = true;
+    this.#clearAllSessions();
     if (this.#sweeper !== undefined) clearInterval(this.#sweeper);
     this.#sweeper = undefined;
     await Promise.allSettled([...this.#building.values()].map((pending) => pending.promise));
@@ -506,8 +630,9 @@ export class AuthInstanceManager implements AuthRoutes {
     }
   }
 
-  /** Drops an instance whose project is no longer enabled and ready. */
+  /** Drops an instance whose project is no longer enabled and ready, and its cached sessions. */
   #drop(projectId: string): void {
+    this.#clearProjectSessions(projectId);
     const entry = this.#entries.get(projectId);
     if (entry !== undefined) void this.#retireIfCurrent(entry);
   }
@@ -515,6 +640,7 @@ export class AuthInstanceManager implements AuthRoutes {
   #retireIfCurrent(entry: Entry): Promise<void> {
     if (this.#entries.get(entry.projectId) !== entry) return this.#closing.get(entry.projectId) ?? Promise.resolve();
     this.#entries.delete(entry.projectId);
+    this.#clearProjectSessions(entry.projectId);
     return this.#retire(entry);
   }
 

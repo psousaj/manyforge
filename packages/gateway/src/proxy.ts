@@ -103,6 +103,8 @@ export type ProxyInput = {
   readonly projectId: string;
   /** Preview id (preview surface only). */
   readonly previewId?: string;
+  /** Immutable row generation authorized by the preview gateway for this request. */
+  readonly previewGenerationId?: number;
   /** The digest the gateway means to serve: the pointer read on this request, or the preview's digest. */
   readonly expectedDigest: string;
   readonly layout: HostLayout;
@@ -304,7 +306,13 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
 
     const clientIp = selectClientIp(input.peer?.requestIP(request)?.address, request.headers.get("x-forwarded-for"), input.trustedProxies);
     const route = router.routeFor(
-      surface === "site" ? { kind: "site", projectId: input.projectId } : { kind: "preview", previewId: input.previewId as string },
+      surface === "site"
+        ? { kind: "site", projectId: input.projectId }
+        : {
+            kind: "preview",
+            previewId: input.previewId as string,
+            ...(input.previewGenerationId === undefined ? {} : { previewGenerationId: input.previewGenerationId }),
+          },
     );
     if (!route.ok) return unavailable(route.reason, surface);
     const clientKey = `${route.instanceId}/${clientIp ?? "unknown"}`;
@@ -350,6 +358,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
         // not a Bun server (tests)
       }
       const authHeaders = await resolveAuthHeaders(input, clientIp);
+      const protectCache = authHeaders["x-manyforge-auth-state"] !== "disabled";
       const headers = { ...buildUpstreamHeaders(request, target.authority, clientIp), ...authHeaders };
       const hasBody = request.body !== null && request.method !== "GET" && request.method !== "HEAD";
       // A length goes upstream only when the pump counts exactly that many bytes; without a declared one the body is chunked.
@@ -365,6 +374,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
         hasBody,
         ...(declaredLength !== undefined ? { declaredLength } : {}),
         surface,
+        protectCache,
         layout: input.layout,
         customHost: input.customHost === true,
         release,
@@ -385,6 +395,7 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
     /** The `Content-Length` sent upstream; the pump refuses a body that is not exactly this long. */
     readonly declaredLength?: number;
     readonly surface: "site" | "preview";
+    readonly protectCache: boolean;
     readonly layout: HostLayout;
     readonly customHost: boolean;
     readonly release: () => void;
@@ -521,7 +532,11 @@ export function createDynamicHosting(options: DynamicHostingOptions): DynamicHos
 }
 
 /** The client-facing response: filtered headers and a body stream whose end releases the lease exactly once. */
-function buildResponse(res: IncomingMessage, f: { readonly method: string; readonly surface: "site" | "preview"; readonly layout: HostLayout; readonly customHost: boolean }, done: () => void): Response | undefined {
+function buildResponse(
+  res: IncomingMessage,
+  f: { readonly method: string; readonly surface: "site" | "preview"; readonly protectCache: boolean; readonly layout: HostLayout; readonly customHost: boolean },
+  done: () => void,
+): Response | undefined {
   const status = res.statusCode ?? 502;
   if (status < 200 || status > 599) return undefined;
   const connection = namedInConnection(typeof res.headers.connection === "string" ? res.headers.connection : undefined);
@@ -532,6 +547,7 @@ function buildResponse(res: IncomingMessage, f: { readonly method: string; reado
       const value = res.rawHeaders[i + 1] as string;
       const lower = name.toLowerCase();
       if (HOP_BY_HOP.has(lower) || connection.has(lower)) continue;
+      if (f.protectCache && ["cdn-cache-control", "cloudflare-cdn-cache-control", "surrogate-control"].includes(lower)) continue;
       // Headers a proxy in front of us (nginx, NPM) acts on: they must never be the tenant's to set.
       if (lower.startsWith("x-accel-") || lower === "x-sendfile" || lower === "x-lighttpd-send-file") continue;
       if (lower === "set-cookie") {
@@ -544,6 +560,7 @@ function buildResponse(res: IncomingMessage, f: { readonly method: string; reado
   } catch {
     return undefined; // a header the Headers class refuses: treat as a bad gateway rather than guess
   }
+  if (f.protectCache) headers.set("Cache-Control", "private, no-store");
   if (f.surface === "preview") headers.set("X-Robots-Tag", "noindex");
   const noBody = f.method === "HEAD" || status === 204 || status === 205 || status === 304;
   if (noBody) {

@@ -382,6 +382,59 @@ describe("resolveSession for SSR apps (ADR 0014 B6)", () => {
     expect(out.status).toBe(200);
     expect(await env.manager.resolveSession(a, cookie, "site")).toBe("anonymous");
   });
+
+  test("sign-out cannot leave an SSR cache alias for Better Auth's malformed quoted duplicate cookie", async () => {
+    const env = await makeEnv();
+    const a = await newProvisionedProject(env);
+    const up = await signUp(env, siteHost(a), "cookie-alias@example.com");
+    const cookie = sessionCookie(up);
+    expect(await env.manager.resolveSession(a, cookie, "site")).toMatchObject({ email: "cookie-alias@example.com" });
+
+    // better-call uses the first duplicate and, when the value starts with a quote, removes its
+    // first and last characters even if the closing quote is missing. The remaining URL-encoded
+    // value decodes to the same token that the ordinary cookie carries.
+    const [name, value] = cookie.split("=", 2);
+    const acceptedAlias = `${name}="${value}x; ${cookie}`;
+    const out = await postJson(env, siteHost(a), "/api/auth/sign-out", {}, { headers: { cookie: acceptedAlias } });
+    expect(out.status).toBe(200);
+
+    // A different spelling must not hit a positive entry warmed before sign-out.
+    expect(await env.manager.resolveSession(a, cookie, "site")).toBe("anonymous");
+  });
+
+  test("SSR resolution never refreshes a refresh-due session; the browser Auth route still renews with the cookie", async () => {
+    const env = await makeEnv();
+    const a = await newProvisionedProject(env);
+    const up = await signUp(env, siteHost(a), "readonly@example.com");
+    const cookie = sessionCookie(up);
+    const expiryOf = () =>
+      withDb(a, async (db) => {
+        const { rows } = await db.query<{ expiresAt: Date }>(
+          'SELECT "expiresAt" FROM auth."session" ORDER BY "createdAt" DESC LIMIT 1',
+        );
+        return rows[0]?.expiresAt;
+      });
+    // Default session lives 7 days and refreshes after 1 day; an hour from now is valid but refresh-due.
+    const due = new Date(Date.now() + 3_600_000);
+    await withDb(a, (db) => db.query('UPDATE auth."session" SET "expiresAt" = $1', [due]));
+    const before = await expiryOf();
+    expect(before).toBeInstanceOf(Date);
+
+    const resolution = await env.manager.resolveSession(a, cookie, "site");
+    expect(resolution).toMatchObject({ email: "readonly@example.com" });
+    expect((resolution as { expiresAt: string }).expiresAt).toBe(before!.toISOString());
+    const afterSsr = await expiryOf();
+    expect(afterSsr?.toISOString()).toBe(before!.toISOString()); // SSR was a read: no expiry write
+
+    // The normal browser get-session route still refreshes the refresh-due session and sends the cookie.
+    const renewed = await send(env, siteHost(a), "/api/auth/get-session", { headers: { cookie } });
+    expect(renewed.status).toBe(200);
+    expect(renewed.json.user.email).toBe("readonly@example.com");
+    expect(renewed.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))).toBe(true);
+    const afterBrowser = await expiryOf();
+    expect(afterBrowser).toBeInstanceOf(Date);
+    expect(afterBrowser!.getTime()).toBeGreaterThan(before!.getTime() + 3_600_000);
+  });
 });
 
 describe("preview host", () => {

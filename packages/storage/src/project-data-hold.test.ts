@@ -12,7 +12,9 @@ import { PROJECT_DATA_HOLD_REASONS, ProjectDataStore, isProjectDataHoldReason, t
 // ManyForge database.
 
 const HOLD_MIGRATION = "0007_project_data_hold";
-const MIGRATIONS_THROUGH_0006 = MIGRATIONS.slice(0, 7);
+const HOLD_MIGRATION_INDEX = MIGRATIONS.findIndex((migration) => migration.id === HOLD_MIGRATION);
+if (HOLD_MIGRATION_INDEX < 0) throw new Error(`missing migration ${HOLD_MIGRATION}`);
+const MIGRATIONS_THROUGH_0006 = MIGRATIONS.slice(0, HOLD_MIGRATION_INDEX);
 
 const dirs: string[] = [];
 function tempPaths() {
@@ -55,6 +57,8 @@ function populate0006(path: string): void {
     sqlite.exec("PRAGMA foreign_keys = ON");
     sqlite.exec("PRAGMA journal_mode = WAL");
     migrate(sqlite, MIGRATIONS_THROUGH_0006);
+    expect(sqlite.query<{ id: string }, []>("SELECT id FROM schema_migrations ORDER BY rowid DESC LIMIT 1").get()?.id)
+      .toBe("0006_project_data");
     const insertProject = sqlite.query("INSERT INTO projects (id, created_at) VALUES (?, ?)");
     const insertData = sqlite.query(
       `INSERT INTO project_data (project_id, enabled, state, failure_reason, db_name, owner_role, app_role, anon_role, user_role, runtime_role, app_password_enc, rt_password_enc, key_version, schema_version, config_version, created_at, updated_at)
@@ -107,6 +111,10 @@ describe("migration order", () => {
       "0017_preview_slugs_and_access_codes",
       "0018_project_app_databases",
       "0019_app_database_quota_suspension",
+      "0020_preview_slug_reservations",
+      "0021_managed_preview_retries",
+      "0022_preview_generation_identity",
+      "0023_preview_slug_reservations_no_replace",
     ]);
   });
 
@@ -150,7 +158,7 @@ describe("upgrade from a populated 0006 database", () => {
       expect(rowsAfter.every((r) => r.hold_reason === null)).toBe(true);
       const ownTrigger = (t: unknown) => {
         const name = (t as { name?: string }).name ?? "";
-        return !name.startsWith("oauth_") && !name.startsWith("artifact_runtimes_") && !name.startsWith("project_env_") && !name.startsWith("runtime_") && !name.startsWith("project_runtime_") && !name.startsWith("project_domains_") && !name.startsWith("previews_") && !name.startsWith("preview_access_codes_") && !name.startsWith("project_app_databases_");
+        return !name.startsWith("oauth_") && !name.startsWith("artifact_runtimes_") && !name.startsWith("project_env_") && !name.startsWith("runtime_") && !name.startsWith("project_runtime_") && !name.startsWith("project_domains_") && !name.startsWith("previews_") && !name.startsWith("preview_access_codes_") && !name.startsWith("project_app_databases_") && !name.startsWith("preview_slug_reservations_") && !name.startsWith("managed_preview_retries_");
       };
       expect(triggersOf(storage.sqlite).filter(ownTrigger)).toEqual(triggersBefore.filter(ownTrigger)); // 0008 and 0010-0015 only add their own triggers; 0017 rebuilds the previews table's triggers
 

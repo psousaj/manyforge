@@ -33,6 +33,11 @@ export function requiredAvailableConnections(features: { readonly data: boolean;
 export type CapacityWatch = {
   /** `ok` once a check succeeded, `insufficient` when the server answered and is too small, `pending` while it could not be reached. */
   state(): CapacityState;
+  /**
+   * Runs `listener` once when the server is known to have enough connections. If that is already known it
+   * runs immediately; if the server answered with too few connections, or `stop()` was called, it never runs.
+   */
+  onReady(listener: () => void): void;
   /** Stops retrying. Safe to call more than once. */
   stop(): void;
 };
@@ -85,16 +90,33 @@ export async function startCapacityWatch(options: CapacityWatchOptions): Promise
   let state: CapacityState = "pending";
   let stopped = false;
   let timer: object | undefined;
+  const readyListeners: Array<() => void> = [];
+
+  const notifyReady = (): void => {
+    const listeners = readyListeners.splice(0);
+    for (const listener of listeners) {
+      if (stopped) return;
+      try {
+        listener();
+      } catch {
+        options.log("manyforge-auth: a PostgreSQL readiness callback failed");
+      }
+    }
+  };
 
   const attempt = async (background: boolean, delay: number): Promise<void> => {
     try {
       await options.verify();
+      if (stopped) return;
       state = "ok";
       if (background) options.log("manyforge-auth: PostgreSQL is reachable and has the connections this server needs");
+      notifyReady();
       return;
     } catch (error) {
+      if (stopped) return;
       if (isCapacityError(error)) {
         state = "insufficient";
+        readyListeners.length = 0;
         const message = options.explain === undefined ? error.message : `${error.message} ${options.explain}`;
         if (!background) throw new Error(message);
         options.log(`manyforge-auth: ${message}; app databases are not provisioned until this is fixed`);
@@ -117,10 +139,78 @@ export async function startCapacityWatch(options: CapacityWatchOptions): Promise
   await attempt(false, options.firstDelayMs ?? 2_000);
   return {
     state: () => state,
+    onReady(listener) {
+      if (stopped) return;
+      if (state === "ok") {
+        listener();
+        return;
+      }
+      if (state === "pending") readyListeners.push(listener);
+    },
     stop() {
       stopped = true;
+      readyListeners.length = 0;
       if (timer !== undefined) clearTimer(timer);
       timer = undefined;
+    },
+  };
+}
+
+export type RunOnceWhenReadyOptions = {
+  readonly capacity: Pick<CapacityWatch, "onReady">;
+  readonly run: () => Promise<void>;
+  /** Called once if `run` rejects (or throws synchronously). Defaults to ignoring it. */
+  readonly onError?: (error: unknown) => void;
+};
+
+export type RunOnceReconciler = {
+  /**
+   * Waits for capacity to be ready, then runs once. Calling it again is harmless. Must be called after startup is
+   * listening: if capacity is already known to be ok it starts immediately.
+   */
+  arm(): void;
+  /** Prevents a later start and resolves once a run that already started settles. Safe to call more than once. */
+  close(): Promise<void>;
+};
+
+/**
+ * Runs a background reconcile exactly once, when the platform PostgreSQL is known to be ready (or immediately if it
+ * already was when armed). Deduplicates concurrent `arm()` calls and readiness notifications, and lets shutdown wait
+ * for an in-flight run. `close()` does not stop the shared capacity watch.
+ */
+export function runOnceWhenReady(options: RunOnceWhenReadyOptions): RunOnceReconciler {
+  let armed = false;
+  let closed = false;
+  let started = false;
+  let settled: Promise<void> | undefined;
+
+  const start = (): void => {
+    if (closed || started) return;
+    started = true;
+    let result: Promise<void>;
+    try {
+      result = Promise.resolve(options.run());
+    } catch (error) {
+      result = Promise.reject(error);
+    }
+    settled = result.then(undefined, (error: unknown) => {
+      try {
+        options.onError?.(error);
+      } catch {
+        // A reporting failure must not keep shutdown waiting on an unhandled rejection.
+      }
+    });
+  };
+
+  return {
+    arm() {
+      if (closed || armed) return;
+      armed = true;
+      options.capacity.onReady(start);
+    },
+    close() {
+      closed = true;
+      return settled ?? Promise.resolve();
     },
   };
 }

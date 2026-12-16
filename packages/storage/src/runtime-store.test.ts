@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { createSecretBox } from "@manyforge/secrets";
 import { openStorage, type Storage } from "./database";
 import { MIGRATIONS, migrate } from "./migrations";
-import { PreviewStore } from "./preview-store";
+import { hashPreviewId, PreviewStore } from "./preview-store";
 import { ENV_HKDF_INFO, ProjectEnvStore } from "./project-env-store";
 import { ReleaseStore } from "./release-store";
 import {
@@ -130,11 +130,49 @@ describe("RuntimeInstanceStore", () => {
   });
 
   test("a preview instance needs its preview hash and a production one must not have it", () => {
-    const { storage, instances } = open();
+    const { storage, instances, previews } = open();
     expect(() => instances.create(instance(1, { kind: "preview" }))).toThrow();
     expect(() => instances.create(instance(2, { previewIdHash: H1 }))).toThrow();
-    instances.create(instance(3, { kind: "preview", previewIdHash: H1 }));
-    expect(instances.forPreview(H1).map((i) => i.id)).toEqual(["rin_3"]);
+    const preview = previews.create({ projectId: P1, digest: D1, ttlMs: 60_000, slug: "preview-kind" });
+    if (!preview.ok) throw new Error("preview not created");
+    const resolved = previews.resolve(preview.previewId);
+    if (resolved === undefined) throw new Error("preview not resolvable");
+    const hash = hashPreviewId(preview.previewId);
+    instances.create(instance(3, { kind: "preview", previewIdHash: hash, previewGenerationId: resolved.generationId, expiresAt: preview.expiresAt }));
+    expect(instances.forPreview(hash).map((i) => i.id)).toEqual(["rin_3"]);
+    storage.close();
+  });
+
+  test("a preview instance generation is immutable", () => {
+    const { storage, instances, previews } = open();
+    const preview = previews.create({ projectId: P1, digest: D1, ttlMs: 60_000, slug: "immutable-preview" });
+    if (!preview.ok) throw new Error("preview not created");
+    const resolved = previews.resolve(preview.previewId);
+    if (resolved === undefined) throw new Error("preview not resolvable");
+    const record = instances.create(instance(1, {
+      kind: "preview",
+      previewIdHash: hashPreviewId(preview.previewId),
+      previewGenerationId: resolved.generationId,
+      expiresAt: preview.expiresAt,
+    }));
+    expect(record.previewGenerationId).toBe(resolved.generationId);
+    expect(() => storage.sqlite.query("UPDATE runtime_instances SET preview_generation_id = 8 WHERE id = ?").run(record.id))
+      .toThrow(/identity is immutable/);
+    storage.close();
+  });
+
+  test("a preview instance must match its immutable generation, project and digest", () => {
+    const { storage, instances, previews } = open();
+    const created = previews.create({ projectId: P1, digest: D1, ttlMs: 60_000, slug: "bound-preview" });
+    if (!created.ok) throw new Error("preview not created");
+    const generation = previews.resolve(created.previewId)?.generationId;
+    if (generation === undefined) throw new Error("preview not resolvable");
+    expect(() => instances.create(instance(9, {
+      kind: "preview",
+      previewIdHash: hashPreviewId(created.previewId),
+      previewGenerationId: generation + 1,
+      expiresAt: created.expiresAt,
+    }))).toThrow(/generation/);
     storage.close();
   });
 
@@ -155,28 +193,43 @@ describe("RuntimeInstanceStore", () => {
   });
 
   test("lostPreviews lists previews whose newest instance was ready and lost, newest first", () => {
-    const { storage, instances } = open();
-    const hash = (c: string) => c.repeat(64);
-    instances.create(instance(1, { kind: "preview", previewIdHash: hash("1") }));
+    const { storage, instances, previews } = open();
+    const makePreview = (slug: string) => {
+      const created = previews.create({ projectId: P1, digest: D1, ttlMs: 60_000, slug });
+      if (!created.ok) throw new Error("preview not created");
+      const resolved = previews.resolve(created.previewId);
+      if (resolved === undefined) throw new Error("preview not resolvable");
+      return { hash: hashPreviewId(created.previewId), generation: resolved.generationId, expiresAt: created.expiresAt };
+    };
+    const p1 = makePreview("lost-one");
+    const p2 = makePreview("lost-two");
+    const p3 = makePreview("lost-three");
+    instances.create(instance(1, { kind: "preview", previewIdHash: p1.hash, previewGenerationId: p1.generation, expiresAt: p1.expiresAt }));
     instances.setStatus("rin_1", "ready");
-    instances.create(instance(2, { kind: "preview", previewIdHash: hash("2") }));
+    instances.create(instance(2, { kind: "preview", previewIdHash: p2.hash, previewGenerationId: p2.generation, expiresAt: p2.expiresAt }));
     instances.setStatus("rin_2", "ready");
-    instances.create(instance(3, { kind: "preview", previewIdHash: hash("3") })); // never ready
+    instances.create(instance(3, { kind: "preview", previewIdHash: p3.hash, previewGenerationId: p3.generation, expiresAt: p3.expiresAt })); // never ready
     instances.markUnfinishedLost();
     expect(instances.lostPreviews().map((i) => i.id)).toEqual(["rin_2", "rin_1"]);
     storage.close();
   });
 
-  test("lostPreviews keeps a formerly-ready preview retryable after its newest replacement failed", () => {
-    const { storage, instances } = open();
-    const hash = "a".repeat(64);
-    instances.create(instance(1, { kind: "preview", previewIdHash: hash }));
+  test("lostPreviews excludes failed replacements while explicit managed retries can find them separately", () => {
+    const { storage, instances, previews } = open();
+    const preview = previews.create({ projectId: P1, digest: D1, ttlMs: 60_000, slug: "failed-replacement" });
+    if (!preview.ok) throw new Error("preview not created");
+    const resolved = previews.resolve(preview.previewId);
+    if (resolved === undefined) throw new Error("preview not resolvable");
+    const hash = hashPreviewId(preview.previewId);
+    const previewFields = { kind: "preview" as const, previewIdHash: hash, previewGenerationId: resolved.generationId, expiresAt: preview.expiresAt };
+    instances.create(instance(1, previewFields));
     instances.setStatus("rin_1", "ready");
     instances.setStatus("rin_1", "destroyed", { event: "destroyed" });
-    instances.create(instance(2, { kind: "preview", previewIdHash: hash }));
+    instances.create(instance(2, previewFields));
     instances.setStatus("rin_2", "failed", { reason: "workload_exited", event: "failed" });
 
-    expect(instances.lostPreviews().map((record) => record.id)).toEqual(["rin_2"]);
+    expect(instances.lostPreviews()).toEqual([]);
+    expect(instances.failedPreviewReplacements().map((record) => record.id)).toEqual(["rin_2"]);
     storage.close();
   });
 });
@@ -308,10 +361,20 @@ describe("environment revisions are pinned", () => {
     s.sqlite.query<{ revision: number }, []>(`SELECT revision FROM project_env_revisions WHERE project_id='${P1}' AND scope='${scope}' ORDER BY revision`).all().map((r) => r.revision);
 
   test("a live instance and an unfinished rollout keep their revision through pruning; terminal ones release it", () => {
-    const { storage, env, instances, rollouts } = open();
+    const { storage, env, instances, rollouts, previews } = open();
     history(env, 3);
     instances.create(instance(1, { envRevision: 1 }));
-    instances.create(instance(2, { envRevision: 2, kind: "preview", previewIdHash: H1 })); // another scope: does not pin production
+    const preview = previews.create({ projectId: P1, digest: D1, ttlMs: 60_000, slug: "revision-pin" });
+    if (!preview.ok) throw new Error("preview not created");
+    const resolved = previews.resolve(preview.previewId);
+    if (resolved === undefined) throw new Error("preview not resolvable");
+    instances.create(instance(2, {
+      envRevision: 2,
+      kind: "preview",
+      previewIdHash: hashPreviewId(preview.previewId),
+      previewGenerationId: resolved.generationId,
+      expiresAt: preview.expiresAt,
+    })); // another scope: does not pin production
     rollouts.begin(rollout(1, { envRevision: 2 }));
     expect(env.prune(P1, "production", { keep: 1 })).toBe(0); // revisions 1 (instance) and 2 (rollout) are pinned
     expect(revisions(storage)).toEqual([1, 2, 3]);

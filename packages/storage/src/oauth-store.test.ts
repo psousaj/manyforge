@@ -74,8 +74,8 @@ describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
   const checksum = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
   test("0009 follows 0008 (0010 and 0011 are appended after it) and 0000-0008 are byte-for-byte unchanged", () => {
-    expect(MIGRATIONS.map((m) => m.id).slice(7)).toEqual(["0007_project_data_hold", "0008_mcp_oauth", "0009_oauth_hardening", "0010_artifact_runtimes", "0011_project_env", "0012_runtime_instances", "0013_runtime_rollouts", "0014_project_runtime", "0015_project_domains", "0016_release_source", "0017_preview_slugs_and_access_codes", "0018_project_app_databases", "0019_app_database_quota_suspension"]);
-    expect(MIGRATIONS.length).toBe(20);
+    expect(MIGRATIONS.map((m) => m.id).slice(7)).toEqual(["0007_project_data_hold", "0008_mcp_oauth", "0009_oauth_hardening", "0010_artifact_runtimes", "0011_project_env", "0012_runtime_instances", "0013_runtime_rollouts", "0014_project_runtime", "0015_project_domains", "0016_release_source", "0017_preview_slugs_and_access_codes", "0018_project_app_databases", "0019_app_database_quota_suspension", "0020_preview_slug_reservations", "0021_managed_preview_retries", "0022_preview_generation_identity", "0023_preview_slug_reservations_no_replace"]);
+    expect(MIGRATIONS.length).toBe(24);
     for (const m of MIGRATIONS.slice(0, 9)) expect(checksum(m.sql)).toBe(CHECKSUMS_0000_0008[m.id] as string);
   });
 
@@ -110,6 +110,8 @@ describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
     old.exec("PRAGMA foreign_keys = ON");
     old.exec("PRAGMA journal_mode = WAL");
     migrate(old, MIGRATIONS.slice(0, 9));
+    expect(old.query<{ id: string }, []>("SELECT id FROM schema_migrations ORDER BY rowid DESC LIMIT 1").get()?.id)
+      .toBe("0008_mcp_oauth");
     const clientId = "mfc_" + "a".repeat(22);
     const grantId = "mfg_" + "g".repeat(22);
     old.query("INSERT INTO oauth_clients (client_id, auth_method, client_name, redirect_uris, created_at) VALUES (?, 'none', 'Old', '[\"http://127.0.0.1:1/cb\"]', 1000)").run(clientId);
@@ -163,6 +165,8 @@ describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
     old.exec("PRAGMA foreign_keys = ON");
     old.exec("PRAGMA journal_mode = WAL");
     migrate(old, MIGRATIONS.slice(0, 8));
+    expect(old.query<{ id: string }, []>("SELECT id FROM schema_migrations ORDER BY rowid DESC LIMIT 1").get()?.id)
+      .toBe("0007_project_data_hold");
     old.query("INSERT INTO projects (id, created_at) VALUES (?, ?)").run("prj_11111111-1111-4111-8111-111111111111", "2026-01-01T00:00:00.000Z");
     old
       .query("INSERT INTO api_tokens (token_hash, scope, project_id, created_at) VALUES (?, 'admin', NULL, 1000)")
@@ -183,7 +187,7 @@ describe("migrations 0008_mcp_oauth and 0009_oauth_hardening", () => {
       expect(sqlite.query("SELECT rowid AS rid, * FROM api_tokens").all()).toEqual(before.tokens);
       const migrations = sqlite.query("SELECT id, checksum FROM schema_migrations ORDER BY id").all();
       expect(migrations.slice(0, 8)).toEqual(before.migrations);
-      expect(migrations.length).toBe(20);
+      expect(migrations.length).toBe(24);
       const triggers = sqlite.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as { name: string; sql: string }[];
       for (const t of before.triggers as { name: string; sql: string }[]) {
         if (t.name.startsWith("previews_")) continue; // 0017 rebuilds the previews table and its triggers

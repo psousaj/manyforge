@@ -4,10 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { Database } from "bun:sqlite";
+import { drizzle } from "drizzle-orm/bun-sqlite";
 import { openStorage, type Storage } from "./database";
 import { DeploymentStore } from "./deployment-store";
 import { MIGRATIONS, migrate } from "./migrations";
 import { hashPreviewId, MAX_PREVIEW_TTL_MS, PreviewStore } from "./preview-store";
+import { hashAccessCode } from "./preview-id";
+import * as schema from "./schema";
 
 const open: Storage[] = [];
 const dirs: string[] = [];
@@ -34,10 +37,109 @@ function mustCreate(store: PreviewStore, projectId: string, ttlMs = 60_000) {
 }
 
 describe("PreviewStore", () => {
+  test("migration quarantines historical slugs claimed by more than one project", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      const reservationMigration = MIGRATIONS.findIndex((migration) => migration.id === "0020_preview_slug_reservations");
+      const generationMigration = MIGRATIONS.findIndex((migration) => migration.id === "0022_preview_generation_identity");
+      migrate(sqlite, MIGRATIONS.slice(0, reservationMigration));
+      const first = "prj_legacy_one";
+      const second = "prj_legacy_two";
+      const legacyId = "0123456789abcdef0123456789abcdef";
+      sqlite.query("INSERT INTO projects (id, created_at) VALUES (?, ?), (?, ?)").run(first, "x", second, "x");
+      sqlite.query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 1, 1001, ?)")
+        .run(hashPreviewId("historical-name"), first, DIGEST, "historical-name");
+      sqlite.query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 2000, 3000, ?)")
+        .run(hashPreviewId("historical-name"), second, DIGEST, "historical-name");
+      sqlite.query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 4000, 5000, ?)")
+        .run(hashPreviewId("historical-owned"), first, DIGEST, "historical-owned");
+      sqlite.query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at) VALUES (?, ?, ?, 1, 1001)")
+        .run(hashPreviewId(legacyId), first, DIGEST);
+      sqlite.query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 2000, 3000, ?)")
+        .run(hashPreviewId(legacyId), second, DIGEST, legacyId);
+      sqlite.query(`INSERT INTO runtime_instances
+        (id, project_id, kind, digest, preview_id_hash, env_revision, status, was_ready, failure_reason, created_at, updated_at, expires_at)
+        VALUES ('rin_legacy_ambiguous', ?, 'preview', ?, ?, 0, 'ready', 1, NULL, 2, 2, 1000),
+               ('rin_legacy_lost', ?, 'preview', ?, ?, 0, 'lost', 1, NULL, 4002, 4002, 4999),
+               ('rin_legacy_owned', ?, 'preview', ?, ?, 0, 'ready', 1, NULL, 4001, 4001, 4999)`)
+        .run(first, DIGEST, hashPreviewId("historical-name"), first, DIGEST, hashPreviewId("historical-owned"), first, DIGEST, hashPreviewId("historical-owned"));
+      migrate(sqlite, MIGRATIONS.slice(0, generationMigration));
+      const ownedGenerationId = sqlite.query<{ id: number }, [string]>("SELECT id FROM previews WHERE slug = ?").get("historical-owned")?.id;
+      if (ownedGenerationId === undefined) throw new Error("expected historical preview row");
+      sqlite.query("INSERT INTO managed_preview_retries (preview_id_hash, project_id, digest, expires_at, updated_at) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)")
+        .run(hashPreviewId("historical-name"), first, DIGEST, 1001, 1, hashPreviewId("historical-owned"), first, DIGEST, 5000, 1);
+      migrate(sqlite);
+      expect(sqlite.query<{ id: string; preview_generation_id: number | null }, []>(
+        "SELECT id, preview_generation_id FROM runtime_instances ORDER BY id",
+      ).all()).toEqual([
+        { id: "rin_legacy_ambiguous", preview_generation_id: null },
+        { id: "rin_legacy_lost", preview_generation_id: ownedGenerationId },
+        { id: "rin_legacy_owned", preview_generation_id: ownedGenerationId },
+      ]);
+      expect(sqlite.query<{ preview_generation_id: number }, []>("SELECT preview_generation_id FROM managed_preview_retries").all())
+        .toEqual([{ preview_generation_id: ownedGenerationId }]);
+      expect(() => sqlite.query(
+        "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 6000, 7000, ?)",
+      ).run(hashPreviewId("historical-owned"), second, DIGEST, "historical-owned")).toThrow(/reserved/);
+
+      let now = 500;
+      const store = new PreviewStore(drizzle(sqlite, { schema }), { clock: () => now });
+      sqlite.query("INSERT INTO preview_access_codes (code_hash, preview_id, created_at, expires_at) SELECT ?, id, 1, 900 FROM previews WHERE slug = ? ORDER BY id LIMIT 1")
+        .run(hashAccessCode("historical-access-code"), "historical-name");
+      expect(store.resolve("historical-name")).toBeUndefined();
+      expect(store.resolveByHash(hashPreviewId("historical-name"))).toBeUndefined();
+      expect(store.createAccessCode("historical-name")).toBeUndefined();
+      expect(store.verifyAccessCode("historical-name", "historical-access-code")).toBeUndefined();
+      now = 2500;
+      expect(store.resolve(legacyId)).toBeUndefined();
+      expect(store.resolveByHash(hashPreviewId(legacyId))).toBeUndefined();
+      expect(store.createAccessCode(legacyId)).toBeUndefined();
+      expect(store.create({ projectId: first, digest: DIGEST, ttlMs: 1000, slug: legacyId })).toEqual({
+        ok: false,
+        error: { code: "slug_taken" },
+      });
+      expect(store.create({ projectId: first, digest: DIGEST, ttlMs: 1000, slug: "historical-name" })).toEqual({
+        ok: false,
+        error: { code: "slug_taken" },
+      });
+      expect(store.create({ projectId: second, digest: DIGEST, ttlMs: 1000, slug: "historical-name" })).toEqual({
+        ok: false,
+        error: { code: "slug_taken" },
+      });
+
+      sqlite.exec("PRAGMA recursive_triggers = OFF");
+      expect(sqlite.query<{ recursive_triggers: number }, []>("PRAGMA recursive_triggers").get()?.recursive_triggers).toBe(0);
+      expect(() => sqlite.query(
+        "INSERT OR REPLACE INTO preview_slug_reservations (slug, project_id, ambiguous) VALUES (?, ?, 0)",
+      ).run("historical-owned", second)).toThrow(/immutable/);
+      expect(() => sqlite.query(
+        "INSERT OR REPLACE INTO preview_slug_reservations (slug, project_id, ambiguous) VALUES (?, ?, 0)",
+      ).run("historical-name", first)).toThrow(/immutable/);
+      expect(sqlite.query<{ slug: string; project_id: string | null; ambiguous: number }, []>(
+        "SELECT slug, project_id, ambiguous FROM preview_slug_reservations WHERE slug IN ('historical-owned', 'historical-name') ORDER BY slug",
+      ).all()).toEqual([
+        { slug: "historical-name", project_id: null, ambiguous: 1 },
+        { slug: "historical-owned", project_id: first, ambiguous: 0 },
+      ]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   test("migration 0017 upgrades a populated 0016 previews table without losing rows, index, or guard triggers", () => {
     const sqlite = new Database(":memory:");
     try {
-      migrate(sqlite, MIGRATIONS.slice(0, -1));
+      const previewMigrationIndex = MIGRATIONS.findIndex((migration) => migration.id === "0017_preview_slugs_and_access_codes");
+      expect(previewMigrationIndex).toBeGreaterThan(0);
+      migrate(sqlite, MIGRATIONS.slice(0, previewMigrationIndex));
+      expect(sqlite.query<{ id: string }, []>("SELECT id FROM schema_migrations ORDER BY id DESC LIMIT 1").get()?.id)
+        .toBe("0016_release_source");
+      expect(sqlite.query<{ name: string }, []>(
+        "SELECT name FROM pragma_table_info('previews') WHERE name = 'slug'",
+      ).get()?.name).toBeUndefined();
+      expect(sqlite.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'preview_access_codes'",
+      ).get()?.name).toBeUndefined();
       sqlite.query("INSERT INTO projects (id, created_at) VALUES (?, ?)").run("prj_upgrade", "2026-01-01T00:00:00.000Z");
       sqlite.query(
         "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -65,6 +167,7 @@ describe("PreviewStore", () => {
       ).toThrow(/only deletion/);
       expect(() => sqlite.query("DELETE FROM previews").run()).toThrow(/never deleted/);
       // The upgraded uniqueness guard permits a hash to be reused once its former row is expired.
+      sqlite.query("INSERT INTO preview_slug_reservations (slug, project_id, ambiguous) VALUES ('shop', 'prj_upgrade', 0)").run();
       sqlite.query(
         "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, ?, ?, ?)",
       ).run("2".repeat(64), "prj_upgrade", "c".repeat(64), 62_000, 122_000, "shop");
@@ -85,9 +188,11 @@ describe("PreviewStore", () => {
     expect(JSON.stringify(rows)).not.toContain(created.previewId);
 
     expect(store.resolve(created.previewId)).toEqual({
+      generationId: 1,
       projectId: project.id,
       digest: DIGEST,
       expiresAt: 1_060_000,
+      slug: null,
     });
     advance(59_999);
     expect(store.resolve(created.previewId)).toBeDefined();
@@ -219,7 +324,7 @@ describe("PreviewStore", () => {
     expect(created.ok).toBe(true);
     if (!created.ok) return;
     expect(created.previewId).toBe("loja-do-ze");
-    expect(store.resolve("loja-do-ze")).toEqual({ projectId: project.id, digest: DIGEST, expiresAt: 1_060_000 });
+    expect(store.resolve("loja-do-ze")).toEqual({ generationId: 1, projectId: project.id, digest: DIGEST, expiresAt: 1_060_000, slug: "loja-do-ze" });
     const row = storage.sqlite.query<{ slug: string | null }, [string]>("SELECT slug FROM previews WHERE id_hash = ?").get(hashPreviewId("loja-do-ze"));
     expect(row?.slug).toBe("loja-do-ze");
   });
@@ -252,7 +357,7 @@ describe("PreviewStore", () => {
     expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja-do-ze" }).ok).toBe(true);
   });
 
-  test("slug uniqueness is global (across projects) among live previews, and released by delete or expiry", () => {
+  test("a slug remains reserved to its original project after deletion or expiry", () => {
     const { storage, store, project, advance } = setup();
     const other = new DeploymentStore(storage.db).createProject({ at: "2026-01-01T00:00:00.000Z" });
     expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja" }).ok).toBe(true);
@@ -262,16 +367,25 @@ describe("PreviewStore", () => {
     // Same project, same slug, still live.
     expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja" }).ok).toBe(false);
 
-    // Delete releases it.
+    // Deletion permits the owning project to reuse the name, but not a different project.
     expect(store.deleteForProject(project.id, "loja")).toBe(true);
-    expect(store.create({ projectId: other.id, digest: DIGEST, ttlMs: 60_000, slug: "loja" }).ok).toBe(true);
-    expect(store.deleteForProject(other.id, "loja")).toBe(true);
+    expect(store.create({ projectId: project.id, digest: "b".repeat(64), ttlMs: 60_000, slug: "loja" }).ok).toBe(true);
+    expect(store.deleteForProject(project.id, "loja")).toBe(true);
+    expect(store.create({ projectId: other.id, digest: DIGEST, ttlMs: 60_000, slug: "loja" })).toEqual({
+      ok: false,
+      error: { code: "slug_taken" },
+    });
 
-    // Expiry releases it without a delete.
+    // Expiry permits reuse only by the original project.
     expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 1000, slug: "tempo" }).ok).toBe(true);
     advance(2000);
     expect(store.resolve("tempo")).toBeUndefined();
-    expect(store.create({ projectId: other.id, digest: DIGEST, ttlMs: 60_000, slug: "tempo" }).ok).toBe(true);
+    expect(store.create({ projectId: project.id, digest: "c".repeat(64), ttlMs: 60_000, slug: "tempo" }).ok).toBe(true);
+    expect(store.deleteForProject(project.id, "tempo")).toBe(true);
+    expect(store.create({ projectId: other.id, digest: DIGEST, ttlMs: 60_000, slug: "tempo" })).toEqual({
+      ok: false,
+      error: { code: "slug_taken" },
+    });
   });
 
   test("a reused slug resolves and revokes only its newest live preview row", () => {
@@ -297,15 +411,14 @@ describe("PreviewStore", () => {
     expect(store.resolve("shop")?.digest).toBe("c".repeat(64));
   });
 
-  test("deleting an expired slug approval is scoped to its original project after another project reuses it", () => {
+  test("an expired slug cannot be reassigned to another project", () => {
     const { storage, store, project, advance } = setup();
     const other = new DeploymentStore(storage.db).createProject({ at: "2026-01-02T00:00:00.000Z" });
     expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 1000, slug: "reused" }).ok).toBe(true);
     advance(1001);
     const current = store.create({ projectId: other.id, digest: "b".repeat(64), ttlMs: 60_000, slug: "reused" });
-    if (!current.ok) throw new Error("reused slug create failed");
-    expect(store.deleteForProject(project.id, "reused")).toBe(true);
-    expect(store.resolve("reused")).toMatchObject({ projectId: other.id, digest: "b".repeat(64) });
+    expect(current).toEqual({ ok: false, error: { code: "slug_taken" } });
+    expect(store.create({ projectId: project.id, digest: "c".repeat(64), ttlMs: 60_000, slug: "reused" })).toMatchObject({ ok: true });
   });
 
   test("legacy-shaped slugs are valid unless a live preview already owns the same id", () => {
@@ -325,6 +438,25 @@ describe("PreviewStore", () => {
     });
   });
 
+  test("an expired legacy random id cannot be claimed as a slug by another project", () => {
+    const { storage, store, project, advance } = setup();
+    const other = new DeploymentStore(storage.db).createProject({ at: "2026-01-02T00:00:00.000Z" });
+    const legacyId = "0123456789abcdef0123456789abcdef";
+    storage.sqlite
+      .query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+      .run(hashPreviewId(legacyId), project.id, DIGEST, 1_000_000, 1_001_000);
+    advance(2000);
+
+    expect(store.create({ projectId: other.id, digest: DIGEST, ttlMs: 60_000, slug: legacyId })).toEqual({
+      ok: false,
+      error: { code: "slug_taken" },
+    });
+    expect(store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: legacyId })).toMatchObject({
+      ok: true,
+      previewId: legacyId,
+    });
+  });
+
   test("the slug column is immutable and the stored slug shape is checked", () => {
     const { storage, store, project } = setup();
     const created = store.create({ projectId: project.id, digest: DIGEST, ttlMs: 60_000, slug: "loja-do-ze" });
@@ -332,6 +464,7 @@ describe("PreviewStore", () => {
     const hash = hashPreviewId(created.previewId);
     expect(() => storage.sqlite.query("UPDATE previews SET slug = 'other' WHERE id_hash = ?").run(hash)).toThrow(/only deletion/);
     // The CHECK refuses a malformed slug written directly.
+    storage.sqlite.query("INSERT INTO preview_slug_reservations (slug, project_id, ambiguous) VALUES ('a--b', ?, 0), ('-bad', ?, 0)").run(project.id, project.id);
     expect(() =>
       storage.sqlite
         .query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 0, 60000, 'a--b')")

@@ -315,6 +315,14 @@ describe("rotation", () => {
     const rotating = db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
     const timedOut = await rotating;
     expect(timedOut.status).toBe(504);
+    expect(timedOut.json.error.code).toBe("app_database_provisioning_timeout");
+    expect(timedOut.headers.get("retry-after")).toBe("5");
+    // The rotation keeps running after the deadline. Repeating it would rotate a second time (the
+    // password is replaced again and workloads restart), so the only safe instruction is read-only polling.
+    expect(timedOut.json.error.message).toMatch(/still running/i);
+    expect(timedOut.json.error.message).toMatch(/do not rotate again/i);
+    expect(timedOut.json.error.message).toMatch(/GET \/v1\/projects\/:id\/database/);
+    expect(timedOut.json.error.message).not.toMatch(/repeat/i);
     release();
     for (let attempt = 0; attempt < 20 && adopted === 0; attempt++) await Bun.sleep(2);
     expect(adopted).toBe(1);
@@ -354,8 +362,13 @@ describe("rotation", () => {
     expect(reply.status).toBe(202);
     expect(reply.json.state).toBe("converging");
     expect(reply.headers.get("retry-after")).toBe("5");
+    // Per-scope provisioning state stays `ready`; workload convergence is the separate signal the client polls.
+    expect(reply.json.production.state).toBe("ready");
+    expect(reply.json.production.convergence).toBe("not_running");
+    expect(reply.json.production.measurementStale).toBe(true);
     expect(env.appDatabase!.store.get(project.id, "production")!.secretVersion).toBe(2);
     const status = await db(env, project.id, project.token);
+    expect(status.status).toBe(200);
     expect(status.json.production.convergence).toBe("not_running");
   });
 

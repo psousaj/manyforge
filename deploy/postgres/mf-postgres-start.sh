@@ -6,6 +6,17 @@ CONF=/etc/mf-postgres/postgresql.conf
 INIT_SQL=/etc/mf-postgres/init.sql
 BOOT_SOCKET_DIR=/tmp/mf-boot
 
+# The password arrives over fd 3 from the /bin/sh entrypoint, never in env's argv. Read the whole pipe so an embedded
+# newline is rejected by the check below instead of being silently truncated to its first line.
+if ! MF_PG_ADMIN_PASSWORD="$(cat <&3)"; then
+  echo "mf-postgres: the password pipe (fd 3) is unavailable" >&2
+  exit 78
+fi
+exec 3<&-
+# Keep the value in this shell only. It is explicitly added to psql's environment during init,
+# but never inherited by pg_ctl, postgres, or unrelated children.
+export -n MF_PG_ADMIN_PASSWORD
+
 if [ -z "${MF_PG_ADMIN_PASSWORD:-}" ]; then
   echo "mf-postgres: MF_PG_ADMIN_PASSWORD is empty: PostgreSQL stays off (ManyForge Auth and app databases are not in use)." >&2
   : > /tmp/mf-disabled
@@ -18,20 +29,9 @@ if ! [[ "$MF_PG_ADMIN_PASSWORD" =~ ^[A-Za-z0-9._~-]{24,128}$ ]]; then
 fi
 
 if [ ! -s "$PGDATA/PG_VERSION" ]; then
-  echo "mf-postgres: initialising a new cluster in $PGDATA" >&2
-  # Compose's volume-init service creates the statfs bind-subpath before ManyForge starts. It must not be present
-  # inside the initdb target, which has to be empty; the other container's bind mount keeps the same-filesystem probe usable.
-  rmdir "$PGDATA/statfs-probe" 2>/dev/null || true
-  # The superuser password exists only in this process (process substitution), is never written to disk by us and is set to NULL by init.sql.
-  initdb \
-    --username=postgres \
-    --pwfile=<(head -c 48 /dev/urandom | base64 -w0 | tr -d '\n=' ; echo) \
-    --auth-local=peer --auth-host=reject \
-    --encoding=UTF8 --locale=C.UTF-8 --locale-provider=builtin --builtin-locale=C.UTF-8 \
-    --data-checksums \
-    -D "$PGDATA" >/dev/null
+  echo "mf-postgres: refusing to start because the initialized cluster is missing PG_VERSION" >&2
+  exit 78
 fi
-install -d -m 0755 "$PGDATA/statfs-probe"
 
 # The final configuration (and its pg_hba.conf) applies to the temporary server too. It listens on a socket in /tmp only.
 mkdir -p "$BOOT_SOCKET_DIR"
@@ -41,7 +41,7 @@ env -i PATH="$PATH" LANG="$LANG" PGDATA="$PGDATA" pg_ctl -D "$PGDATA" -w -t 60 -
   start
 trap 'pg_ctl -D "$PGDATA" -m immediate -s stop >/dev/null 2>&1 || true' ERR
 # The clean environment gives psql the password without putting it in argv; the SQL uses :'admin_password' for safe literal quoting.
-psql -X -q -v ON_ERROR_STOP=1 -h "$BOOT_SOCKET_DIR" -U postgres -d postgres -f "$INIT_SQL"
+MF_PG_ADMIN_PASSWORD="$MF_PG_ADMIN_PASSWORD" psql -X -q -v ON_ERROR_STOP=1 -h "$BOOT_SOCKET_DIR" -U postgres -d postgres -f "$INIT_SQL"
 trap - ERR
 env -i PATH="$PATH" LANG="$LANG" PGDATA="$PGDATA" pg_ctl -D "$PGDATA" -m fast -w -t 60 -s stop
 rm -rf "$BOOT_SOCKET_DIR"

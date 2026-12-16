@@ -50,10 +50,10 @@ services:
         read_only: true
         volume:
           subpath: statfs-probe
-    # The probe subpath is copied into the named volume from the pinned PostgreSQL image; a down PG server does not delay hosting.
+    # Volume initialization creates the stable probe before either ManyForge or PostgreSQL starts.
     depends_on:
-      postgres:
-        condition: service_started
+      postgres-volume-init:
+        condition: service_completed_successfully
     networks:
       default: {}
       mf-tenantdb:
@@ -109,9 +109,11 @@ services:
       MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "${MANYFORGE_RUNTIME_MAX_REQUEST_BYTES:-}"
 
   postgres:
+    # Built once by postgres-volume-init's build (the same tag): Compose builds before it creates any consumer, so this
+    # service never pulls a registry image named manyforge-postgres. pull_policy makes the no-registry guarantee part of
+    # the compose file itself, not something a caller has to add with --pull never.
     image: manyforge-postgres:latest
-    build:
-      context: deploy/postgres
+    pull_policy: never
     restart: unless-stopped
     logging:
       options:
@@ -141,15 +143,16 @@ services:
       mf-pg:
         ipv4_address: 10.250.47.11
 
-  # Create the same-filesystem, empty statfs bind-subpath before either service mounts it.
-  # PostgreSQL removes this empty child during fresh initdb (which requires an empty PGDATA) and recreates it afterward.
+  # Validate or initialize the cluster before either consumer starts, then create the same-filesystem, empty statfs
+  # subpath. initdb runs here before the probe exists (its target must be empty), so the server never removes it and the
+  # read-only subpath bind stays on the same filesystem without exposing PGDATA. Without a password it creates the probe
+  # only; the server then idles. This is also the service whose build produces manyforge-postgres:latest for both.
   postgres-volume-init:
     image: manyforge-postgres:latest
     build:
       context: deploy/postgres
     restart: "no"
-    entrypoint: ["/bin/sh", "-ec"]
-    command: ["mkdir -p /var/lib/postgresql/data/statfs-probe && chmod 0755 /var/lib/postgresql/data/statfs-probe"]
+    entrypoint: ["/bin/sh", "/usr/local/bin/mf-volume-init"]
     user: "999:999"
     read_only: true
     tmpfs:
@@ -160,6 +163,8 @@ services:
       - no-new-privileges:true
     volumes:
       - manyforge-pg:/var/lib/postgresql/data
+    environment:
+      MF_PG_INITIALIZE: "${MF_PG_ADMIN_PASSWORD:+1}"
 
   pg-gate:
     build:

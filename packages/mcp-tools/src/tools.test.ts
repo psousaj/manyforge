@@ -4,7 +4,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createClient } from "@manyforge/sdk";
 import { BASE_URL, inProcessFetch, makeTree, type TempTree } from "@manyforge/sdk/test-support";
-import { setup, type Env } from "@manyforge/server/test-support";
+import { setup, fakeAppDatabaseAdmin, FAKE_APP_DATABASE_PASSWORD, type Env } from "@manyforge/server/test-support";
 import { createTools, registerTools, type ToolDefinition } from "./index";
 
 type Result = { isError?: boolean; structuredContent?: any; content: { type: string; text: string }[] };
@@ -128,6 +128,52 @@ describe("create_preview", () => {
       const rejected = result instanceof Error || (result as Result).isError === true;
       expect(rejected).toBe(true);
     }
+  });
+});
+
+describe("app databases", () => {
+  test.each(["local", "remote"] as const)("rotation guidance is read-only polling, never a second destructive rotation (%s)", async (surface) => {
+    const { agent } = await connect(surface);
+    const tools = (await agent.listTools()).tools;
+    const rotate = tools.find((tool) => tool.name === "rotate_database_password")!;
+    expect(rotate.description).toMatch(/202/);
+    expect(rotate.description).toMatch(/converging/);
+    expect(rotate.description).toMatch(/get_database/);
+    expect(rotate.description).toMatch(/do not rotate again/i);
+    expect(rotate.description).toMatch(/504/);
+    expect(rotate.description).not.toMatch(/app_database_workload_convergence_failed/);
+    expect(rotate.description).not.toMatch(/retry after Retry-After/i);
+    const get = tools.find((tool) => tool.name === "get_database")!;
+    expect(get.description).toMatch(/measurementStale/);
+    expect(get.description).toMatch(/convergence/);
+    expect(get.description).toMatch(/state/);
+    const schema = rotate.outputSchema as { properties: Record<string, { description?: string }> };
+    expect(schema.properties.state?.description).toMatch(/get_database/);
+  });
+
+  test("a 202 rotation keeps its top-level state and get_database carries measurementStale", async () => {
+    await env.cleanup();
+    env = await setup({ appDatabaseAdmin: (storage) => fakeAppDatabaseAdmin(storage), hosting: {} });
+    const { client, use } = await connect("remote");
+    const project = await client.createProject();
+
+    const created = await use("create_database", { project_id: project.id });
+    expect(created.isError).toBeUndefined();
+    expect(created.structuredContent.production).toMatchObject({ state: "ready", convergence: "not_running", measurementStale: true });
+
+    // The rotation succeeds but production does not adopt the new credential: the API answers 202, and the
+    // tool must pass `state: "converging"` through so the agent polls instead of rotating again.
+    env.hosting!.supervisor.recycleProduction = async () => ({ ok: false, reason: "closed" });
+    const rotated = await use("rotate_database_password", { project_id: project.id, scope: "production" });
+    expect(rotated.isError).toBeUndefined();
+    expect(rotated.structuredContent.state).toBe("converging");
+    expect(rotated.structuredContent.production).toMatchObject({ state: "ready", convergence: "not_running", measurementStale: true });
+
+    const status = await use("get_database", { project_id: project.id });
+    expect(status.isError).toBeUndefined();
+    expect(status.structuredContent.state).toBeUndefined();
+    expect(status.structuredContent.production).toMatchObject({ state: "ready", convergence: "not_running", measurementStale: true });
+    expect(JSON.stringify([created, rotated, status])).not.toContain(FAKE_APP_DATABASE_PASSWORD);
   });
 });
 

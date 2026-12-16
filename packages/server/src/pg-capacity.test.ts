@@ -6,7 +6,7 @@ import {
   type ConnectionCapacity,
 } from "@manyforge/auth-service";
 import { DATA_ADDITIONAL_CONNECTIONS, DataCapacityError } from "@manyforge/data-service";
-import { capacityCheckFor, requiredAvailableConnections, startCapacityWatch } from "./pg-capacity";
+import { capacityCheckFor, requiredAvailableConnections, runOnceWhenReady, startCapacityWatch } from "./pg-capacity";
 
 const SMALL: ConnectionCapacity = { maxConnections: 40, superuserReserved: 3, reserved: 0, available: 37 };
 
@@ -146,6 +146,218 @@ describe("startCapacityWatch", () => {
     watch.stop();
     expect(await timers.fire()).toBe(false);
     expect(calls).toBe(1);
+  });
+
+  test("onReady runs immediately when the check already succeeded, but never after stop", async () => {
+    const watch = await startCapacityWatch({ verify: async () => SMALL, log: () => undefined, ...manualTimers() });
+    let ready = 0;
+    watch.onReady(() => ready++);
+    expect(ready).toBe(1);
+    watch.stop();
+    let afterStop = 0;
+    watch.onReady(() => afterStop++);
+    expect(afterStop).toBe(0);
+    expect(ready).toBe(1);
+  });
+
+  test("onReady waits for PostgreSQL to become reachable and runs exactly once", async () => {
+    const timers = manualTimers();
+    let calls = 0;
+    const lines: string[] = [];
+    const watch = await startCapacityWatch({
+      verify: async () => {
+        calls++;
+        if (calls === 1) throw new Error("connect ENOENT /run/manyforge-pg");
+        return SMALL;
+      },
+      log: (line) => lines.push(line),
+      ...timers,
+    });
+    let ready = 0;
+    watch.onReady(() => ready++);
+    expect(ready).toBe(0);
+    await timers.fire();
+    expect(watch.state()).toBe("ok");
+    expect(ready).toBe(1);
+    expect(timers.queue).toHaveLength(0);
+    // A later registration is immediate like any other listener on an already-ok watch; the first did not repeat.
+    expect(ready).toBe(1);
+    watch.stop();
+    expect(ready).toBe(1);
+  });
+
+  test("onReady never runs when the background check finds too few connections, and retrying stops", async () => {
+    const timers = manualTimers();
+    const lines: string[] = [];
+    let calls = 0;
+    const watch = await startCapacityWatch({
+      verify: async () => {
+        calls++;
+        if (calls === 1) throw new Error("ECONNREFUSED");
+        throw new AuthCapacityError(SMALL, 103);
+      },
+      log: (line) => lines.push(line),
+      ...timers,
+    });
+    let ready = 0;
+    watch.onReady(() => ready++);
+    await timers.fire();
+    expect(watch.state()).toBe("insufficient");
+    expect(ready).toBe(0);
+    expect(timers.queue).toHaveLength(0);
+    // Registering after the decision changes nothing either.
+    watch.onReady(() => ready++);
+    expect(ready).toBe(0);
+    expect(lines.join("\n")).toContain("app databases are not provisioned until this is fixed");
+  });
+
+  test("stop() discards listeners and wins a race with an in-flight background check that succeeds", async () => {
+    const timers = manualTimers();
+    let calls = 0;
+    let markBackground!: () => void;
+    const backgroundStarted = new Promise<void>((resolve) => (markBackground = resolve));
+    let release!: (capacity: ConnectionCapacity) => void;
+    const watch = await startCapacityWatch({
+      verify: async () => {
+        calls++;
+        if (calls === 1) throw new Error("down");
+        markBackground();
+        return await new Promise<ConnectionCapacity>((resolve) => (release = resolve));
+      },
+      log: () => undefined,
+      ...timers,
+    });
+    let ready = 0;
+    watch.onReady(() => ready++);
+    const firing = timers.fire();
+    await backgroundStarted;
+    watch.stop();
+    release(SMALL);
+    await firing;
+    await Bun.sleep(0);
+    expect(ready).toBe(0);
+    expect(watch.state()).toBe("pending");
+    expect(timers.queue).toHaveLength(0);
+  });
+});
+
+describe("runOnceWhenReady", () => {
+  test("does not start before arm(), starts once when capacity is already ok, and ignores duplicates and close", async () => {
+    const watch = await startCapacityWatch({ verify: async () => SMALL, log: () => undefined, ...manualTimers() });
+    let runs = 0;
+    const reconciler = runOnceWhenReady({ capacity: watch, run: async () => void runs++ });
+    expect(runs).toBe(0);
+    reconciler.arm();
+    expect(runs).toBe(1);
+    reconciler.arm();
+    await reconciler.close();
+    await reconciler.close();
+    reconciler.arm();
+    expect(runs).toBe(1);
+  });
+
+  test("arms while pending, runs on first availability, and close waits for that run to settle", async () => {
+    const timers = manualTimers();
+    let calls = 0;
+    const watch = await startCapacityWatch({
+      verify: async () => {
+        calls++;
+        if (calls === 1) throw new Error("down");
+        return SMALL;
+      },
+      log: () => undefined,
+      ...timers,
+    });
+    let release!: () => void;
+    const work = new Promise<void>((resolve) => (release = resolve));
+    let runs = 0;
+    const reconciler = runOnceWhenReady({
+      capacity: watch,
+      run: async () => {
+        runs++;
+        await work;
+      },
+    });
+    reconciler.arm();
+    expect(runs).toBe(0);
+    await timers.fire();
+    expect(runs).toBe(1);
+    const closing = reconciler.close();
+    let closed = false;
+    void closing.then(() => {
+      closed = true;
+    });
+    expect(closed).toBe(false);
+    release();
+    await closing;
+    expect(closed).toBe(true);
+    expect(runs).toBe(1);
+  });
+
+  test("close before availability prevents a later notification from starting the run", async () => {
+    const timers = manualTimers();
+    let calls = 0;
+    const watch = await startCapacityWatch({
+      verify: async () => {
+        calls++;
+        if (calls === 1) throw new Error("down");
+        return SMALL;
+      },
+      log: () => undefined,
+      ...timers,
+    });
+    let runs = 0;
+    const reconciler = runOnceWhenReady({ capacity: watch, run: async () => void runs++ });
+    reconciler.arm();
+    await reconciler.close();
+    await timers.fire();
+    expect(watch.state()).toBe("ok");
+    expect(runs).toBe(0);
+    reconciler.arm();
+    expect(runs).toBe(0);
+  });
+
+  test("duplicate notifications and concurrent arm calls cannot start concurrent runs", async () => {
+    let listener: (() => void) | undefined;
+    const watch = {
+      state: () => "pending" as const,
+      onReady: (registered: () => void) => {
+        listener = registered;
+      },
+      stop: () => undefined,
+    };
+    let release!: () => void;
+    const work = new Promise<void>((resolve) => (release = resolve));
+    let runs = 0;
+    const reconciler = runOnceWhenReady({
+      capacity: watch,
+      run: async () => {
+        runs++;
+        await work;
+      },
+    });
+    reconciler.arm();
+    reconciler.arm();
+    listener?.();
+    listener?.();
+    expect(runs).toBe(1);
+    release();
+    await reconciler.close();
+  });
+
+  test("a failing run reports once and close still resolves", async () => {
+    const watch = await startCapacityWatch({ verify: async () => SMALL, log: () => undefined, ...manualTimers() });
+    let errors = 0;
+    const reconciler = runOnceWhenReady({
+      capacity: watch,
+      run: async () => {
+        throw new Error("boom");
+      },
+      onError: () => errors++,
+    });
+    reconciler.arm();
+    await reconciler.close();
+    expect(errors).toBe(1);
   });
 });
 

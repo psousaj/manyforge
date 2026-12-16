@@ -3,7 +3,9 @@
  * digest, the connection budget). These tests keep them from drifting apart; they run no container (the smoke script does).
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APP_DATABASE_ADDITIONAL_CONNECTIONS, MIN_AVAILABLE_CONNECTIONS } from "@manyforge/auth-service";
 import { ConfigError, loadConfig } from "./config";
@@ -12,6 +14,8 @@ const ROOT = join(import.meta.dir, "../../..");
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
 
 type Service = {
+  image?: string;
+  entrypoint?: string[];
   user?: string;
   read_only?: boolean;
   cap_drop?: string[];
@@ -29,6 +33,7 @@ type Service = {
   networks?: Record<string, { ipv4_address?: string } | null>;
   depends_on?: Record<string, { condition: string }>;
   build?: { context: string };
+  pull_policy?: string;
   ports?: string[];
   devices?: string[];
   command?: string[];
@@ -64,15 +69,185 @@ describe("the PostgreSQL image", () => {
     expect(dockerfile).toContain("PGDATA=/var/lib/postgresql/data");
     expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/mf-entrypoint"]');
     const entry = read("deploy/postgres/mf-entrypoint.sh");
+    expect(entry).toMatch(/^#!\/bin\/sh\n/);
     expect(entry).toContain("exec /usr/bin/env -i");
+    expect(entry).toContain("/bin/bash --noprofile --norc");
+    expect(entry).not.toContain('MF_PG_ADMIN_PASSWORD="${MF_PG_ADMIN_PASSWORD:-}"');
+    expect(entry).not.toMatch(/env -i[^\n]*MF_PG_ADMIN_PASSWORD/);
     expect(entry).toContain("PGDATA=/var/lib/postgresql/data");
     expect(entry).not.toContain('PGDATA="${PGDATA:-');
     expect(entry).toContain("/usr/local/bin/mf-postgres-start");
     expect(entry).not.toContain("MF_ENTRYPOINT_CLEAN");
+    // The password arrives over an inherited pipe (fd 3), never as an environment value in env's argv.
+    expect(entry).toContain("3<<EOF");
+    expect(entry).not.toContain("MF_PG_ADMIN_PASSWORD=");
     const impl = read("deploy/postgres/mf-postgres-start.sh");
     expect(impl).toContain("unset MF_PG_ADMIN_PASSWORD");
-    expect(impl).toContain("--locale-provider=builtin");
-    expect(impl).toContain("--builtin-locale=C.UTF-8");
+    expect(impl).toContain("export -n MF_PG_ADMIN_PASSWORD");
+    expect(impl).toContain('MF_PG_ADMIN_PASSWORD="$(cat <&3)"');
+    expect(impl).toContain('MF_PG_ADMIN_PASSWORD="$MF_PG_ADMIN_PASSWORD" psql');
+    // The server start script never initializes a cluster and never touches the probe; initdb belongs to the one-shot
+    // initializer. Match command lines, not prose: a comment may legitimately explain why initdb runs elsewhere.
+    expect(impl).not.toMatch(/^\s*initdb\b/m);
+    expect(impl).not.toContain("--pwfile");
+    expect(impl).not.toContain("statfs-probe");
+    expect(impl).toContain("refusing to start because the initialized cluster is missing PG_VERSION");
+    const wrapper = read("deploy/postgres/mf-volume-init.sh");
+    // The wrapper re-execs unconditionally: no inherited variable can skip the clean environment. It is only a
+    // fixed allowlist and a pinned interpreter/PATH, and the inner script is the only thing it runs.
+    expect(wrapper).toMatch(/^exec \/usr\/bin\/env -i \\$/m);
+    expect(wrapper).toContain("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/17/bin");
+    expect(wrapper).toContain('LANG=C.UTF-8');
+    expect(wrapper).toContain('PGDATA=/var/lib/postgresql/data');
+    expect(wrapper).toContain('/bin/sh /usr/local/bin/mf-volume-init-inner');
+    expect(wrapper).not.toContain("MF_VOLUME_INIT_CLEAN");
+    expect(wrapper).not.toContain("MF_PG_ADMIN_PASSWORD");
+    // MF_PG_INITIALIZE is normalized to exactly 1 or empty; anything else is refused instead of guessed.
+    expect(wrapper).toContain('MF_PG_INITIALIZE="$initialize"');
+    expect(wrapper).toContain("only 1 or empty");
+    const volumeInit = read("deploy/postgres/mf-volume-init-inner.sh");
+    expect(volumeInit).toContain("--locale-provider=builtin");
+    expect(volumeInit).toContain("--builtin-locale=C.UTF-8");
+    expect(volumeInit).toContain('PG_VERSION');
+    expect(volumeInit).toContain('refusing to initialize an unrecognized PostgreSQL data layout');
+    // The initializer is the only thing that runs initdb, and its own children start from a scrubbed environment so no
+    // Coolify variable is inherited by initdb or anything it runs.
+    expect(volumeInit).toMatch(/^\s*initdb\b/m);
+    expect(volumeInit).toContain('--pwfile="$pwfile"');
+    expect(volumeInit).not.toMatch(/--pwfile=[^\s"$]/); // no password literal on the initdb command line
+    expect(volumeInit).not.toContain("MF_VOLUME_INIT_CLEAN");
+    expect(volumeInit).not.toContain("MF_PG_ADMIN_PASSWORD");
+    expect(volumeInit).toContain("refusing to expose a non-empty statfs probe");
+    expect(volumeInit).toContain("refusing to initialize over a non-empty statfs probe");
+    expect(volumeInit).toContain("unexpected inherited environment");
+    expect(read("deploy/postgres/Dockerfile")).toContain("COPY --chmod=0755 mf-volume-init-inner.sh /usr/local/bin/mf-volume-init-inner");
+  });
+
+  test("the volume initializer never exposes a non-empty probe, never deletes data and rejects a scrub bypass", () => {
+    const script = join(ROOT, "deploy/postgres/mf-volume-init-inner.sh");
+    const dirs: string[] = [];
+    const freshDataDir = () => {
+      const dir = mkdtempSync(join(tmpdir(), "mf-volume-init-"));
+      dirs.push(dir);
+      return dir;
+    };
+    const run = (data: string, env: Record<string, string> = {}) => spawnSync("/bin/sh", [script], {
+      encoding: "utf8",
+      env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", PGDATA: data, MF_PG_INITIALIZE: "", ...env },
+    });
+    try {
+      // A restored, initialized cluster whose probe carries an entry (including a hidden one) is refused, and
+      // nothing is deleted: the file and PG_VERSION survive the refusal.
+      const restored = freshDataDir();
+      writeFileSync(join(restored, "PG_VERSION"), "17\n");
+      mkdirSync(join(restored, "statfs-probe"));
+      writeFileSync(join(restored, "statfs-probe", ".leftover"), "do not touch");
+      const refused = run(restored);
+      expect(refused.status).toBe(78);
+      expect(refused.stderr).toContain("refusing to expose a non-empty statfs probe");
+      expect(readFileSync(join(restored, "statfs-probe", ".leftover"), "utf8")).toBe("do not touch");
+      expect(readFileSync(join(restored, "PG_VERSION"), "utf8")).toBe("17\n");
+
+      // The same restored cluster with a truly empty probe is accepted and the probe is (re)created 0755.
+      const restoredEmpty = freshDataDir();
+      writeFileSync(join(restoredEmpty, "PG_VERSION"), "17\n");
+      mkdirSync(join(restoredEmpty, "statfs-probe"));
+      const accepted = run(restoredEmpty);
+      expect(accepted.status).toBe(0);
+      expect(readdirSync(join(restoredEmpty, "statfs-probe"))).toEqual([]);
+
+      // An absent PG_VERSION is only a new volume when no entry at all hides beside the probe.
+      const stray = freshDataDir();
+      writeFileSync(join(stray, ".hidden"), "x");
+      const strayRefused = run(stray);
+      expect(strayRefused.status).toBe(78);
+      expect(strayRefused.stderr).toContain("unrecognized PostgreSQL data layout");
+      expect(existsSync(join(stray, "PG_VERSION"))).toBe(false);
+
+      // A non-empty probe on an otherwise new volume is refused too, without initializing or deleting.
+      const nonEmptyNew = freshDataDir();
+      mkdirSync(join(nonEmptyNew, "statfs-probe"));
+      writeFileSync(join(nonEmptyNew, "statfs-probe", ".keep"), "x");
+      const nonEmptyRefused = run(nonEmptyNew);
+      expect(nonEmptyRefused.status).toBe(78);
+      expect(nonEmptyRefused.stderr).toContain("refusing to initialize over a non-empty statfs probe");
+      expect(existsSync(join(nonEmptyNew, "statfs-probe", ".keep"))).toBe(true);
+
+      // The environment is the inner script's defense in depth: a caller that tried to mark the scrub as done
+      // (or that leaked any other Coolify/ManyForge variable) is refused, not obeyed.
+      const bypassed = freshDataDir();
+      const bypass = run(bypassed, { MF_VOLUME_INIT_CLEAN: "1", MF_SMOKE_CANARY: "leak-me" });
+      expect(bypass.status).toBe(78);
+      expect(bypass.stderr).toContain("unexpected inherited environment");
+      expect(existsSync(join(bypassed, "statfs-probe"))).toBe(false);
+
+      // With no password the initializer creates the stable, empty probe and no cluster.
+      const disabled = freshDataDir();
+      const idle = run(disabled);
+      expect(idle.status).toBe(0);
+      expect(existsSync(join(disabled, "PG_VERSION"))).toBe(false);
+      expect(readdirSync(join(disabled, "statfs-probe"))).toEqual([]);
+    } finally {
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses an unreadable non-empty probe before chmod, preserving its mode and contents as an unprivileged owner", () => {
+    const script = join(ROOT, "deploy/postgres/mf-volume-init-inner.sh");
+    const data = mkdtempSync(join(tmpdir(), "mf-volume-init-unreadable-"));
+    const probe = join(data, "statfs-probe");
+    const secret = join(probe, ".hidden");
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    try {
+      writeFileSync(join(data, "PG_VERSION"), "17\n");
+      mkdirSync(probe);
+      writeFileSync(secret, "do not touch");
+      if (isRoot) {
+        // Match the container's uid 999 (owner of the volume) so mode 000 blocks enumeration.
+        for (const path of [data, probe, secret, join(data, "PG_VERSION")]) chownSync(path, 999, 999);
+      }
+      chmodSync(probe, 0o000);
+      const env = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", PGDATA: data, MF_PG_INITIALIZE: "" };
+      const result = isRoot
+        // Feed the script on stdin so the checkout's permissions cannot hide it from uid 999.
+        ? spawnSync("/bin/sh", ["-s"], { encoding: "utf8", input: readFileSync(script, "utf8"), env, uid: 999, gid: 999 })
+        : spawnSync("/bin/sh", [script], { encoding: "utf8", env });
+      expect(result.status).toBe(78);
+      expect(result.stderr).toContain("refusing to expose a non-empty statfs probe");
+      expect(statSync(probe).mode & 0o777).toBe(0);
+      chmodSync(probe, 0o700);
+      expect(readFileSync(secret, "utf8")).toBe("do not touch");
+      expect(readFileSync(join(data, "PG_VERSION"), "utf8")).toBe("17\n");
+    } finally {
+      try { chmodSync(probe, 0o700); } catch { /* already restored or not created */ }
+      rmSync(data, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses a readable but non-searchable 0400 empty probe before chmod, preserving its mode as an unprivileged owner", () => {
+    const script = join(ROOT, "deploy/postgres/mf-volume-init-inner.sh");
+    const data = mkdtempSync(join(tmpdir(), "mf-volume-init-nosearch-"));
+    const probe = join(data, "statfs-probe");
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    try {
+      writeFileSync(join(data, "PG_VERSION"), "17\n");
+      mkdirSync(probe);
+      if (isRoot) {
+        for (const path of [data, probe, join(data, "PG_VERSION")]) chownSync(path, 999, 999);
+      }
+      chmodSync(probe, 0o400);
+      const env = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", PGDATA: data, MF_PG_INITIALIZE: "" };
+      const result = isRoot
+        ? spawnSync("/bin/sh", ["-s"], { encoding: "utf8", input: readFileSync(script, "utf8"), env, uid: 999, gid: 999 })
+        : spawnSync("/bin/sh", [script], { encoding: "utf8", env });
+      expect(result.status).toBe(78);
+      expect(result.stderr).toContain("refusing to expose a non-empty statfs probe");
+      expect(statSync(probe).mode & 0o777).toBe(0o400);
+      expect(readFileSync(join(data, "PG_VERSION"), "utf8")).toBe("17\n");
+    } finally {
+      try { chmodSync(probe, 0o700); } catch { /* already restored or not created */ }
+      rmSync(data, { recursive: true, force: true });
+    }
   });
 
   test("clears Coolify's environment before either HAProxy or PostgreSQL starts", () => {
@@ -200,7 +375,7 @@ describe("docker-compose.coolify.yml", () => {
     }
     expect(postgres?.mem_limit).toBe("256m");
     expect(gate?.mem_limit).toBe("48m");
-    expect(postgres?.build?.context).toBe("deploy/postgres");
+    expect(postgres?.image).toBe("manyforge-postgres:latest");
     expect(gate?.build?.context).toBe("deploy/pg-gate");
     expect(postgres?.ports).toBeUndefined();
     expect(gate?.ports).toBeUndefined();
@@ -218,10 +393,27 @@ describe("docker-compose.coolify.yml", () => {
     expect(postgres?.volumes).toContain("manyforge-pg-socket:/run/manyforge-pg");
     expect(postgres?.volumes).toContain("manyforge-pg:/var/lib/postgresql/data");
     expect(postgres?.depends_on).toEqual({ "postgres-volume-init": { condition: "service_completed_successfully" } });
-    expect(manyforge?.depends_on).toEqual({ postgres: { condition: "service_started" } });
-    expect(compose.services["postgres-volume-init"]?.command).toEqual([
-      "mkdir -p /var/lib/postgresql/data/statfs-probe && chmod 0755 /var/lib/postgresql/data/statfs-probe",
-    ]);
+    expect(manyforge?.depends_on).toEqual({ "postgres-volume-init": { condition: "service_completed_successfully" } });
+    // One locally built image serves both consumers; neither service pulls a registry image with that tag.
+    expect(postgres?.build).toBeUndefined();
+    // The image-only consumer carries the no-registry rule in the file itself, so a deploy cannot pull
+    // manyforge-postgres from a registry even when the caller omits --pull never.
+    expect(postgres?.pull_policy).toBe("never");
+    expect(compose.services["postgres-volume-init"]?.build?.context).toBe("deploy/postgres");
+    expect(compose.services["postgres-volume-init"]?.image).toBe(postgres?.image);
+    const volumeInitService = compose.services["postgres-volume-init"];
+    expect(volumeInitService?.entrypoint).toEqual(["/bin/sh", "/usr/local/bin/mf-volume-init"]);
+    expect(volumeInitService?.environment?.MF_PG_INITIALIZE).toBe("${MF_PG_ADMIN_PASSWORD:+1}");
+    // The one-shot initializer gets nothing but that flag: no Coolify variable (and no password) reaches it.
+    expect(Object.keys(volumeInitService?.environment ?? {})).toEqual(["MF_PG_INITIALIZE"]);
+    expect(volumeInitService?.user).toBe("999:999");
+    expect(volumeInitService?.read_only).toBe(true);
+    expect(volumeInitService?.cap_drop).toEqual(["ALL"]);
+    expect(volumeInitService?.security_opt).toContain("no-new-privileges:true");
+    expect(volumeInitService?.volumes).toEqual(["manyforge-pg:/var/lib/postgresql/data"]);
+    expect(read("deploy/postgres/mf-volume-init-inner.sh")).toContain("PG_VERSION");
+    expect(read("deploy/postgres/mf-volume-init-inner.sh")).toContain("statfs-probe");
+    expect(read("deploy/postgres/mf-postgres-start.sh")).not.toContain('rmdir "$PGDATA/statfs-probe"');
     expect(Object.keys(compose.volumes).sort()).toEqual(["manyforge-data", "manyforge-pg", "manyforge-pg-socket"]);
   });
 

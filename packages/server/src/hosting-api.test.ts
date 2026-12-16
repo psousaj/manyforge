@@ -157,6 +157,78 @@ describe("previews of dynamic artifacts", () => {
     expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).status).toBe(201);
   });
 
+  for (const failure of ["returned failure", "thrown failure"] as const) {
+    test(`a delayed failed start only cleans up its own preview generation (${failure})`, async () => {
+      const e = await start();
+      const { id, token } = await createProject(e);
+      const digest = await uploadSite(e, id, token, site("same-bytes"));
+      let enteredResolve!: () => void;
+      const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+      let releaseResolve!: () => void;
+      const held = new Promise<void>((resolve) => { releaseResolve = resolve; });
+      const supervisor = e.hosting.supervisor;
+      const originalStart = supervisor.previewCreated.bind(supervisor);
+      let holdFirstStart = true;
+      supervisor.previewCreated = async (args) => {
+        if (holdFirstStart) {
+          holdFirstStart = false;
+          enteredResolve();
+          await held;
+          if (failure === "thrown failure") throw new Error("simulated startup failure");
+          return originalStart(args);
+        }
+        return originalStart(args);
+      };
+
+      const firstCreate = api(e.server, `/v1/projects/${id}/previews`, token, "POST", {
+        digest,
+        ttlSeconds: 3600,
+        slug: "same-review",
+      });
+      await entered;
+      const firstGeneration = e.storage.sqlite.query<{ id: number }, [string]>(
+        "SELECT id FROM previews WHERE slug = ? AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
+      ).get("same-review")?.id;
+      expect(firstGeneration).toBeDefined();
+
+      expect((await api(e.server, `/v1/projects/${id}/previews/same-review`, token, "DELETE")).status).toBe(204);
+      const replacement = await rest(e, token, "POST", `/v1/projects/${id}/previews`, {
+        digest,
+        ttlSeconds: 3600,
+        slug: "same-review",
+      });
+      expect(replacement.status).toBe(201);
+      const secondGeneration = e.storage.sqlite.query<{ id: number }, [string]>(
+        "SELECT id FROM previews WHERE slug = ? AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
+      ).get("same-review")?.id;
+      expect(secondGeneration).toBeDefined();
+      expect(secondGeneration).not.toBe(firstGeneration);
+      if (secondGeneration === undefined) throw new Error("replacement generation missing");
+
+      releaseResolve();
+      const failed = await firstCreate;
+      expect(failed.status).toBe(failure === "thrown failure" ? 500 : 404);
+      if (failure === "thrown failure") {
+        expect(e.internalErrors.some((error) => String(error).includes("simulated startup failure"))).toBe(true);
+        e.internalErrors.length = 0; // This is the deliberately injected internal failure.
+      }
+      await waitFor(e, async () => {
+        const state = await previewState(e, id, token, "same-review");
+        return state === "ready" ? true : undefined;
+      });
+      const stillThere = await api(e.server, `/v1/projects/${id}/previews/same-review`, token);
+      expect(stillThere.status).toBe(200);
+      expect(stillThere.json.instance.state).toBe("ready");
+      const routed = e.hosting.supervisor.routeFor({
+        kind: "preview",
+        previewId: "same-review",
+        previewGenerationId: secondGeneration,
+      });
+      expect(routed).toMatchObject({ ok: true, liveDigest: digest });
+      if (routed.ok) routed.release();
+    });
+  }
+
   test("too many preview starts for one project is 429 too_many_previews with Retry-After, and the preview is not created", async () => {
     const e = await start({ config: { maxInstances: 16, maxMemoryMiB: 8192 } });
     const { id, token } = await createProject(e);

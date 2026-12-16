@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ManagedEnvSource } from "./managed-env";
+import { RECYCLE_RETRY_MS } from "./supervisor";
 import { liveProduction, settle, startPreview } from "./test-helpers";
 import { harness, type Harness } from "./testing/harness";
 import { Redactor } from "./logs";
@@ -188,6 +189,63 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     expect(recovered.previewsRecreated).toHaveLength(1);
     expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview" && instance.status === "ready"))
       .toMatchObject([{ managedVersion: 2 }]);
+  });
+
+  test("a scheduled managed retry converges a preview whose first replacement failed", async () => {
+    const ready = { value: true };
+    const version = { value: 1 };
+    const firstUrl = `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable`;
+    const rotatedUrl = `postgres://mfp_x:rotated-password-12345@${GATE}:5432/mfp_x?sslmode=disable`;
+    const url = { value: firstUrl };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "preview", { env: { required: ["DATABASE_URL"] } });
+    const { previewId, expiresAt } = h.approve(projectId, digest);
+    expect(await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt })).toMatchObject({ ok: true });
+    await settle(h);
+
+    version.value = 2;
+    url.value = rotatedUrl;
+    // The replacement's workload exits before it is ready: the pass reports no convergence and schedules a retry.
+    h.world.serveScript.push("exit:1");
+    expect(await h.clock.until(h.supervisor.restartProjectPreviews(projectId))).toBe(false);
+
+    // The retry (15 minutes later, on the fake clock) must drive the same replacement to completion. It is a
+    // background task tracked by the supervisor, so a bounded `idle` is the evidence that it resolved at all.
+    await h.clock.advance(RECYCLE_RETRY_MS);
+    await h.clock.until(h.supervisor.idle(), { maxMs: 60_000 });
+
+    // Converged on the durable desired version; the retry re-drove the replacement and rotated nothing again.
+    expect(version.value).toBe(2);
+    expect(url.value).toBe(rotatedUrl);
+    expect(h.supervisor.status().instances.filter((instance) => instance.kind === "preview"))
+      .toMatchObject([{ status: "ready", managedVersion: 2 }]);
+    expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toBe(rotatedUrl);
+  });
+
+  test("closing the supervisor resolves while a managed retry is provisioning", async () => {
+    const ready = { value: true };
+    const version = { value: 1 };
+    const url = { value: `postgres://mfp_x:${PASSWORD}@${GATE}:5432/mfp_x?sslmode=disable` };
+    h = await harness({ managed: managedSource(ready, version, url) });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "preview", { env: { required: ["DATABASE_URL"] } });
+    const { previewId, expiresAt } = h.approve(projectId, digest);
+    expect(await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt })).toMatchObject({ ok: true });
+    await settle(h);
+
+    version.value = 2;
+    url.value = `postgres://mfp_x:rotated-password-12345@${GATE}:5432/mfp_x?sslmode=disable`;
+    h.world.serveScript.push("exit:1");
+    expect(await h.clock.until(h.supervisor.restartProjectPreviews(projectId))).toBe(false);
+
+    // Fire the retry and close while its provisioning/health gate is still in flight.
+    await h.clock.advance(RECYCLE_RETRY_MS);
+    // The retry has served its replacement and waits on a health poll: one live instance, not yet ready.
+    expect(h.supervisor.status().instances).toMatchObject([{ status: "provisioning", managedVersion: 2 }]);
+    await h.clock.until(h.supervisor.close(), { maxMs: 120_000 });
+
+    expect(h.supervisor.status().instances).toHaveLength(0);
   });
 
   test("controller restart adopts the durable desired managed credential version", async () => {

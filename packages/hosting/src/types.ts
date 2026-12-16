@@ -80,7 +80,7 @@ export type RouteResult =
 
 export type RouteTarget =
   | { readonly kind: "site"; readonly projectId: string }
-  | { readonly kind: "preview"; readonly previewId: string };
+  | { readonly kind: "preview"; readonly previewId: string; readonly previewGenerationId?: number };
 
 export type LogTarget =
   | { readonly kind: "production"; readonly projectId: string }
@@ -95,6 +95,8 @@ export type LogSnapshot = {
 
 export type PreviewRuntimeArgs = {
   readonly previewId: string;
+  /** Immutable previews.id generation returned by creation; protects delayed starts from slug reuse. */
+  readonly previewGenerationId?: number;
   readonly projectId: string;
   readonly digest: string;
   /** Epoch milliseconds when the preview itself expires. */

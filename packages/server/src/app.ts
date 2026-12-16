@@ -122,6 +122,8 @@ export type AuthAdmin = {
   readonly store: Pick<ProjectAuthStore, "get" | "setEnabled" | "upsertProvider" | "removeProvider" | "listProviders">;
   readonly provisioner: Pick<AuthProvisioner, "ensureProvisioned">;
   readonly crypto: Pick<AuthCrypto, "seal" | "keyVersion">;
+  /** PostgreSQL capacity gate for requests that would enable or provision Auth. */
+  readonly capacityState?: () => "pending" | "ok" | "insufficient";
   /** Ends the project's running Better Auth instance (best effort, not awaited by the route). */
   readonly retire?: (projectId: string) => Promise<void>;
   /** Defaults to {@link DEFAULT_AUTH_PROVISION_TIMEOUT_MS}. */
@@ -162,7 +164,7 @@ export type ManagementDeps = {
   readonly storage: Pick<Storage, "sqlite">;
   readonly projects: Pick<DeploymentStore, "createProject" | "projectExists">;
   readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken">;
-  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "resolve" | "createAccessCode" | "revokeAccessCodes">;
+  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "deleteForProjectGeneration" | "resolve" | "generationForProject" | "createAccessCode" | "revokeAccessCodes">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
   readonly artifacts: Pick<AnyArtifactStore, "commit" | "lookup">;
   /** The validated runtime descriptors of dynamic artifacts (ADR 0012), recorded when an artifact is accepted. */
@@ -864,7 +866,7 @@ export function createManagementApp(deps: ManagementDeps) {
     error: Extract<Extract<ReturnType<PreviewStore["create"]>, { ok: false }>["error"], { code: "slug_invalid" | "slug_taken" }>,
   ): ApiError {
     if (error.code === "slug_taken") {
-      return new ApiError(409, "preview_slug_taken", "this slug is already taken by a live preview");
+      return new ApiError(409, "preview_slug_taken", "this slug is reserved to its original project or has ambiguous historical ownership");
     }
     return error.reason === "reserved"
       ? new ApiError(422, "preview_slug_reserved", "this slug is reserved for the platform")
@@ -1123,16 +1125,35 @@ export function createManagementApp(deps: ManagementDeps) {
         const urls = previewUrls(created.previewId, code);
         let instance: { state: PreviewInstanceState } = { state: "static" };
         if (deps.hosting !== undefined) {
-          const started = await deps.hosting.supervisor.previewCreated({
-            previewId: created.previewId,
-            projectId: params.id,
-            digest,
-            expiresAt: created.expiresAt,
-          });
+          const cleanupCreatedGeneration = async () => {
+            try {
+              previews.deleteForProjectGeneration(params.id, created.previewId, created.generationId);
+            } catch (cleanupError) {
+              deps.onInternalError(cleanupError);
+            }
+            try {
+              await deps.hosting?.supervisor.previewDeleted(created.previewId, created.generationId);
+            } catch (cleanupError) {
+              deps.onInternalError(cleanupError);
+            }
+          };
+          let started: Awaited<ReturnType<typeof deps.hosting.supervisor.previewCreated>>;
+          try {
+            started = await deps.hosting.supervisor.previewCreated({
+              previewId: created.previewId,
+              previewGenerationId: created.generationId,
+              projectId: params.id,
+              digest,
+              expiresAt: created.expiresAt,
+            });
+          } catch (error) {
+            await cleanupCreatedGeneration();
+            throw error;
+          }
           if (!started.ok) {
             // A preview that cannot start is not left behind: its URL would only ever answer 503, and it would
             // count as approval of a digest nobody could look at.
-            previews.deleteForProject(params.id, created.previewId);
+            await cleanupCreatedGeneration();
             throw previewStartFailure(started);
           }
           instance = { state: started.state === "starting" ? "starting" : started.state === "static" ? "static" : previewInstanceState(deps.hosting, created.previewId) };
@@ -1199,15 +1220,16 @@ export function createManagementApp(deps: ManagementDeps) {
       "/v1/projects/:id/previews/:previewId",
       async ({ request, params }) => {
         authorizeProject(request, params.id);
+        const generationId = previews.generationForProject(params.id, params.previewId);
         // Matches the project and ignores expiry, so an expired preview can still be revoked.
-        if (!previews.deleteForProject(params.id, params.previewId)) {
+        if (generationId === undefined || !previews.deleteForProjectGeneration(params.id, params.previewId, generationId)) {
           throw new ApiError(404, "preview_not_found", "preview not found");
         }
         // The instance goes with its preview. The preview is already gone, so a failure here is the operator's
         // to see (the supervisor also retires it when the lifetime ends), not the agent's.
         if (deps.hosting !== undefined) {
           try {
-            await deps.hosting.supervisor.previewDeleted(params.previewId);
+            await deps.hosting.supervisor.previewDeleted(params.previewId, generationId);
           } catch (error) {
             deps.onInternalError(error);
           }
@@ -1516,6 +1538,9 @@ export function createManagementApp(deps: ManagementDeps) {
           }
           return json(200, authConfig(admin, projectId, siteOrigin));
         }
+        if (admin.capacityState !== undefined && admin.capacityState() !== "ok") {
+          throw new ApiError(503, "auth_unavailable", "ManyForge Auth is unavailable until PostgreSQL capacity is verified");
+        }
         // A row left disabled by an earlier PUT is switched back on first (the provisioner refuses
         // disabled rows); a missing row is created by the provisioner itself. Provisioning is
         // single-flight per project and idempotent, so concurrent and repeated calls converge.
@@ -1651,7 +1676,7 @@ export function createManagementApp(deps: ManagementDeps) {
         });
         const completed = await withDeadline(rotation, timeoutMs);
         if (completed === TIMED_OUT) {
-          throw new ApiError(504, "app_database_provisioning_timeout", "the rotation is still running; repeat the same request to wait for it", {
+          throw new ApiError(504, "app_database_provisioning_timeout", "the rotation is still running; do not rotate again, poll GET /v1/projects/:id/database (read-only) after Retry-After", {
             headers: { "Retry-After": "5" },
           });
         }

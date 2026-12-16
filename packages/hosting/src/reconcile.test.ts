@@ -153,6 +153,39 @@ describe("reconciliation after a restart", () => {
     expect(await supervisor.restartPreview(middle.previewId)).toMatchObject({ ok: true, state: "starting" });
   });
 
+  test("with one slot, production is recreated before a formerly-ready preview and the preview remains paused", async () => {
+    h = await harness({ config: { maxInstances: 2, maxMemoryMiB: 512 } });
+    const production = await liveProduction(h);
+    const preview = await startPreview(h, production.projectId, production.digest);
+    await crash();
+
+    const supervisor = h.restart({ maxInstances: 1, maxMemoryMiB: 256 });
+    const report = await h.clock.until(supervisor.reconcile());
+
+    expect(report.productionRecreated).toEqual([production.projectId]);
+    expect(report.previewsRecreated).toEqual([]);
+    expect(report.previewsPaused).toEqual([hashPreviewId(preview.previewId)]);
+    expect(supervisor.routeFor({ kind: "site", projectId: production.projectId })).toMatchObject({ ok: true, liveDigest: production.digest });
+    expect(supervisor.routeFor({ kind: "preview", previewId: preview.previewId })).toEqual({ ok: false, reason: "paused" });
+    expect(supervisor.status().capacity.used).toBe(1);
+  });
+
+  test("a user-managed DATABASE_URL does not wait for the disabled managed database service", async () => {
+    h = await harness();
+    const projectId = h.project();
+    h.env.update(projectId, { scopes: ["production"], set: { DATABASE_URL: "postgres://tenant-managed" }, unset: [] });
+    const digest = await h.dynamicArtifact(projectId, "user-db", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    expect((await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).ok).toBe(true);
+    await crash();
+
+    const supervisor = h.restart();
+    const report = await h.clock.until(supervisor.reconcile());
+
+    expect(report.productionRecreated).toEqual([projectId]);
+    expect(h.world.serveCalls.at(-1)?.request.env?.DATABASE_URL).toBe("postgres://tenant-managed");
+  });
+
   test("a preview that expired or was deleted while the controller was down is not recreated", async () => {
     h = await harness({ config: { maxInstances: 4, maxMemoryMiB: 1024 } });
     const p = h.project();

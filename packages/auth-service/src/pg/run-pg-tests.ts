@@ -3,13 +3,15 @@
  * non-superuser admin role ManyForge needs, runs the `*.pgtest.ts` files against it, and always
  * removes the container (also on failure, SIGINT and SIGTERM).
  *
- * `bun run test:pg:socket` (the `--socket` flag): the same, against the REAL platform image. It builds `deploy/postgres`, starts it the way
- * the compose file does (uid 999, read-only root, no capabilities, the image's own entrypoint, init SQL and configuration), reaches it as
- * `mf_admin` over a unix socket on a bind-mounted directory (`postgres://mf_admin:...@%2F<dir>/postgres`), and runs the auth-service and
- * app-database suites. Only two things differ from production, both in pg_hba.conf (see `socket-hba.ts`): tenant roles are admitted
- * from the docker network the tests connect from instead of the gate, and a test superuser plus the throwaway admin roles of the
- * provisioner tests are allowed in. The suite therefore proves the code against the same server, locale, grants and `pg_hba` rules
- * that run in production, over the same kind of connection ManyForge uses there.
+ * `bun run test:pg:socket` (the `--socket` flag): the same, against the REAL platform image. It builds `deploy/postgres`, initializes a
+ * disposable named data volume with the image's one-shot `mf-volume-init` (exactly as compose's `postgres-volume-init` does, including
+ * `initdb`), starts the server the way the compose file does (uid 999, read-only root, no capabilities, the image's own entrypoint,
+ * init SQL and configuration), reaches it as `mf_admin` over a unix socket on a bind-mounted directory
+ * (`postgres://mf_admin:...@%2F<dir>/postgres`), and runs the auth-service and app-database suites. Only two things differ from
+ * production, both in pg_hba.conf (see `socket-hba.ts`): tenant roles are admitted from the docker network the tests connect from
+ * instead of the gate, and a test superuser plus the throwaway admin roles of the provisioner tests are allowed in. The suite
+ * therefore proves the code against the same server, locale, grants and `pg_hba` rules that run in production, over the same kind of
+ * connection ManyForge uses there.
  */
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -74,7 +76,9 @@ const adminPassword = randomBytes(24).toString("hex");
 // A random name, chosen before anything starts, so cleanup works even if we are interrupted before
 // `docker run` has reported a container id.
 const container = `mf-auth-pg-${randomBytes(6).toString("hex")}`;
+const initContainer = `${container}-init`;
 const builtImage = `mf-postgres-test:${randomBytes(6).toString("hex")}`;
+let volume: string | undefined;
 let socketDirectory: string | undefined;
 let hbaDirectory: string | undefined;
 let starting: Promise<unknown> | undefined;
@@ -88,6 +92,13 @@ function cleanup(): Promise<void> {
     if (result.code === 0) console.error(`removed container ${container}`);
     else if (!/no such container/i.test(result.err)) {
       console.error(`WARNING: could not remove container ${container}: ${result.err}`);
+    }
+    // The one-shot initializer runs with --rm, but an interrupted run can leave it behind while it holds the volume.
+    await docker(["rm", "-f", initContainer]);
+    if (volume !== undefined) {
+      const removed = await docker(["volume", "rm", "-f", volume]);
+      if (removed.code === 0) console.error(`removed volume ${volume}`);
+      else if (!/no such volume/i.test(removed.err)) console.error(`WARNING: could not remove volume ${volume}: ${removed.err}`);
     }
     if (SOCKET_MODE) {
       await docker(["rmi", "-f", builtImage]);
@@ -103,25 +114,56 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   });
 }
 
-async function waitForServer(url: string): Promise<void> {
-  const deadline = Date.now() + 90_000;
-  let last = "";
-  while (Date.now() < deadline) {
-    // The image's init phase listens on a unix socket only, so a TCP success means the final server.
-    const client = new Client({ connectionString: url, connectionTimeoutMillis: 2_000 });
-    client.on("error", () => {});
-    try {
-      await client.connect();
-      await client.query("SELECT 1");
-      await client.end();
-      return;
-    } catch (error) {
-      last = (error as Error).message;
-      await client.end().catch(() => {});
-      await Bun.sleep(300);
+async function waitForContainerHealthy(since: string): Promise<void> {
+  const deadline = Date.now() + 120_000;
+  // Subscribe before inspecting: Docker does not replay a health event that was published before the subscription, so
+  // the inspect covers the past and the stream covers the future. No polling and no fixed delay.
+  const events = Bun.spawn([
+    "docker", "events", "--since", since, "--filter", `container=${container}`,
+    "--filter", "event=health_status", "--format", "{{.Action}}",
+  ], { stdout: "pipe", stderr: "ignore" });
+  const reader = events.stdout.getReader();
+  const decoder = new TextDecoder();
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timeoutHandle = setTimeout(() => resolve(null), 120_000);
+  });
+  try {
+    const current = await docker(["inspect", "-f", "{{.State.Health.Status}}", container]);
+    if (current.code !== 0) throw new Error(`could not inspect PostgreSQL health: ${current.err}`);
+    if (current.out === "healthy") return;
+
+    let buffered = "";
+    while (Date.now() < deadline) {
+      const result = await Promise.race([reader.read(), timeout]);
+      if (result === null) throw new Error("PostgreSQL did not become healthy before the readiness deadline");
+      if (result.done) break;
+      buffered += decoder.decode(result.value, { stream: true });
+      const lines = buffered.split("\n");
+      buffered = lines.pop() ?? "";
+      if (lines.some((line) => line.trim() === "health_status: healthy")) return;
+      if (lines.some((line) => line.trim() === "health_status: unhealthy")) {
+        throw new Error("PostgreSQL healthcheck reported unhealthy");
+      }
     }
+    throw new Error("Docker health event stream ended before PostgreSQL became healthy");
+  } finally {
+    // A losing race leaves a pending read; cancel it (rather than releaseLock) so it cannot reject after return.
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    events.kill();
+    void reader.cancel().catch(() => {});
   }
-  throw new Error(`PostgreSQL did not become ready: ${last}`);
+}
+
+async function verifyServer(url: string): Promise<void> {
+  // The container health event is readiness; this is a single authentication/query assertion, not a retry loop.
+  const client = new Client({ connectionString: url, connectionTimeoutMillis: 2_000 });
+  try {
+    await client.connect();
+    await client.query("SELECT 1");
+  } finally {
+    await client.end().catch(() => {});
+  }
 }
 
 type Server = {
@@ -135,8 +177,16 @@ type Server = {
 /** The stock official image with a superuser password, as before. */
 async function startStock(): Promise<Server> {
   // The password travels in the environment of the docker CLI process, never on its command line.
+  const startedAt = new Date().toISOString();
   starting = docker(
-    ["run", "--rm", "-d", "--name", container, "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD", "--label", "manyforge-test=auth-pg", IMAGE as string],
+    [
+      "run", "--rm", "-d", "--name", container, "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD",
+      // Probe TCP, not the unix socket: the stock entrypoint's temporary init server listens on a socket only, so a
+      // socket probe would report healthy before the final TCP server exists.
+      "--health-cmd", "/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin pg_isready -q -h 127.0.0.1 -p 5432 -U postgres -d postgres",
+      "--health-interval", "1s", "--health-timeout", "2s", "--health-retries", "120",
+      "--label", "manyforge-test=auth-pg", IMAGE as string,
+    ],
     { POSTGRES_PASSWORD: superPassword },
   );
   const started = (await starting) as Awaited<ReturnType<typeof docker>>;
@@ -147,7 +197,8 @@ async function startStock(): Promise<Server> {
   if (portLine.code !== 0 || port === undefined) throw new Error(`could not resolve the mapped port: ${portLine.err}`);
 
   const superUrl = `postgres://postgres:${superPassword}@127.0.0.1:${port}/postgres`;
-  await waitForServer(superUrl);
+  await waitForContainerHealthy(startedAt);
+  await verifyServer(superUrl);
   const setup = new Client({ connectionString: superUrl });
   await setup.connect();
   try {
@@ -186,12 +237,34 @@ async function startPlatformImage(): Promise<Server> {
   chmodSync(hbaDirectory, 0o755);
   chmodSync(hbaFile, 0o644);
 
+  // The image no longer initializes its own cluster: do what compose's postgres-volume-init does, on a disposable
+  // named volume, and never leave it behind. initdb runs with the same hardening and, like the server, without any
+  // password in its environment or command line.
+  volume = `mf-auth-pg-vol-${randomBytes(6).toString("hex")}`;
+  const volumeCreated = await docker(["volume", "create", volume]);
+  if (volumeCreated.code !== 0) throw new Error(`could not create the disposable data volume: ${volumeCreated.err}`);
+  starting = docker([
+    "run", "--rm", "--name", initContainer,
+    "--user", "999:999", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1m",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+    "-e", "MF_PG_INITIALIZE=1",
+    "-v", `${volume}:/var/lib/postgresql/data`,
+    "--entrypoint", "/bin/sh",
+    builtImage, "/usr/local/bin/mf-volume-init",
+  ]);
+  const initialized = (await starting) as Awaited<ReturnType<typeof docker>>;
+  if (initialized.code !== 0) throw new Error(`mf-volume-init failed: ${initialized.err || initialized.out}`);
+
+  const startedAt = new Date().toISOString();
   starting = docker(
     [
       "run", "-d", "--name", container, "-p", "127.0.0.1::5432",
       "--user", "999:999", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m",
       "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "512m",
+      "--health-cmd", "/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/postgresql/17/bin pg_isready -q -h /run/manyforge-pg -U postgres -d postgres",
+      "--health-interval", "1s", "--health-timeout", "2s", "--health-retries", "120",
       "-e", "MF_PG_ADMIN_PASSWORD",
+      "-v", `${volume}:/var/lib/postgresql/data`,
       "-v", `${socketDirectory}:/run/manyforge-pg`,
       "-v", `${hbaFile}:/etc/mf-postgres/pg_hba.conf:ro`,
       "--label", "manyforge-test=auth-pg-socket",
@@ -205,7 +278,8 @@ async function startPlatformImage(): Promise<Server> {
   if (started.code !== 0) throw new Error(`docker run failed: ${started.err}`);
 
   const adminUrl = `postgres://mf_admin:${adminPassword}@${encodeURIComponent(socketDirectory)}/postgres`;
-  await waitForServer(adminUrl);
+  await waitForContainerHealthy(startedAt);
+  await verifyServer(adminUrl);
 
   // The harness's own superuser, created through the image's local peer line (the only way in as `postgres`), to plant hostile state.
   const superSql = `CREATE ROLE ${TEST_SUPERUSER} LOGIN SUPERUSER PASSWORD '${superPassword}'`;

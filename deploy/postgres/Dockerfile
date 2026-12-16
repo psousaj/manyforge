@@ -19,6 +19,8 @@ ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/p
 RUN install -d -m 0755 /etc/mf-postgres
 COPY --chmod=0755 mf-entrypoint.sh /usr/local/bin/mf-entrypoint
 COPY --chmod=0755 mf-postgres-start.sh /usr/local/bin/mf-postgres-start
+COPY --chmod=0755 mf-volume-init.sh /usr/local/bin/mf-volume-init
+COPY --chmod=0755 mf-volume-init-inner.sh /usr/local/bin/mf-volume-init-inner
 COPY --chmod=0644 postgresql.conf pg_hba.conf init.sql /etc/mf-postgres/
 
 # The socket directory (shared with the ManyForge container through a volume) and the data directory belong to uid 999, so a new

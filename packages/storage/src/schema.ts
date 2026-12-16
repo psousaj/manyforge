@@ -161,6 +161,23 @@ export const previewAccessCodes = sqliteTable("preview_access_codes", {
   revokedAt: integer("revoked_at"),
 });
 
+/** Migration 0020. A slug permanently belongs to one project; ambiguous historical claims are quarantined. */
+export const previewSlugReservations = sqliteTable("preview_slug_reservations", {
+  slug: text("slug").primaryKey(),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "restrict" }),
+  ambiguous: integer("ambiguous", { mode: "boolean" }).notNull(),
+});
+
+/** Migration 0021. Durable, explicit retries for previews still adopting rotated managed credentials. */
+export const managedPreviewRetries = sqliteTable("managed_preview_retries", {
+  previewIdHash: text("preview_id_hash").primaryKey(),
+  previewGenerationId: integer("preview_generation_id").notNull(),
+  projectId: text("project_id").notNull().references(() => projects.id, { onDelete: "restrict" }),
+  digest: text("digest").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const ARTIFACT_RUNTIME_KINDS = ["astro-ssr", "elysia"] as const;
 
 /**

@@ -32,6 +32,7 @@ An **instance** is one microVM running one artifact digest with one environment 
 - The artifact is delivered with the adapter's `deliverArtifact` from the artifact store's `open` (size, and for object storage the hash, verified on every read), into `/app`. The platform directory `.manyforge/` is not delivered.
 - Started with `serve(["bun", "--no-install", "/app/<entry>"], cwd /app, env)`; the env is the scope revision's values plus `PORT`, `HOST=0.0.0.0` and `NODE_ENV=production`. Provisioning (VM create, delivery, serve, gate) is **serialized**: one at a time.
 - **Managed variables (the app database).** When the project has a ready app database for the scope ([ADR 0014](adr/0014-app-databases.md)), the supervisor injects `DATABASE_URL` in memory (built from the sealed password, never stored) and adds the gate address (`MANYFORGE_APP_DATABASE_ADDRESS`) to the instance's `network.privateAddresses`, so the microVM can reach the database gate through its `none` egress. A managed name counts as present for the descriptor's `env.required`, and the log redactor covers both the whole URL and the bare password. A rotation bumps the managed version, so the running production instance is recycled and previews are restarted with the new credentials.
+- **Preview identity.** A preview runtime instance, its recovery record and managed-credential retry are bound to the immutable preview row generation (`previews.id`), project and digest, not just the URL slug/hash. Reusing a slug cannot attach to an older VM or lease, even for identical artifact bytes. Historical mixed-project slug ownership is quarantined and requires a different name.
 - Lifetime: production 7 days (the adapter's `maxLifetimeSeconds`); a preview `min(its own expiry, 24 h)`, also given to the adapter.
 
 ### Health gate and liveness
@@ -71,8 +72,8 @@ A revision of a scope cannot be pruned while a non-terminal instance of that sco
 
 1. `isOwnerLive = () => false`: the adapter destroys every sandbox of a previous run, and the supervisor destroys any `runtime` sandbox still listed.
 2. Unfinished instances become `lost`; `switched` rollouts become `completed`; other unfinished rollouts become `failed` with reason `interrupted` (their pointer was never moved).
-3. Production is recreated, **one project at a time**, for every project whose current release is a dynamic artifact, with the env revision of its last completed rollout (the newest revision if there is none).
-4. Then previews that had been ready, newest first, as many as fit; the rest stay paused.
+3. Production is recreated, **one project at a time**, for every project whose current release is a dynamic artifact, with the env revision of its last completed rollout (the newest revision if there is none). This includes workloads requiring a managed database: only those wait on the actual managed-credential recovery, and they still take priority over previews. User-managed `DATABASE_URL` with managed databases disabled does not wait on that dependency.
+4. Then previews whose VM was crash-lost, newest first, as many as fit; the rest stay paused. Expired, deleted, paused and evicted previews do not restart. A separate durable retry intent exists only for explicit managed-credential replacement convergence.
 
 Production that cannot be recreated is `failed` (503); the pointer is not moved. While reconciling, production answers `starting`.
 
@@ -92,7 +93,7 @@ Each instance has a **256 KiB ring** fed from the adapter's `onServeOutput` and 
 
 ## Data model
 
-Migration 0012 `runtime_instances` (+ `runtime_instance_events`, append-only), 0013 `runtime_rollouts` (+ `runtime_rollout_events`, a partial unique index for one unfinished rollout per project, forward-only status triggers, and the env-revision pin triggers), 0014 `project_runtime(egress)`. Rows are never deleted; identity is immutable; a terminal status is final; events and failure reasons are fixed codes or numbers, never tenant text. Instance states: `provisioning`, `ready`, `restarting`, `draining`, and the terminal `failed`, `lost`, `destroyed`. Rollout states: `starting`, `candidate_ready`, `switched`, `completed`, `failed` (a `switched` rollout can no longer fail: the pointer has moved).
+Migrations 0012-0014 hold runtime instances/rollouts and project runtime policy. Migration 0021 stores only explicit managed-credential preview retries; 0022 adds immutable preview generation to instance identity. Rows are never deleted; identity is immutable; a terminal status is final; events and failure reasons are fixed codes or numbers, never tenant text. Instance states: `provisioning`, `ready`, `restarting`, `draining`, and the terminal `failed`, `lost`, `destroyed`. Rollout states: `starting`, `candidate_ready`, `switched`, `completed`, `failed` (a `switched` rollout can no longer fail: the pointer has moved).
 
 ## Gateway proxy
 

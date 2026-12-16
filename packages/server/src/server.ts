@@ -22,7 +22,7 @@ import { openConfiguredArtifactStore } from "./blob-store";
 import { AppDatabaseProvisioner, AppDatabaseQuotaWatcher, createAppDatabaseCrypto } from "@manyforge/app-database";
 import { AuthInstanceManager, AuthProvisioner, createAuthCrypto } from "@manyforge/auth-service";
 import { DataProvisioner } from "@manyforge/data-service";
-import { capacityCheckFor, startCapacityWatch, type CapacityWatch } from "./pg-capacity";
+import { capacityCheckFor, runOnceWhenReady, startCapacityWatch, type CapacityState, type CapacityWatch } from "./pg-capacity";
 import {
   canonicalIp,
   createDynamicHosting,
@@ -102,6 +102,8 @@ export type CreateServerOptions = TuningOptions & {
   readonly artifacts: AnyArtifactStore;
   /** ManyForge Auth, mounted at `/api/auth` on site and preview hosts. Without it those paths are 404. */
   readonly auth?: AuthRoutes;
+  /** Live PostgreSQL capacity state. When configured, Auth is unavailable until capacity is verified. */
+  readonly authCapacityState?: () => CapacityState;
   /**
    * Resolves the signed-in user for SSR apps (ADR 0014 B6). Present exactly when `auth` is configured; the dynamic
    * proxy sets `x-manyforge-auth-state`/`x-manyforge-auth-user` on every proxied request.
@@ -214,6 +216,13 @@ export function createServer(options: CreateServerOptions): Server {
   const { config, storage, artifacts } = options;
   const clock = options.clock ?? Date.now;
   const limits = options.limits ?? DEFAULT_ARTIFACT_LIMITS;
+  const authCapacityReady = (projectId: string): boolean => {
+    if (options.authCapacityState === undefined || options.authCapacityState() === "ok") return true;
+    const row = options.authAdmin?.store.get(projectId);
+    // Preserve the manager's disabled/not-found response without allowing a ready Auth project to
+    // open a PostgreSQL pool while the connection budget is unknown or insufficient.
+    return row === undefined || !row.enabled || row.state !== "ready";
+  };
 
   const projects = new DeploymentStore(storage.db);
   const tokens = new TokenStore(storage.db, { clock });
@@ -230,7 +239,14 @@ export function createServer(options: CreateServerOptions): Server {
     trustedProxies.add(canonical);
   }
   const authOptions = {
-    ...(options.auth !== undefined ? { auth: options.auth } : {}),
+    ...(options.auth !== undefined
+        ? {
+          auth: {
+            handle: async (projectId: string, request: Request, routeOptions?: { readonly surface: "site" | "preview" }) =>
+              authCapacityReady(projectId) ? await options.auth!.handle(projectId, request, routeOptions) : empty(503),
+          },
+        }
+      : {}),
     trustedProxies,
   };
   const dynamic =
@@ -240,7 +256,14 @@ export function createServer(options: CreateServerOptions): Server {
           router: options.hosting.supervisor,
           runtimes,
           ...(options.hosting.maxRequestBytes !== undefined ? { maxRequestBytes: options.hosting.maxRequestBytes } : {}),
-          ...(options.resolveSession !== undefined ? { resolveSession: options.resolveSession } : {}),
+          ...(options.resolveSession !== undefined
+            ? {
+                resolveSession: (...args: Parameters<NonNullable<CreateServerOptions["resolveSession"]>>) =>
+                  authCapacityReady(args[0])
+                    ? options.resolveSession!(...args)
+                    : Promise.resolve({ state: "unavailable" as const }),
+              }
+            : {}),
         });
 
   const onInternalError = options.onInternalError ?? ((error: unknown) => console.error("internal error:", error));
@@ -322,7 +345,10 @@ export function createServer(options: CreateServerOptions): Server {
     issueProjectToken: (projectId: string) => tokens.issueProjectToken(projectId),
   };
   const app = createManagementApp({
-    auth: options.authAdmin,
+    auth:
+      options.authAdmin === undefined || options.authCapacityState === undefined
+        ? options.authAdmin
+        : { ...options.authAdmin, capacityState: options.authCapacityState },
     ...(options.appDatabaseAdmin !== undefined ? { appDatabase: options.appDatabaseAdmin } : {}),
     mode: config.mode,
     hostLayout: layout,
@@ -564,22 +590,24 @@ async function startAuth(
     await provisioner.close();
     throw error;
   }
+  const reconcile = runOnceWhenReady({
+    capacity,
+    run: async () => {
+      const report = await provisioner.reconcile();
+      if (report.attempted > 0) {
+        console.error(`manyforge-auth: reconciled ${report.attempted} project(s), ${report.failed.length} failed`);
+      }
+    },
+    onError: () => console.error("manyforge-auth: reconcile failed"),
+  });
   return {
     manager,
     capacity,
     admin: { store, provisioner, crypto, retire: (projectId) => manager.retire(projectId) },
-    reconcileInBackground: () => {
-      provisioner.reconcile().then(
-        (report) => {
-          if (report.attempted > 0) {
-            console.error(`manyforge-auth: reconciled ${report.attempted} project(s), ${report.failed.length} failed`);
-          }
-        },
-        () => console.error("manyforge-auth: reconcile failed"),
-      );
-    },
+    reconcileInBackground: () => reconcile.arm(),
     close: async () => {
       capacity.stop();
+      await reconcile.close();
       await manager.close();
       await provisioner.close();
     },
@@ -597,7 +625,7 @@ type DataRuntime = {
  * routes yet (Block 2). The connection-capacity check already ran in `startAuth`, with the larger
  * requirement, because Data needs auth and shares its admin URL.
  */
-function startData(auth: NonNullable<ServerConfig["auth"]>, storage: Storage): DataRuntime {
+function startData(auth: NonNullable<ServerConfig["auth"]>, storage: Storage, capacity: CapacityWatch): DataRuntime {
   const provisioner = new DataProvisioner({
     config: auth,
     store: new ProjectDataStore(storage.db),
@@ -606,19 +634,23 @@ function startData(auth: NonNullable<ServerConfig["auth"]>, storage: Storage): D
     onFailure: (report) =>
       console.error(`manyforge-data: provisioning failed (${report.reason}${report.code !== undefined ? ` ${report.code}` : ""})`),
   });
+  const reconcile = runOnceWhenReady({
+    capacity,
+    run: async () => {
+      const report = await provisioner.reconcile();
+      if (report.attempted > 0) {
+        console.error(`manyforge-data: reconciled ${report.attempted} project(s), ${report.failed.length} failed`);
+      }
+    },
+    onError: () => console.error("manyforge-data: reconcile failed"),
+  });
   return {
     provisioner,
-    reconcileInBackground: () => {
-      provisioner.reconcile().then(
-        (report) => {
-          if (report.attempted > 0) {
-            console.error(`manyforge-data: reconciled ${report.attempted} project(s), ${report.failed.length} failed`);
-          }
-        },
-        () => console.error("manyforge-data: reconcile failed"),
-      );
+    reconcileInBackground: () => reconcile.arm(),
+    close: async () => {
+      await reconcile.close();
+      await provisioner.close();
     },
-    close: () => provisioner.close(),
   };
 }
 
@@ -782,7 +814,9 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
         ...(appDatabaseRuntime !== undefined ? { managed: appDatabaseRuntime.managed } : {}),
       });
     }
-    if (config.auth !== undefined && config.dataEnabled === true) dataRuntime = startData(config.auth, storage);
+    if (config.auth !== undefined && config.dataEnabled === true && authRuntime !== undefined) {
+      dataRuntime = startData(config.auth, storage, authRuntime.capacity);
+    }
     const domains: DomainsSetup | undefined =
       config.domains === undefined
         ? undefined
@@ -808,6 +842,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       ...(authRuntime !== undefined
         ? {
             auth: authRuntime.manager,
+            authCapacityState: () => authRuntime!.capacity.state(),
             authAdmin: authRuntime.admin,
             resolveSession: async (projectId, cookieHeader, surface, clientIp): Promise<SessionLookup> => {
               const resolution = await authRuntime!.manager.resolveSession(projectId, cookieHeader, surface, clientIp);
@@ -863,6 +898,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
         fetch: createAskHandler({ port: config.tls.askPort, decide: server.decideCertificate }),
       });
     }
+    // Reconcile pending auth/data intents once after readiness, or when PostgreSQL first becomes reachable if it was
+    // still booting at startup (the capacity watch started above, before the socket bound, must not reconcile until now).
     authRuntime?.reconcileInBackground();
     dataRuntime?.reconcileInBackground();
     appDatabaseRuntime?.startQuotaWatcher();
@@ -898,6 +935,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     await listener?.stop(true);
     await domainReconciler?.stop().catch(() => undefined);
     await shutdownUploads?.().catch(() => undefined);
+    // Stop scheduling capacity-triggered reconciles before waiting on background work, so no new run starts in between.
+    authRuntime?.capacity.stop();
     await dataRuntime?.close();
     await authRuntime?.close();
     await appDatabaseRuntime?.close();
@@ -920,6 +959,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       await bound.stop(true);
       await reconciler?.stop().catch(() => undefined);
       await shutdownUploads?.().catch(() => undefined);
+      // Stop scheduling capacity-triggered reconciles before waiting on background work, so no new run starts in between.
+      runtime?.capacity.stop();
       await data?.close();
       await runtime?.close();
       await appDatabaseRuntime?.close();

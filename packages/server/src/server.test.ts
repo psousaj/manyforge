@@ -16,6 +16,7 @@ import {
   SECRET,
   SITE_BASE,
   uploadInit,
+  fakeAuthAdmin,
   type Env,
 } from "./test-support";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE, encodeArtifactUpload } from "./upload-format";
@@ -55,6 +56,121 @@ async function preview(projectId: string, token: string, digest: string, ttlSeco
 async function stagingEntries(): Promise<string[]> {
   return readdir(join(env.storeRoot, ".staging"));
 }
+
+describe("Auth PostgreSQL capacity gate", () => {
+  test("enabled auth returns 503 until capacity is verified, then serves normally", async () => {
+    const { createServer } = await import("./server");
+    let capacity: "pending" | "insufficient" | "ok" = "ok";
+    const authCalls: string[] = [];
+    const authAdmin = fakeAuthAdmin(env.storage);
+    const server = createServer({
+      config: {
+        mode: "static-artifact-only",
+        managementHost: MGMT,
+        previewBaseDomain: PREVIEW_BASE,
+        siteBaseDomain: SITE_BASE,
+        previewSecret: SECRET,
+      },
+      storage: env.storage,
+      artifacts: env.artifacts,
+      authCapacityState: () => capacity,
+      authAdmin,
+      auth: {
+        handle: async (projectId) => {
+          authCalls.push(projectId);
+          const row = authAdmin.store.get(projectId);
+          if (row === undefined || !row.enabled || row.state !== "ready") return new Response(null, { status: 404 });
+          return new Response("auth-ready", { status: 200 });
+        },
+      },
+    });
+    const project = await createProject({ server, adminToken: env.adminToken });
+    expect((await api(server, `/v1/projects/${project.id}/auth`, project.token, "PUT", { enabled: true })).status).toBe(200);
+
+    for (const state of ["pending", "insufficient"] as const) {
+      capacity = state;
+      const response = await call(server, siteHost(project.id), "/api/auth/sign-in/email");
+      expect(response.status).toBe(503);
+      expect(response.text).toBe("");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(authCalls).toEqual([]);
+    }
+    const disabled = await createProject({ server, adminToken: env.adminToken });
+    capacity = "pending";
+    expect((await call(server, siteHost(disabled.id), "/api/auth/sign-in/email")).status).toBe(404);
+
+    capacity = "ok";
+    const response = await call(server, siteHost(project.id), "/api/auth/sign-in/email");
+    expect(response.status).toBe(200);
+    expect(response.text).toBe("auth-ready");
+    expect(authCalls).toEqual([disabled.id, project.id]);
+  });
+
+  test("foreground auth provisioning cannot bypass pending PostgreSQL capacity", async () => {
+    const { createServer } = await import("./server");
+    let capacity: "pending" | "insufficient" | "ok" = "pending";
+    const authAdmin = fakeAuthAdmin(env.storage);
+    const server = createServer({
+      config: {
+        mode: "static-artifact-only",
+        managementHost: MGMT,
+        previewBaseDomain: PREVIEW_BASE,
+        siteBaseDomain: SITE_BASE,
+        previewSecret: SECRET,
+      },
+      storage: env.storage,
+      artifacts: env.artifacts,
+      authCapacityState: () => capacity,
+      authAdmin,
+    });
+    const project = await createProject({ server, adminToken: env.adminToken });
+
+    const unavailable = await api(server, `/v1/projects/${project.id}/auth`, project.token, "PUT", { enabled: true });
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.json.error.code).toBe("auth_unavailable");
+    expect(authAdmin.provisionCalls).toEqual([]);
+    expect(authAdmin.store.get(project.id)).toBeUndefined();
+
+    capacity = "ok";
+    const ready = await api(server, `/v1/projects/${project.id}/auth`, project.token, "PUT", { enabled: true });
+    expect(ready.status).toBe(200);
+    expect(authAdmin.provisionCalls).toEqual([project.id]);
+  });
+
+  test("an unavailable re-enable leaves an existing disabled project disabled, while disable stays available", async () => {
+    const { createServer } = await import("./server");
+    let capacity: "pending" | "insufficient" | "ok" = "ok";
+    const authAdmin = fakeAuthAdmin(env.storage);
+    const server = createServer({
+      config: {
+        mode: "static-artifact-only",
+        managementHost: MGMT,
+        previewBaseDomain: PREVIEW_BASE,
+        siteBaseDomain: SITE_BASE,
+        previewSecret: SECRET,
+      },
+      storage: env.storage,
+      artifacts: env.artifacts,
+      authCapacityState: () => capacity,
+      authAdmin,
+    });
+    const project = await createProject({ server, adminToken: env.adminToken });
+    expect((await api(server, `/v1/projects/${project.id}/auth`, project.token, "PUT", { enabled: true })).status).toBe(200);
+    expect((await api(server, `/v1/projects/${project.id}/auth`, project.token, "PUT", { enabled: false })).status).toBe(200);
+    const callsBeforeUnavailableEnable = [...authAdmin.provisionCalls];
+
+    capacity = "insufficient";
+    const refused = await api(server, `/v1/projects/${project.id}/auth`, project.token, "PUT", { enabled: true });
+    expect(refused.status).toBe(503);
+    expect(refused.json.error.code).toBe("auth_unavailable");
+    expect(authAdmin.store.get(project.id)?.enabled).toBe(false);
+    expect(authAdmin.provisionCalls).toEqual(callsBeforeUnavailableEnable);
+
+    const disabled = await api(server, `/v1/projects/${project.id}/auth`, project.token, "PUT", { enabled: false });
+    expect(disabled.status).toBe(200);
+    expect(authAdmin.store.get(project.id)?.enabled).toBe(false);
+  });
+});
 
 describe("agent journey", () => {
   test("project -> upload -> preview -> publish -> second release -> rollback", async () => {

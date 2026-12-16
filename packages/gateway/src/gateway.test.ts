@@ -241,7 +241,7 @@ describe("access token and cookie", () => {
     expect(res.headers.get("location")).toBe("/about/?a=1&b=2");
     expect(await res.text()).toBe("");
     const set = res.headers.get("set-cookie") as string;
-    expect(set).toMatch(/^__Host-mf_preview=c1\.\d+\.[A-Za-z0-9_-]{43}; /);
+    expect(set).toMatch(/^__Host-mf_preview=c2\.\d+\.[A-Za-z0-9_-]{43}; /);
     for (const attribute of ["Path=/", "HttpOnly", "Secure", "SameSite=Lax", "Max-Age=60"]) {
       expect(set).toContain(attribute);
     }
@@ -371,7 +371,7 @@ describe("short access code (?k=)", () => {
     expect(location).not.toContain(code);
     expect(location).not.toContain("k=");
     const set = res.headers.get("set-cookie") as string;
-    expect(set).toMatch(/^__Host-mf_preview=c1\.\d+\.[A-Za-z0-9_-]{43}; /);
+    expect(set).toMatch(/^__Host-mf_preview=c2\.\d+\.[A-Za-z0-9_-]{43}; /);
     expect(set.toLowerCase()).not.toContain("domain=");
     expect(set).toContain("HttpOnly");
     expect(set).toContain("Secure");
@@ -381,6 +381,10 @@ describe("short access code (?k=)", () => {
     expect(await page.text()).toBe("<h1>about</h1>");
     const duplicate = await authedGet(previewId, `/about/?k=${code}&k=${code}`, {}, (set.split(";")[0] as string));
     expect(duplicate.status).toBe(404);
+
+    const head = await gateway.fetch(new Request(urlOf(previewId, `/?k=${code}`), { method: "HEAD" }));
+    expect(head.status).toBe(303);
+    expect(head.headers.get("set-cookie")).toMatch(/^__Host-mf_preview=c2\./);
   });
 
   test("a code is reusable until it expires, then it stops working", async () => {
@@ -435,9 +439,110 @@ describe("short access code (?k=)", () => {
     expect((await gateway.fetch(new Request(urlOf(previewId, `/?k=${good}`)))).status).toBe(303);
   });
 
+  test("unresolved previews use the same unauthorized method response and failed-code accounting as live previews", async () => {
+    const { previewId } = await publish();
+    const missing = "zzzzzzzzzzzz";
+    const liveMethod = await gateway.fetch(new Request(urlOf(previewId), { method: "POST" }));
+    const missingMethod = await gateway.fetch(new Request(urlOf(missing), { method: "POST" }));
+    expect([liveMethod.status, missingMethod.status]).toEqual([404, 404]);
+    expect(await liveMethod.text()).toBe("");
+    expect(await missingMethod.text()).toBe("");
+
+    for (let i = 0; i < 10; i++) {
+      expect((await gateway.fetch(new Request(urlOf(previewId, "/?k=0000000000")))).status).toBe(404);
+    }
+    // Unknown, expired, deleted and quarantined previews still count the same failed attempt per client.
+    const missingCode = await gateway.fetch(new Request(urlOf(missing, "/?k=0000000000")));
+    expect(missingCode.status).toBe(429);
+    expect(missingCode.headers.get("retry-after")).toBeDefined();
+    expect(await missingCode.text()).toBe("");
+
+    gateway = makeGateway(); // fresh limiter window for the quarantined-identity comparison
+    const quarantined = (await publish()).previewId;
+    const resolve = previews.resolve.bind(previews);
+    previews.resolve = (id: string) => id === quarantined ? undefined : resolve(id);
+    try {
+      expect((await gateway.fetch(new Request(urlOf(quarantined), { method: "POST" }))).status).toBe(404);
+      for (let i = 0; i < 10; i++) {
+        expect((await gateway.fetch(new Request(urlOf(previewId, "/?k=0000000000")))).status).toBe(404);
+      }
+      const quarantinedCode = await gateway.fetch(new Request(urlOf(quarantined, "/?k=0000000000")));
+      expect(quarantinedCode.status).toBe(429);
+      expect(quarantinedCode.headers.get("retry-after")).toBeDefined();
+    } finally {
+      previews.resolve = resolve;
+    }
+  });
+
+  test("failed code attempts have identical throttling across live, missing, and quarantined hosts and paths", async () => {
+    const { previewId: live } = await publish();
+    const missing = "zzzzzzzzzzzz";
+    const { previewId: quarantined } = await publish();
+    const resolve = previews.resolve.bind(previews);
+    previews.resolve = (id: string) => id === quarantined ? undefined : resolve(id);
+    const attempts = [
+      ["GET", "/"],
+      ["HEAD", "/"],
+      ["POST", "/"],
+      ["GET", "/api/auth/session"],
+      ["HEAD", "/api/auth/session"],
+      ["POST", "/api/auth/session"],
+      ["GET", "/api/%61uth/session"],
+      ["HEAD", "/api/%61uth/session"],
+      ["POST", "/api/%61uth/session"],
+      ["GET", "/api/auth/%2Fsession"],
+    ] as const;
+    try {
+      for (const id of [live, missing, quarantined]) {
+        gateway = makeGateway();
+        for (const [method, path] of attempts) {
+          const request = new Request(urlOf(id, `${path}?k=0000000000`), { method });
+          expect((await gateway.fetch(request)).status).toBe(404);
+        }
+        const exhausted = await gateway.fetch(new Request(urlOf(id, "/api/%61uth/session?k=0000000000"), { method: "HEAD" }));
+        expect(exhausted.status).toBe(429);
+        expect(exhausted.headers.get("retry-after")).toBeDefined();
+        expect(await exhausted.text()).toBe("");
+      }
+    } finally {
+      previews.resolve = resolve;
+    }
+  });
+
   test("a valid mf_token keeps working alongside the new ?k= mechanism", async () => {
     const { previewId } = await publish();
     expect((await gateway.fetch(new Request(urlOf(previewId, `/?mf_token=${token(previewId)}`)))).status).toBe(303);
+  });
+
+  test("an issued cookie from a deleted slug generation is rejected when the same project reuses the slug for identical bytes", async () => {
+    const artifact = (await publish()).artifact;
+    const oldPreview = previews.create({ projectId, digest: artifact.digest, ttlMs: 60_000, slug: "same-review" });
+    if (!oldPreview.ok) throw new Error("old preview not created");
+    const oldCode = previews.createAccessCode(oldPreview.previewId) as string;
+    const exchanged = await gateway.fetch(new Request(urlOf(oldPreview.previewId, `/?k=${oldCode}`)));
+    const oldCookie = exchanged.headers.get("set-cookie")?.split(";")[0];
+    expect(exchanged.status).toBe(303);
+    expect(oldCookie).toBeDefined();
+    expect(previews.deleteForProject(projectId, oldPreview.previewId)).toBe(true);
+
+    const replacement = previews.create({ projectId, digest: artifact.digest, ttlMs: 60_000, slug: oldPreview.previewId });
+    expect(replacement).toMatchObject({ ok: true });
+    const stale = await gateway.fetch(new Request(urlOf(oldPreview.previewId), { headers: { cookie: oldCookie as string } }));
+    expect(stale.status).toBe(404);
+  });
+
+  test("a pre-generation legacy slug cookie is rejected, while legacy random-id tokens remain compatible", async () => {
+    const artifact = (await publish()).artifact;
+    const slug = previews.create({ projectId, digest: artifact.digest, ttlMs: 60_000, slug: "legacy-review" });
+    if (!slug.ok) throw new Error("slug preview not created");
+    const oldCookie = "__Host-mf_preview=c1.1800000060000.W49ch2e18vdkgUxNfDfu5ri8iL0RFt7OJU0JPtt1sfM";
+    expect((await gateway.fetch(new Request(urlOf(slug.previewId), { headers: { cookie: oldCookie } }))).status).toBe(404);
+
+    const legacy = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+    storage.sqlite.query("INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+      .run(hashPreviewId(legacy), projectId, artifact.digest, now, now + 60_000);
+    const legacyCookie = "__Host-mf_preview=c1.1800000060000.k2GgRrCvIJFt18Fo4_DAseQjmZu22J0-Q_GhI8wmGOM";
+    expect((await gateway.fetch(new Request(urlOf(legacy), { headers: { cookie: legacyCookie } }))).status).toBe(200);
   });
 });
 
@@ -581,7 +686,7 @@ describe("path resolution", () => {
     expect(parseServePath("/a/%2e/b")).toBeUndefined();
   });
 
-  test("only GET and HEAD; everything else is 405 with Allow", async () => {
+  test("only authorized requests receive 405 for methods other than GET and HEAD", async () => {
     const { previewId } = await publish();
     const cookie = await cookieFor(previewId);
     for (const method of ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE"]) {
@@ -590,9 +695,10 @@ describe("path resolution", () => {
       expect(res.headers.get("allow")).toBe("GET, HEAD");
       expect(await res.text()).toBe("");
     }
-    // Method is rejected before credentials are considered.
+    // An unauthenticated request does not disclose that the preview exists.
     const anon = await gateway.fetch(new Request(urlOf(previewId, "/"), { method: "POST" }));
-    expect(anon.status).toBe(405);
+    expect(anon.status).toBe(404);
+    expect(await anon.text()).toBe("");
   });
 });
 

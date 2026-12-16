@@ -11,6 +11,7 @@ import {
   MAX_INSTANCES,
   POOL_MAX,
   requiredMaxConnections,
+  SESSION_CACHE_MAX,
   SESSION_CACHE_TTL_MS,
 } from "./instance-manager";
 
@@ -35,6 +36,7 @@ function resolveManager(
   lookup: (projectId: string, headers: Headers) => Promise<Lookup | null>,
   get: () => ProjectAuthRow | undefined = () => READY_ROW,
   clock: () => number = Date.now,
+  options: { maxEntries?: number } = {},
 ): AuthInstanceManager {
   return new AuthInstanceManager({
     store: { get, listProviders: () => [] } as unknown as Pick<ProjectAuthStore, "get" | "listProviders">,
@@ -44,6 +46,7 @@ function resolveManager(
     env: {},
     sessionLookup: lookup,
     clock,
+    ...(options.maxEntries !== undefined ? { sessionCacheMaxEntries: options.maxEntries } : {}),
   });
 }
 
@@ -213,6 +216,182 @@ describe("resolveSession (ADR 0014 B6)", () => {
     }
     expect(await manager.resolveSession(PROJECT, cookieWith("client-over-limit"), "site", "203.0.113.41")).toBe("unavailable");
     expect(looked).toBe(10);
+    await manager.close();
+  });
+
+  test("fresh cache hits bypass both buckets while misses for that client remain throttled", async () => {
+    let now = 1_000_000;
+    let looked = 0;
+    const manager = resolveManager(
+      async () => {
+        looked += 1;
+        return { session: { id: "s", expiresAt: new Date(now + 60_000) }, user: USER };
+      },
+      () => READY_ROW,
+      () => now,
+    );
+    const client = "203.0.113.60";
+    const first = await manager.resolveSession(PROJECT, cookieWith("hot-token"), "site", client);
+    expect(first).toMatchObject({ userId: "u1" });
+    expect(looked).toBe(1);
+    for (let i = 0; i < 25; i++) {
+      expect(await manager.resolveSession(PROJECT, cookieWith("hot-token"), "site", client)).toEqual(first);
+    }
+    expect(looked).toBe(1); // repeated hits did not spend the client's budget
+    // The first miss spent one of ten tokens; nine more distinct lookups fit, the tenth is refused.
+    for (let i = 0; i < 9; i++) {
+      expect(await manager.resolveSession(PROJECT, cookieWith(`miss-${i}`), "site", client)).toMatchObject({ userId: "u1" });
+    }
+    expect(looked).toBe(10);
+    expect(await manager.resolveSession(PROJECT, cookieWith("miss-over"), "site", client)).toBe("unavailable");
+    expect(looked).toBe(10);
+    await manager.close();
+  });
+
+  test("cookie spellings accepted by Better Auth share one SSR cache key", async () => {
+    let now = 1_000_000;
+    let looked = 0;
+    const manager = resolveManager(
+      async () => {
+        looked += 1;
+        return { session: { id: "s", expiresAt: new Date(now + 60_000) }, user: USER };
+      },
+      () => READY_ROW,
+      () => now,
+    );
+    const name = "__Host-mf_auth.session_token";
+    const encoded = encodeURIComponent("session/token");
+    const acceptedSpellings = [
+      `${name}=${encoded}`,
+      // better-call treats an opening quote as a quoted value and strips the last byte even
+      // without a matching quote, then percent-decodes the resulting value.
+      `${name}="${encoded}x`,
+      // Better Auth uses the first duplicate cookie name.
+      `${name}=${encoded}; ${name}=different-session`,
+    ];
+
+    for (const cookie of acceptedSpellings) {
+      expect(await manager.resolveSession(PROJECT, cookie, "site", "203.0.113.61")).toMatchObject({ userId: "u1" });
+    }
+    expect(looked).toBe(1);
+    await manager.close();
+  });
+
+  test("cache is bounded process-wide, evicts least recently used entries, and keeps the per-project bound", async () => {
+    let now = 1_000_000;
+    const looked = new Map<string, number>();
+    const manager = resolveManager(
+      async (projectId, headers) => {
+        const token = (headers.get("cookie") ?? "").split("=")[1] ?? "";
+        const key = `${projectId}:${token}`;
+        looked.set(key, (looked.get(key) ?? 0) + 1);
+        return { session: { id: token, expiresAt: new Date(now + 60_000) }, user: USER };
+      },
+      () => READY_ROW,
+      () => now,
+      { maxEntries: 3 },
+    );
+    const OTHER = "prj_00000000-0000-4000-8000-000000000001";
+    const call = (projectId: string, token: string) =>
+      manager.resolveSession(projectId, cookieWith(token), "site", "203.0.113.70");
+    await call(PROJECT, "a1");
+    await call(PROJECT, "a2");
+    await call(OTHER, "b1");
+    expect(manager.sessionCacheSize).toBe(3);
+    await call(PROJECT, "a1"); // touch: a2 is now the global LRU
+    await call(OTHER, "b2"); // evicts a2
+    expect(manager.sessionCacheSize).toBe(3);
+    await call(PROJECT, "a2");
+    expect(looked.get(`${PROJECT}:a2`)).toBe(2);
+    await call(PROJECT, "a1");
+    expect(looked.get(`${PROJECT}:a1`)).toBe(1);
+    await manager.close();
+
+    // Per-project bound with the default process-wide cap: one more than SESSION_CACHE_MAX entries.
+    let now2 = 2_000_000;
+    let perProjectLookups = 0;
+    const manager2 = resolveManager(
+      async () => {
+        perProjectLookups += 1;
+        return { session: { id: "s", expiresAt: new Date(now2 + 60_000) }, user: USER };
+      },
+      () => READY_ROW,
+      () => now2,
+    );
+    for (let i = 0; i <= SESSION_CACHE_MAX; i++) {
+      now2 += 200; // refill the buckets without waiting
+      await manager2.resolveSession(PROJECT, cookieWith(`project-${i}`), "site", "203.0.113.80");
+    }
+    expect(manager2.sessionCacheSize).toBe(SESSION_CACHE_MAX);
+    expect(perProjectLookups).toBe(SESSION_CACHE_MAX + 1);
+    now2 += 200;
+    await manager2.resolveSession(PROJECT, cookieWith("project-0"), "site", "203.0.113.80");
+    expect(perProjectLookups).toBe(SESSION_CACHE_MAX + 2); // evicted, looked up again
+    now2 += 200;
+    await manager2.resolveSession(PROJECT, cookieWith(`project-${SESSION_CACHE_MAX}`), "site", "203.0.113.80");
+    expect(perProjectLookups).toBe(SESSION_CACHE_MAX + 2); // newest entry still cached
+    await manager2.close();
+  });
+
+  test("expired entries, retired projects and invalidations release data; late lookups cannot repopulate", async () => {
+    let now = 1_000_000;
+    let looked = 0;
+    let row: ProjectAuthRow | undefined = READY_ROW;
+    let gate: ((value: Lookup | null) => void) | undefined;
+    let hold = false;
+    const manager = resolveManager(
+      async () => {
+        looked += 1;
+        if (hold) {
+          hold = false;
+          return new Promise<Lookup | null>((resolve) => {
+            gate = resolve;
+          });
+        }
+        return { session: { id: "s", expiresAt: new Date(now + 60_000) }, user: USER };
+      },
+      () => row,
+      () => now,
+    );
+
+    await manager.resolveSession(PROJECT, cookieWith("expiring"), "site", "203.0.113.90");
+    expect(manager.sessionCacheSize).toBe(1);
+    now += SESSION_CACHE_TTL_MS + 1;
+    await manager.sweepIdle();
+    expect(manager.sessionCacheSize).toBe(0);
+
+    // Disabling auth drops the project's cached resolutions.
+    now += 200;
+    await manager.resolveSession(PROJECT, cookieWith("disabled-drop"), "site", "203.0.113.90");
+    expect(manager.sessionCacheSize).toBe(1);
+    row = { enabled: false, state: "ready" } as ProjectAuthRow;
+    expect(await manager.resolveSession(PROJECT, cookieWith("disabled-drop"), "site", "203.0.113.90")).toBe("disabled");
+    expect(manager.sessionCacheSize).toBe(0);
+    row = READY_ROW;
+    now += 200;
+    await manager.resolveSession(PROJECT, cookieWith("disabled-drop"), "site", "203.0.113.90");
+    expect(looked).toBe(3);
+
+    // Explicit retirement drops the cache too.
+    await manager.retire(PROJECT);
+    expect(manager.sessionCacheSize).toBe(0);
+    now += 200;
+    await manager.resolveSession(PROJECT, cookieWith("disabled-drop"), "site", "203.0.113.90");
+    expect(looked).toBe(4);
+
+    // A lookup that finishes after retirement must not write its stale result back.
+    hold = true;
+    const inFlight = manager.resolveSession(PROJECT, cookieWith("late"), "site", "203.0.113.90");
+    await Promise.resolve();
+    expect(gate).toBeDefined();
+    await manager.retire(PROJECT);
+    gate?.({ session: { id: "late", expiresAt: new Date(now + 60_000) }, user: { ...USER, id: "late-user" } });
+    expect(await inFlight).toMatchObject({ userId: "late-user" });
+    expect(manager.sessionCacheSize).toBe(0);
+    now += 200;
+    const after = await manager.resolveSession(PROJECT, cookieWith("late"), "site", "203.0.113.90");
+    expect(after).toMatchObject({ userId: "u1" });
+    expect(looked).toBe(6);
     await manager.close();
   });
 });

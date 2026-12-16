@@ -1587,6 +1587,215 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0020_preview_slug_reservations",
+    // Slugs are durable names, not leases. Historical cross-project reuse is quarantined rather than assigned
+    // to either project; the operator/customer must choose a different address.
+    sql: `
+CREATE TABLE preview_slug_reservations (
+  slug TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT REFERENCES projects (id) ON DELETE RESTRICT,
+  ambiguous INTEGER NOT NULL CHECK (ambiguous IN (0, 1)),
+  CHECK ((ambiguous = 1 AND project_id IS NULL) OR (ambiguous = 0 AND project_id IS NOT NULL))
+) STRICT;
+
+INSERT INTO preview_slug_reservations (slug, project_id, ambiguous)
+SELECT slug,
+  CASE WHEN count(DISTINCT project_id) = 1 THEN min(project_id) ELSE NULL END,
+  CASE WHEN count(DISTINCT project_id) = 1 THEN 0 ELSE 1 END
+FROM previews
+WHERE slug IS NOT NULL
+GROUP BY slug;
+
+CREATE TRIGGER preview_slug_reservations_no_delete
+BEFORE DELETE ON preview_slug_reservations
+BEGIN
+  SELECT RAISE(ABORT, 'preview slug reservations are permanent');
+END;
+
+CREATE TRIGGER preview_slug_reservations_guard_update
+BEFORE UPDATE ON preview_slug_reservations
+BEGIN
+  SELECT RAISE(ABORT, 'preview slug reservations are immutable');
+END;
+
+CREATE TRIGGER previews_slug_reservation_guard_insert
+BEFORE INSERT ON previews
+WHEN NEW.slug IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM preview_slug_reservations r
+    WHERE r.slug = NEW.slug
+      AND r.project_id = NEW.project_id
+      AND r.ambiguous = 0
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'previews: slug is not reserved to this project');
+END;
+`,
+  },
+  {
+    id: "0021_managed_preview_retries",
+    // These are explicit credential-adoption intents only; ordinary paused/expired/evicted previews are not recovery work.
+    sql: `
+CREATE TABLE managed_preview_retries (
+  preview_id_hash TEXT PRIMARY KEY NOT NULL CHECK (length(preview_id_hash) = 64 AND preview_id_hash NOT GLOB '*[^0-9a-f]*'),
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  expires_at INTEGER NOT NULL CHECK (expires_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
+) STRICT;
+`,
+  },
+  {
+    id: "0022_preview_generation_identity",
+    // Bind every hosting instance and managed retry to the immutable previews.id, not the reusable URL label/hash.
+    sql: `
+ALTER TABLE runtime_instances ADD COLUMN preview_generation_id INTEGER CHECK (preview_generation_id IS NULL OR preview_generation_id >= 1);
+ALTER TABLE managed_preview_retries ADD COLUMN preview_generation_id INTEGER CHECK (preview_generation_id IS NULL OR preview_generation_id >= 1);
+DROP TRIGGER runtime_instances_guard_update;
+
+-- Backfill old runtime rows only when their creation time falls in exactly one non-quarantined preview
+-- generation. Uncertain legacy rows remain unbound and are therefore never routed or auto-recovered.
+UPDATE runtime_instances
+SET preview_generation_id = (
+  SELECT p.id FROM previews p
+  WHERE p.id_hash = runtime_instances.preview_id_hash
+    AND p.project_id = runtime_instances.project_id
+    AND p.digest = runtime_instances.digest
+    AND p.created_at <= runtime_instances.created_at
+    AND runtime_instances.created_at < min(p.expires_at, coalesce(p.deleted_at, p.expires_at))
+    AND (p.slug IS NULL OR NOT EXISTS (
+      SELECT 1 FROM preview_slug_reservations r WHERE r.slug = p.slug AND r.ambiguous = 1
+    ))
+  LIMIT 1
+)
+WHERE runtime_instances.kind = 'preview'
+  AND (
+    SELECT count(*) FROM previews p
+    WHERE p.id_hash = runtime_instances.preview_id_hash
+      AND p.project_id = runtime_instances.project_id
+      AND p.digest = runtime_instances.digest
+      AND p.created_at <= runtime_instances.created_at
+      AND runtime_instances.created_at < min(p.expires_at, coalesce(p.deleted_at, p.expires_at))
+      AND (p.slug IS NULL OR NOT EXISTS (
+        SELECT 1 FROM preview_slug_reservations r WHERE r.slug = p.slug AND r.ambiguous = 1
+      ))
+  ) = 1;
+
+-- Preserve only retries that can be tied to exactly one historical preview row. A default generation
+-- would silently attach an old retry to the wrong reuse of the same slug/hash.
+UPDATE managed_preview_retries
+SET preview_generation_id = (
+  SELECT p.id FROM previews p
+  WHERE p.id_hash = managed_preview_retries.preview_id_hash
+    AND p.project_id = managed_preview_retries.project_id
+    AND p.digest = managed_preview_retries.digest
+    AND p.expires_at = managed_preview_retries.expires_at
+    AND (p.slug IS NULL OR NOT EXISTS (
+      SELECT 1 FROM preview_slug_reservations r WHERE r.slug = p.slug AND r.ambiguous = 1
+    ))
+  LIMIT 1
+)
+WHERE (
+  SELECT count(*) FROM previews p
+  WHERE p.id_hash = managed_preview_retries.preview_id_hash
+    AND p.project_id = managed_preview_retries.project_id
+    AND p.digest = managed_preview_retries.digest
+    AND p.expires_at = managed_preview_retries.expires_at
+    AND (p.slug IS NULL OR NOT EXISTS (
+      SELECT 1 FROM preview_slug_reservations r WHERE r.slug = p.slug AND r.ambiguous = 1
+    ))
+) = 1;
+
+DELETE FROM managed_preview_retries WHERE preview_generation_id IS NULL;
+
+CREATE TRIGGER runtime_instances_preview_generation_insert
+BEFORE INSERT ON runtime_instances
+WHEN NEW.kind = 'preview'
+  AND (
+    NEW.preview_generation_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM previews p
+      WHERE p.id = NEW.preview_generation_id
+        AND p.id_hash = NEW.preview_id_hash
+        AND p.project_id = NEW.project_id
+        AND p.digest = NEW.digest
+        AND p.deleted_at IS NULL
+        AND p.expires_at > NEW.created_at
+        AND NEW.expires_at <= p.expires_at
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instances: preview generation does not match preview identity');
+END;
+
+CREATE TRIGGER managed_preview_retries_guard_insert
+BEFORE INSERT ON managed_preview_retries
+WHEN NEW.preview_generation_id IS NULL
+  OR NOT EXISTS (
+    SELECT 1 FROM previews p
+    WHERE p.id = NEW.preview_generation_id
+      AND p.id_hash = NEW.preview_id_hash
+      AND p.project_id = NEW.project_id
+      AND p.digest = NEW.digest
+      AND p.expires_at = NEW.expires_at
+      AND p.deleted_at IS NULL
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'managed_preview_retries: preview generation does not match preview identity');
+END;
+
+CREATE TRIGGER managed_preview_retries_guard_update
+BEFORE UPDATE ON managed_preview_retries
+WHEN NEW.preview_id_hash <> OLD.preview_id_hash
+  OR NEW.preview_generation_id IS NULL
+  OR NOT EXISTS (
+    SELECT 1 FROM previews p
+    WHERE p.id = NEW.preview_generation_id
+      AND p.id_hash = NEW.preview_id_hash
+      AND p.project_id = NEW.project_id
+      AND p.digest = NEW.digest
+      AND p.expires_at = NEW.expires_at
+      AND p.deleted_at IS NULL
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'managed_preview_retries: preview generation does not match preview identity');
+END;
+
+CREATE TRIGGER runtime_instances_guard_update
+BEFORE UPDATE ON runtime_instances
+WHEN NEW.id <> OLD.id
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.kind <> OLD.kind
+  OR NEW.digest <> OLD.digest
+  OR NEW.preview_id_hash IS NOT OLD.preview_id_hash
+  OR NEW.preview_generation_id IS NOT OLD.preview_generation_id
+  OR NEW.env_revision <> OLD.env_revision
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+  OR NEW.updated_at < OLD.updated_at
+  OR OLD.status IN ('failed', 'lost', 'destroyed')
+  OR (OLD.was_ready = 1 AND NEW.was_ready = 0)
+BEGIN
+  SELECT RAISE(ABORT, 'runtime_instances: identity is immutable and a terminal status is final');
+END;
+`,
+  },
+  {
+    id: "0023_preview_slug_reservations_no_replace",
+    // SQLite REPLACE deletes the conflicting row without firing DELETE triggers when recursive_triggers is off.
+    // Reject a duplicate key in BEFORE INSERT so reservation ownership cannot be replaced in either mode.
+    sql: `
+CREATE TRIGGER preview_slug_reservations_no_replace
+BEFORE INSERT ON preview_slug_reservations
+WHEN EXISTS (
+  SELECT 1 FROM preview_slug_reservations WHERE slug = NEW.slug
+)
+BEGIN
+  SELECT RAISE(ABORT, 'preview_slug_reservations: rows are immutable');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {
