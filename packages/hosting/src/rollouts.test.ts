@@ -11,6 +11,28 @@ const rolloutsOf = (projectId: string) => h.rollouts.list(projectId);
 const instancesOf = (projectId: string) => h.instances.list(projectId);
 
 describe("publish", () => {
+  // Ported in step 3/4: this assertion requires the supervisor credential fence.
+  test.skip("a managed credential missing after admission never creates or routes a rollout candidate", async () => {
+    let reads = 0;
+    h = await harness({ managed: {
+      hasIntent: () => true,
+      forScope: () => {
+        if (++reads > 1) return undefined;
+        return { values: { DATABASE_URL: "postgres://managed" }, version: 1, extraSecrets: {}, privateAddresses: [] };
+      },
+    } });
+    const projectId = h.project();
+    const digest = await published(h, projectId, "managed", { env: { required: ["DATABASE_URL"] } });
+
+    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }));
+
+    expect(outcome).toMatchObject({ ok: false });
+    expect(h.world.created).toHaveLength(0);
+    expect(instancesOf(projectId)).toHaveLength(0);
+    expect(pointer(projectId)).toBeUndefined();
+    expect(route(h, projectId)).toMatchObject({ ok: false });
+  });
+
   test("the first publish of a dynamic artifact: candidate, gate, pointer, route", async () => {
     h = await harness();
     const project = h.project();

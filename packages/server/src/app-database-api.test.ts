@@ -264,6 +264,92 @@ describe("provisioning", () => {
     expect(updated.json.production.quotaBytes).toBe(DEFAULT_DATABASE_QUOTA_BYTES * 2);
   });
 
+  test("raising quota returns after the database has resumed", async () => {
+    const env = await make({
+      appDatabaseAdmin: (storage) => {
+        const admin = fakeAppDatabaseAdmin(storage);
+        return {
+          ...admin,
+          applyQuota: async (projectId, scope) => {
+            admin.store.resume(projectId, scope);
+            return admin.store.get(projectId, scope);
+          },
+        };
+      },
+    });
+    const project = await provisioned(env);
+    const store = env.appDatabase!.store;
+    expect(store.suspend(project.id, "production")).toBe(true);
+
+    const updated = await db(env, project.id, env.adminToken, "POST", {
+      scope: "production",
+      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2,
+    }, "/quota");
+
+    expect(updated.status).toBe(200);
+    expect(store.get(project.id, "production")?.quotaSuspended).toBe(false);
+  });
+
+  test("a failed quota repair is reported, and a successful retry adopts the same durable credential version", async () => {
+    let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
+    let repairAttempts = 0;
+    const env = await make({
+      appDatabaseAdmin: (storage) => {
+        fake = fakeAppDatabaseAdmin(storage);
+        return {
+          ...fake,
+          applyQuota: async (projectId, scope) => {
+            repairAttempts++;
+            let row = fake.store.get(projectId, scope);
+            if (row?.state === "suspended") {
+              fake.store.resume(projectId, scope);
+              row = fake.store.get(projectId, scope);
+            }
+            if (repairAttempts === 1) {
+              fake.store.markFailed(projectId, scope, "login_probe_failed");
+            } else {
+              if (row?.state === "failed") fake.store.markProvisioning(projectId, scope);
+              fake.store.markReady(projectId, scope);
+            }
+            return fake.store.get(projectId, scope);
+          },
+        };
+      },
+    });
+    const project = await provisioned(env);
+    fake.store.beginRotation(project.id, "production", {
+      passwordEnc: fake.crypto.seal("repaired-password", { projectId: project.id, scope: "production" }),
+      keyVersion: fake.crypto.keyVersion,
+    });
+    fake.store.suspend(project.id, "production");
+    const desiredVersion = fake.store.get(project.id, "production")?.secretVersion;
+    const body = { scope: "production", quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 };
+
+    const failed = await db(env, project.id, env.adminToken, "POST", body, "/quota");
+    const repaired = await db(env, project.id, env.adminToken, "POST", body, "/quota");
+
+    expect(failed.status).toBe(502);
+    expect(failed.json.error.code).toBe("app_database_provisioning_failed");
+    expect(repaired.status).toBe(200);
+    expect(fake.store.get(project.id, "production")?.secretVersion).toBe(desiredVersion);
+    expect(repairAttempts).toBe(2);
+  });
+
+  // Ported in step 3/4: API convergence depends on the discarded supervisor adoption method.
+  test.skip("a repaired database with incomplete workload adoption returns a convergence response", async () => {
+    const env = await make({ hosting: {} });
+    const project = await provisioned(env);
+
+    const response = await db(env, project.id, env.adminToken, "POST", {
+      scope: "production",
+      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2,
+    }, "/quota");
+
+    expect(response.status).toBe(202);
+    expect(response.json.state).toBe("converging");
+    expect(response.headers.get("retry-after")).toBe("5");
+  });
+
   test("get_database reports whether the last measured size reached the 80% warning threshold", async () => {
     const env = await make();
     const project = await provisioned(env);
@@ -289,6 +375,43 @@ describe("provisioning", () => {
     await held.entered;
     held.release();
     expect((await pending).status).toBe(200);
+  });
+
+  test("reports a distinct disk-floor capacity reason when allocation is refused", async () => {
+    const env = await make();
+    const project = await createProject(env);
+    env.appDatabase!.failWith = { code: "disk_capacity_unavailable" };
+    const reply = await db(env, project.id, project.token, "POST");
+    expect(reply.status).toBe(409);
+    expect(reply.json.error).toMatchObject({ code: "app_database_capacity", details: { reason: "disk_floor" } });
+  });
+
+  test("reports the physical data-volume floor separately at database reservation", async () => {
+    const floor = 3 * 1024 ** 3;
+    const env = await make({
+      appDatabaseAdmin: (storage) => ({
+        ...fakeAppDatabaseAdmin(storage),
+        diskCapacity: () => ({ freeBytes: floor - 1, floorBytes: floor }),
+      }),
+    });
+    const project = await createProject(env);
+
+    const reply = await db(env, project.id, project.token, "POST");
+
+    expect(reply.status).toBe(409);
+    expect(reply.json.error).toMatchObject({ code: "app_database_capacity", details: { reason: "disk_floor" } });
+  });
+
+  test("reports measured aggregate database usage separately from the physical floor", async () => {
+    const env = await make();
+    const existing = await provisioned(env);
+    env.appDatabase!.store.recordSize(existing.id, "production", 9 * 1024 ** 3);
+    const next = await createProject(env);
+
+    const reply = await db(env, next.id, next.token, "POST");
+
+    expect(reply.status).toBe(409);
+    expect(reply.json.error).toMatchObject({ code: "app_database_capacity", details: { reason: "measured_usage" } });
   });
 });
 

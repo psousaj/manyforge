@@ -15,6 +15,169 @@ async function crash(keepVms = false) {
 }
 
 describe("reconciliation after a restart", () => {
+  // Ported in step 3/4: these assertions require the supervisor reconciliation/readiness fences.
+  test.skip("waits for a pending managed credential intent before starting production", async () => {
+    let ready = true;
+    const managed = {
+      hasIntent: () => true,
+      forScope: () => ready
+        ? { values: { DATABASE_URL: "postgres://managed" }, version: 1, extraSecrets: {}, privateAddresses: [] }
+        : undefined,
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "db", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    expect((await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).ok).toBe(true);
+    await crash();
+    const supervisor = h.restart();
+    const previous = h.world.serveCalls.length;
+    ready = false;
+    let finish!: (outcome: "ready") => void;
+    const credentialsReady = new Promise<"ready">((resolve) => (finish = resolve));
+    const reconciling = supervisor.reconcile({ managedCredentialsReady: credentialsReady });
+    await h.clock.settle();
+    expect(h.world.serveCalls).toHaveLength(previous);
+    ready = true;
+    finish("ready");
+    await h.clock.until(reconciling);
+    expect(h.world.serveCalls).toHaveLength(previous + 1);
+  });
+
+  test.skip("late insufficient capacity blocks managed recovery but permits unrelated workload recovery", async () => {
+    const projectsWithIntent = new Set<string>();
+    const managed = {
+      hasIntent: (projectId: string) => projectsWithIntent.has(projectId),
+      forScope: (projectId: string) => projectsWithIntent.has(projectId)
+        ? { values: { DATABASE_URL: "postgres://previously-ready" }, version: 7, extraSecrets: {}, privateAddresses: [] }
+        : undefined,
+    };
+    h = await harness({ managed });
+    const databaseProject = h.project();
+    const staticProject = h.project();
+    projectsWithIntent.add(databaseProject);
+    const databaseDigest = await h.dynamicArtifact(databaseProject, "db", { env: { required: ["DATABASE_URL"] } });
+    const staticDigest = await h.dynamicArtifact(staticProject, "static-runtime", { env: { required: ["TOKEN"] } });
+    h.env.update(staticProject, { scopes: ["production"], set: { TOKEN: "static-workload" }, unset: [] });
+    for (const [projectId, digest] of [[databaseProject, databaseDigest], [staticProject, staticDigest]] as const) {
+      h.approve(projectId, digest);
+      expect((await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).ok).toBe(true);
+    }
+    await crash();
+    const supervisor = h.restart();
+    const before = h.world.serveCalls.length;
+
+    const report = await h.clock.until(supervisor.reconcile({
+      managedCredentialsReady: Promise.resolve("unavailable"),
+    }));
+
+    expect(h.world.serveCalls).toHaveLength(before + 1);
+    expect(h.world.serveCalls.at(-1)?.request.env?.TOKEN).toBe("static-workload");
+    expect(supervisor.routeFor({ kind: "site", projectId: databaseProject })).toMatchObject({ ok: false });
+    expect(report.productionRecreated).toEqual([staticProject]);
+  });
+
+  test.skip("late insufficient capacity pauses lost previews without dropping their durable retry", async () => {
+    const managed = {
+      hasIntent: () => true,
+      forScope: () => ({ values: { DATABASE_URL: "postgres://previously-ready" }, version: 4, extraSecrets: {}, privateAddresses: [] }),
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "preview-db", { env: { required: ["DATABASE_URL"] } });
+    const preview = await startPreview(h, projectId, digest);
+    const hash = hashPreviewId(preview.previewId);
+    await crash();
+    const supervisor = h.restart();
+    const createdBeforeRecovery = h.world.created.length;
+
+    const report = await h.clock.until(supervisor.reconcile({ managedCredentialsReady: Promise.resolve("unavailable") }));
+
+    expect(h.world.created).toHaveLength(createdBeforeRecovery);
+    expect(report.previewsPaused).toContain(hash);
+    expect(h.instances.managedPreviewRetries(projectId)).toMatchObject([
+      { previewIdHash: hash, projectId, digest, expiresAt: preview.expiresAt },
+    ]);
+  });
+
+  test.skip("cancelled readiness starts no database-dependent recovery", async () => {
+    const managed = {
+      hasIntent: () => true,
+      forScope: () => ({ values: { DATABASE_URL: "postgres://previously-ready" }, version: 1, extraSecrets: {}, privateAddresses: [] }),
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "db", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }));
+    await crash();
+    const supervisor = h.restart();
+    const before = h.world.serveCalls.length;
+
+    await h.clock.until(supervisor.reconcile({ managedCredentialsReady: Promise.resolve("cancelled") }));
+
+    expect(h.world.serveCalls).toHaveLength(before);
+    expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: false });
+  });
+
+  test.skip("a rejected readiness/reconciliation handoff fails closed as unavailable", async () => {
+    const managed = {
+      hasIntent: () => true,
+      forScope: () => ({ values: { DATABASE_URL: "postgres://previously-ready" }, version: 1, extraSecrets: {}, privateAddresses: [] }),
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "db", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }));
+    await crash();
+    const supervisor = h.restart();
+    const before = h.world.serveCalls.length;
+
+    const report = await h.clock.until(supervisor.reconcile({
+      managedCredentialsReady: Promise.reject(new Error("provisioner reconcile failed")),
+    }));
+
+    expect(report.productionFailed).toEqual([projectId]);
+    expect(h.world.serveCalls).toHaveLength(before);
+    expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: false });
+  });
+
+  test.skip("delayed managed recovery discards a release superseded while it waited", async () => {
+    let credentialsAvailable = true;
+    const managed = {
+      hasIntent: () => true,
+      forScope: () => credentialsAvailable
+        ? { values: { DATABASE_URL: "postgres://managed" }, version: 1, extraSecrets: {}, privateAddresses: [] }
+        : undefined,
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    const first = await h.dynamicArtifact(projectId, "first", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, first);
+    await h.clock.until(h.supervisor.publish({ projectId, digest: first, expectedCurrentDigest: null }));
+    await crash();
+    const supervisor = h.restart();
+    credentialsAvailable = false;
+    let finish!: (outcome: "ready") => void;
+    const readiness = new Promise<"ready">((resolve) => (finish = resolve));
+    const reconciling = supervisor.reconcile({ managedCredentialsReady: readiness });
+    await h.clock.settle();
+
+    credentialsAvailable = true;
+    const second = await h.dynamicArtifact(projectId, "second", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, second);
+    expect(h.releases.publish({ projectId, digest: second, expectedCurrentDigest: first })).toMatchObject({ ok: true });
+    const servedAfterPublish = h.world.serveCalls.length;
+    finish("ready");
+    await h.clock.until(reconciling);
+
+    expect(h.releases.current(projectId)?.digest).toBe(second);
+    expect(h.world.serveCalls).toHaveLength(servedAfterPublish);
+    expect((await h.clock.until(supervisor.publish({ projectId, digest: second, expectedCurrentDigest: second }))).ok).toBe(true);
+    expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: second });
+  });
+
   test("credential-dependent recovery does not block unrelated hosting reconciliation", async () => {
     h = await harness();
     const credentialProject = h.project();
@@ -33,14 +196,14 @@ describe("reconciliation after a restart", () => {
     await crash();
     const supervisor = h.restart();
     const previousServeCalls = h.world.serveCalls.length;
-    let release!: () => void;
-    const credentials = new Promise<void>((resolve) => (release = resolve));
+    let release!: (outcome: "ready") => void;
+    const credentials = new Promise<"ready">((resolve) => (release = resolve));
 
     const reconciling = supervisor.reconcile({ managedCredentialsReady: credentials });
     await h.clock.settle();
 
     expect(h.world.serveCalls).toHaveLength(previousServeCalls + 1);
-    release();
+    release("ready");
     await h.clock.until(reconciling);
     expect(supervisor.status().instances.filter((instance) => instance.status === "ready")).toHaveLength(2);
   });

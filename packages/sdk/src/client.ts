@@ -164,6 +164,7 @@ export type ProjectRuntime = {
   production: { digest: string; dynamic: boolean; state: PreviewInstanceState; instance: RuntimeInstanceInfo | null } | null;
   lastRollout: { rolloutId: string; kind: RolloutInfo["kind"]; state: RolloutState; targetDigest: string; failureReason: string | null; createdAt: string; updatedAt: string } | null;
   instances: RuntimeInstanceInfo[];
+  databases: AppDatabaseView | null;
 };
 export type LogsRequest = {
   /** `production` (default) or `preview:<previewId>`. */
@@ -545,6 +546,7 @@ function projectRuntime(value: unknown): ProjectRuntime {
             updatedAt: str(last, "updatedAt"),
           },
     instances: o.instances.map(instanceInfo),
+    databases: o.databases === undefined || o.databases === null ? null : appDatabaseView(o.databases),
   };
 }
 function runtimeLogs(value: unknown): RuntimeLogs {

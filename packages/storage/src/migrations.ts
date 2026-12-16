@@ -1796,6 +1796,132 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0024_app_database_suspension_lifecycle",
+    // Preserve the provisioning lifecycle underneath quota suspension so quota resume cannot
+    // promote an interrupted credential rotation directly to ready.
+    sql: `
+ALTER TABLE project_app_databases ADD COLUMN suspended_state TEXT CHECK (
+  suspended_state IS NULL OR suspended_state IN ('provisioning', 'ready', 'failed')
+);
+ALTER TABLE project_app_databases ADD COLUMN suspended_failure_reason TEXT CHECK (
+  suspended_failure_reason IS NULL OR suspended_failure_reason IN (
+    'postgres_unreachable', 'secrets_unreadable', 'roles_failed', 'database_failed',
+    'database_grants_failed', 'settings_failed', 'login_probe_failed',
+    'preexisting_state_unsafe', 'finalize_failed'
+  )
+);
+
+-- Before this migration, suspended rows did not preserve whether provisioning or rotation had
+-- completed. Fail closed: reapply the sealed verifier and prove a gate login before reopening.
+UPDATE project_app_databases
+SET suspended_state = 'provisioning'
+WHERE state = 'suspended' AND suspended_state IS NULL;
+
+DROP TRIGGER project_app_databases_guard_state;
+CREATE TRIGGER project_app_databases_guard_state
+BEFORE UPDATE OF state ON project_app_databases
+WHEN NEW.state <> OLD.state
+  AND NOT (
+    (OLD.state = 'provisioning' AND NEW.state IN ('ready', 'failed', 'suspended'))
+    OR (OLD.state = 'failed' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'ready' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'suspended' AND (
+      (OLD.suspended_state IS NOT NULL AND NEW.state = OLD.suspended_state)
+      OR (OLD.suspended_state IS NULL AND NEW.state = 'ready')
+    ))
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases: this state change is not allowed');
+END;
+`,
+  },
+  {
+    id: "0025_preview_runtime_intents",
+    // Durable preview runtime work survives the controller, but is bounded by the instance lifetime that was originally admitted.
+    sql: `
+CREATE TABLE preview_runtime_intents (
+  preview_generation_id INTEGER PRIMARY KEY NOT NULL REFERENCES previews (id) ON DELETE RESTRICT,
+  preview_id_hash TEXT NOT NULL CHECK (length(preview_id_hash) = 64 AND preview_id_hash NOT GLOB '*[^0-9a-f]*'),
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  instance_deadline INTEGER NOT NULL CHECK (instance_deadline >= 0),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
+) STRICT;
+
+CREATE INDEX preview_runtime_intents_project ON preview_runtime_intents (project_id, created_at, preview_generation_id);
+
+CREATE TRIGGER preview_runtime_intents_guard_insert
+BEFORE INSERT ON preview_runtime_intents
+WHEN NOT EXISTS (
+  SELECT 1 FROM previews p
+  WHERE p.id = NEW.preview_generation_id
+    AND p.id_hash = NEW.preview_id_hash
+    AND p.project_id = NEW.project_id
+    AND p.digest = NEW.digest
+    AND p.deleted_at IS NULL
+    AND NEW.instance_deadline <= p.expires_at
+)
+BEGIN
+  SELECT RAISE(ABORT, 'preview_runtime_intents: preview generation does not match preview identity');
+END;
+
+CREATE TRIGGER preview_runtime_intents_guard_update
+BEFORE UPDATE ON preview_runtime_intents
+WHEN NEW.preview_generation_id <> OLD.preview_generation_id
+  OR NEW.preview_id_hash <> OLD.preview_id_hash
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.digest <> OLD.digest
+  OR NEW.instance_deadline > OLD.instance_deadline
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.updated_at < OLD.updated_at
+BEGIN
+  SELECT RAISE(ABORT, 'preview_runtime_intents: identity is immutable and deadline cannot increase');
+END;
+
+INSERT INTO preview_runtime_intents
+  (preview_generation_id, preview_id_hash, project_id, digest, instance_deadline, created_at, updated_at)
+SELECT r.preview_generation_id, r.preview_id_hash, r.project_id, r.digest,
+       min(r.expires_at, i.expires_at), r.updated_at, r.updated_at
+FROM managed_preview_retries r
+JOIN previews p ON p.id = r.preview_generation_id
+  AND p.id_hash = r.preview_id_hash AND p.project_id = r.project_id AND p.digest = r.digest
+JOIN runtime_instances i ON i.id = (
+  SELECT latest.id FROM runtime_instances latest
+  WHERE latest.kind = 'preview' AND latest.preview_generation_id = r.preview_generation_id
+  ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+)
+WHERE p.deleted_at IS NULL AND i.expires_at <= p.expires_at;
+
+INSERT OR IGNORE INTO preview_runtime_intents
+  (preview_generation_id, preview_id_hash, project_id, digest, instance_deadline, created_at, updated_at)
+SELECT i.preview_generation_id, i.preview_id_hash, i.project_id, i.digest, i.expires_at, i.created_at, i.updated_at
+FROM runtime_instances i
+JOIN previews p ON p.id = i.preview_generation_id
+  AND p.id_hash = i.preview_id_hash AND p.project_id = i.project_id AND p.digest = i.digest
+WHERE i.kind = 'preview' AND i.status = 'lost' AND i.expires_at <= p.expires_at AND p.deleted_at IS NULL
+  AND i.id = (
+    SELECT latest.id FROM runtime_instances latest
+    WHERE latest.kind = 'preview' AND latest.preview_generation_id = i.preview_generation_id
+    ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+  )
+  AND EXISTS (
+    SELECT 1 FROM runtime_instances prior
+    WHERE prior.kind = 'preview' AND prior.preview_generation_id = i.preview_generation_id AND prior.was_ready = 1
+  );
+
+DELETE FROM managed_preview_retries
+WHERE NOT EXISTS (
+  SELECT 1 FROM runtime_instances i
+  WHERE i.kind = 'preview'
+    AND i.preview_generation_id = managed_preview_retries.preview_generation_id
+    AND i.preview_id_hash = managed_preview_retries.preview_id_hash
+    AND i.project_id = managed_preview_retries.project_id
+    AND i.digest = managed_preview_retries.digest
+);
+`,
+  },
 ];
 
 export class MigrationError extends Error {

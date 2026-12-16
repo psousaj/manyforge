@@ -211,6 +211,34 @@ describe("startCapacityWatch", () => {
     expect(lines.join("\n")).toContain("app databases are not provisioned until this is fixed");
   });
 
+  test("waitForReady resolves unavailable when a late capacity check is insufficient", async () => {
+    const timers = manualTimers();
+    let calls = 0;
+    const watch = await startCapacityWatch({
+      verify: async () => {
+        if (++calls === 1) throw new Error("ECONNREFUSED");
+        throw new AuthCapacityError(SMALL, 103);
+      },
+      log: () => undefined,
+      ...timers,
+    });
+    const outcome = watch.waitForReady();
+    await timers.fire();
+    expect(await outcome).toBe("unavailable");
+    watch.stop();
+  });
+
+  test("waitForReady resolves cancelled when shutdown stops a pending capacity watch", async () => {
+    const watch = await startCapacityWatch({
+      verify: async () => { throw new Error("ECONNREFUSED"); },
+      log: () => undefined,
+      ...manualTimers(),
+    });
+    const outcome = watch.waitForReady();
+    watch.stop();
+    expect(await outcome).toBe("cancelled");
+  });
+
   test("stop() discards listeners and wins a race with an in-flight background check that succeeds", async () => {
     const timers = manualTimers();
     let calls = 0;

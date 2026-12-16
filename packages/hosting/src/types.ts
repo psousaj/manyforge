@@ -168,4 +168,7 @@ export type ReconcileReport = {
   readonly previewsPaused: readonly string[];
 };
 
+/** Outcome of the platform database-capacity/readiness gate supplied by server startup. */
+export type ManagedReadinessOutcome = "ready" | "unavailable" | "cancelled";
+
 export type HostingEvent = { readonly event: string; readonly instanceId?: string; readonly projectId?: string; readonly detail?: string | number };

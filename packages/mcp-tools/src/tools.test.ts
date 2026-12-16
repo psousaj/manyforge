@@ -160,6 +160,13 @@ describe("app databases", () => {
     const created = await use("create_database", { project_id: project.id });
     expect(created.isError).toBeUndefined();
     expect(created.structuredContent.production).toMatchObject({ state: "ready", convergence: "not_running", measurementStale: true });
+    env.appDatabase!.store.recordSize(project.id, "production", Math.ceil(1024 ** 3 * 0.8));
+    const runtime = await use("get_runtime_status", { project_id: project.id });
+    expect(runtime.isError).toBeUndefined();
+    expect(runtime.structuredContent.databases.production).toMatchObject({
+      url: expect.stringMatching(/:\*\*\*\*@/),
+      quotaWarning: true,
+    });
 
     // The rotation succeeds but production does not adopt the new credential: the API answers 202, and the
     // tool must pass `state: "converging"` through so the agent polls instead of rotating again.

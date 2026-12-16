@@ -67,6 +67,30 @@ async function upload(marker: string) {
 }
 
 describe("dynamic hosting through the SDK", () => {
+  test("preserves managed database quota warnings from runtime status", async () => {
+    rewrite = (path, json) => path.endsWith("/runtime")
+      ? {
+          ...json,
+          databases: {
+            production: {
+              name: "mfp_test",
+              state: "ready",
+              url: "postgres://mfp_test:****@127.0.0.1:5432/mfp_test?sslmode=disable",
+              sizeBytes: 80,
+              measurementStale: false,
+              convergence: "not_running",
+              quotaBytes: 100,
+              quotaWarning: true,
+              connectionLimit: 5,
+              envName: "DATABASE_URL",
+            },
+            preview: null,
+          },
+        }
+      : json;
+    expect(await agent.getRuntime(projectId)).toMatchObject({ databases: { production: { quotaWarning: true }, preview: null } });
+  });
+
   test("preview with its instance state, restart, deploy, rollout, runtime and logs", async () => {
     const digest = await upload("v1");
     const preview = await agent.createPreview(projectId, digest, 172_800);

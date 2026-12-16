@@ -20,6 +20,10 @@ export type ManagedEnv = {
 };
 
 export type ManagedEnvSource = {
-  /** The managed variables of a project's scope, or `undefined` when it has none (no database, or one that is not `ready`). */
+  /** True when durable managed-resource intent exists, even if its credential is not ready yet. */
+  hasIntent?(projectId: string, scope: ManagedEnvScope): boolean;
+  /** Platform-wide capacity/reconciliation gate; pending and terminal failures are not credential-ready. */
+  readiness?(): "ready" | "unavailable" | "cancelled" | "pending";
+  /** The managed variables of a project's scope, or `undefined` when there is no ready credential. */
   forScope(projectId: string, scope: ManagedEnvScope): ManagedEnv | undefined;
 };

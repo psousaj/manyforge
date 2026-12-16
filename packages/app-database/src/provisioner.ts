@@ -35,6 +35,8 @@ export type AppDatabaseProvisionError =
   | { readonly code: "busy" }
   /** Capacity has not been verified; no PostgreSQL object was allocated and the durable intent remains retryable. */
   | { readonly code: "capacity_unavailable" }
+  /** The PostgreSQL volume is below its free-space floor; no missing database was allocated. */
+  | { readonly code: "disk_capacity_unavailable" }
   /** The admin role is unsafe (a superuser, BYPASSRLS, a privileged membership, a `SET ROLE` session, ...). Nothing was changed. */
   | { readonly code: "admin_role_unsafe" }
   /** PostgreSQL older than 16. Nothing was changed. */
@@ -85,6 +87,8 @@ export type AppDatabaseProvisionerOptions = {
   readonly loginProbe?: (connectionString: string) => Promise<boolean>;
   /** New role/database allocations fail closed until the live PostgreSQL capacity check is healthy. */
   readonly capacityReady?: () => boolean;
+  /** Free-disk floor gate, checked only when the database itself must be allocated. */
+  readonly databaseAllocationReady?: () => boolean;
 };
 
 /** Stage failure: carries only a fixed code and, for diagnostics, PostgreSQL's SQLSTATE. */
@@ -98,6 +102,7 @@ class StageError extends Error {
     super(reason);
   }
 }
+class DiskCapacityError extends Error {}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -138,6 +143,7 @@ export class AppDatabaseProvisioner {
   readonly #lockWaitMs: number;
   readonly #probe: (connectionString: string) => Promise<boolean>;
   readonly #capacityReady: () => boolean;
+  readonly #databaseAllocationReady: () => boolean;
   readonly #pool: Pool;
   readonly #inflight = new Map<string, { readonly operation: "provision" | "rotate"; readonly promise: Promise<AppDatabaseProvisionResult> }>();
   #queue: Promise<unknown> = Promise.resolve();
@@ -160,6 +166,7 @@ export class AppDatabaseProvisioner {
     this.#lockWaitMs = lockWaitMs;
     this.#probe = options.loginProbe ?? loginWorks;
     this.#capacityReady = options.capacityReady ?? (() => true);
+    this.#databaseAllocationReady = options.databaseAllocationReady ?? (() => true);
     this.#pool = new Pool({
       // The search path is pinned (and verified per connection) before anything else runs.
       connectionString: trustedConnectionString(this.#databaseUrl),
@@ -465,7 +472,12 @@ export class AppDatabaseProvisioner {
         throw new StageError("secrets_unreadable");
       }
 
-      if (compromiseRecovery) await this.#closeRoleSessions(session, fresh, names);
+      // A persisted non-ready intent can be a rotation whose process died after the
+      // SQLite commit. The in-memory rotation flag is not durable, so drain any
+      // existing sessions whenever recovering an intent for an already-created role.
+      if ((compromiseRecovery || fresh.state !== "ready") && objects?.role_exists) {
+        await this.#closeRoleSessions(session, fresh, names);
+      }
       await this.#converge(session, projectId, names, password);
       let marked = false;
       try {
@@ -476,6 +488,9 @@ export class AppDatabaseProvisioner {
       if (!marked) throw new StageError("finalize_failed");
       return { ok: true, projectId, scope, alreadyReady: false };
     } catch (error) {
+      if (error instanceof DiskCapacityError) {
+        return { ok: false, error: { code: "disk_capacity_unavailable" } };
+      }
       const stage = error instanceof StageError ? error : new StageError("finalize_failed", errorCode(error));
       if (stage.reason === "lock_timeout") {
         this.#onFailure?.({ projectId, scope, reason: "lock_timeout" });
@@ -509,7 +524,11 @@ export class AppDatabaseProvisioner {
         WHERE r.rolname::pg_catalog.text = $1::pg_catalog.text`,
       [names.role, names.database],
     );
-    if (rows.length !== 1 || rows[0]?.marker !== appDatabaseMarker(row.projectId, row.scope, row.roleName) || rows[0]?.owner !== row.roleName) {
+    if (
+      rows.length !== 1 ||
+      rows[0]?.marker !== appDatabaseMarker(row.projectId, row.scope, row.roleName) ||
+      (rows[0]?.owner !== null && rows[0]?.owner !== row.roleName)
+    ) {
       throw new StageError("preexisting_state_unsafe");
     }
     await session.client.query(`ALTER ROLE ${quoteAppIdentifier(names.role)} NOLOGIN`);
@@ -567,7 +586,8 @@ export class AppDatabaseProvisioner {
     try {
       return await work();
     } catch (error) {
-      throw error instanceof StageError ? error : new StageError(reason, errorCode(error));
+      if (error instanceof StageError || error instanceof DiskCapacityError) throw error;
+      throw new StageError(reason, errorCode(error));
     }
   }
 
@@ -671,6 +691,7 @@ export class AppDatabaseProvisioner {
             [names.database],
           );
         if ((await lookup()).rows.length === 0) {
+          if (!this.#databaseAllocationReady()) throw new DiskCapacityError();
           try {
             await admin.query(`CREATE DATABASE ${db} OWNER ${role} TEMPLATE template0 ENCODING 'UTF8'`);
           } catch (error) {

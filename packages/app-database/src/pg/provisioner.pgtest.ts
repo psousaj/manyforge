@@ -300,7 +300,11 @@ describe("quota enforcement", () => {
     const p = provisioner({ loginProbe: async () => { entered(); await held; return true; } });
     const provisioning = p.ensureProvisioned(id, "production");
     await inProbe;
-    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool, withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work) });
+    const watcher = new AppDatabaseQuotaWatcher({
+      store,
+      pool: p.adminPool,
+      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
+    });
     quotaWatchers.push(watcher);
     const checking = watcher.checkOnce();
 
@@ -316,7 +320,7 @@ describe("quota enforcement", () => {
     const p = provisioner();
     await p.ensureBoth(id);
     const names = deriveAppDatabaseNames(id, "production");
-    await asSuperuser((c) => c.query(`REVOKE CONNECT ON DATABASE ${quoteAppIdentifier(names.database)} FROM ${quoteAppIdentifier(names.role)}`));
+    await asSuperuser((c) => c.query(`REVOKE CONNECT ON DATABASE ${quoteAppIdentifier(names.database)} FROM mf_admin`));
     const preview = store.get(id, "preview");
     if (preview === undefined) throw new Error("preview row missing");
     store.setQuota(id, "preview", 1024 * 1024);
@@ -338,7 +342,12 @@ describe("quota enforcement", () => {
     store.setQuota(id, "production", 1024 * 1024);
     storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning', failure_reason = NULL WHERE project_id = '${id}'`);
     expect(store.markFailed(id, "production", "login_probe_failed")).toBe(true);
-    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool, withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work) });
+    const watcher = new AppDatabaseQuotaWatcher({
+      store,
+      pool: p.adminPool,
+      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
+      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
+    });
     quotaWatchers.push(watcher);
 
     await watcher.checkOnce();
@@ -352,6 +361,35 @@ describe("quota enforcement", () => {
     await watcher.setQuota(id, "production", (measured as number) + 1024 * 1024);
     expect(store.get(id, "production")).toMatchObject({ state: "ready", quotaSuspended: false });
     expect(await asSuperuser(async (c) => (await c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin)).toBe(true);
+  });
+
+  test("raising quota after an interrupted rotation converges the stored verifier before reopening login", async () => {
+    const id = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    const names = deriveAppDatabaseNames(id, "production");
+    const newPassword = randomBytes(32).toString("base64url");
+    store.beginRotation(id, "production", {
+      passwordEnc: crypto.seal(newPassword, { projectId: id, scope: "production" }),
+      keyVersion: crypto.keyVersion,
+    });
+    store.setQuota(id, "production", 1024 * 1024);
+    const watcher = new AppDatabaseQuotaWatcher({
+      store,
+      pool: p.adminPool,
+      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
+      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
+    });
+    quotaWatchers.push(watcher);
+    await watcher.checkOnce();
+    expect(store.get(id, "production")).toMatchObject({ state: "suspended", suspendedState: "provisioning" });
+    await watcher.setQuota(id, "production", 1024 * 1024 * 10);
+    expect(store.get(id, "production")).toMatchObject({ state: "ready", quotaSuspended: false });
+    expect(await asSuperuser((c) => c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])))
+      .toMatchObject({ rows: [{ rolcanlogin: true }] });
+    const connection = p.connectionFor(id, "production");
+    expect(connection?.password).toBe(newPassword);
+    await expect(withClient(connection!.url, (c) => c.query("SELECT 1"))).resolves.toBeDefined();
   });
 
   test("suspends an over-quota role and resumes it after an admin raises the quota", async () => {
@@ -378,6 +416,7 @@ describe("quota enforcement", () => {
     ).toBe(true);
     expect(await withClient(tenantUrl(p, id, "production"), (c) => c.query("SELECT 1"))).toBeDefined();
   });
+
 });
 
 describe("refusing dirty pre-existing state (nothing is ever dropped)", () => {
@@ -403,6 +442,41 @@ describe("refusing dirty pre-existing state (nothing is ever dropped)", () => {
     expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true });
     storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning' WHERE project_id = '${id}'`);
     capacityOk = false;
+    expect(await p.reconcile()).toMatchObject({ attempted: 1, ready: [{ projectId: id, scope: "production" }], failed: [] });
+  });
+
+  test("recovery completes a marked role when interruption happened before database creation", async () => {
+    let capacityOk = false;
+    const id = newProject();
+    const names = deriveAppDatabaseNames(id, "production");
+    const p = provisioner({ capacityReady: () => capacityOk });
+    expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: false, error: { code: "capacity_unavailable" } });
+    await asAdmin(async (c) => {
+      await c.query(`CREATE ROLE ${quoteAppIdentifier(names.role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT`);
+      await c.query(`COMMENT ON ROLE ${quoteAppIdentifier(names.role)} IS '${appDatabaseMarker(id, "production", names.role)}'`);
+    });
+    expect(await exists(names.database, "database")).toBe(false);
+
+    capacityOk = true;
+    const report = await p.reconcile();
+    expect({ report, row: store.get(id, "production") }).toMatchObject({
+      report: { attempted: 1, ready: [{ projectId: id, scope: "production" }], failed: [] },
+      row: { state: "ready" },
+    });
+    expect(await exists(names.database, "database")).toBe(true);
+  });
+
+  test("rechecks the disk floor before allocating a missing database but does not block repairs without allocation", async () => {
+    let diskOk = false;
+    const id = newProject();
+    const names = deriveAppDatabaseNames(id, "production");
+    const p = provisioner({ databaseAllocationReady: () => diskOk });
+    expect(await p.ensureProvisioned(id, "production")).toEqual({ ok: false, error: { code: "disk_capacity_unavailable" } });
+    expect(await exists(names.database, "database")).toBe(false);
+    diskOk = true;
+    expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true });
+    storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning' WHERE project_id = '${id}'`);
+    diskOk = false;
     expect(await p.reconcile()).toMatchObject({ attempted: 1, ready: [{ projectId: id, scope: "production" }], failed: [] });
   });
 
@@ -534,6 +608,33 @@ describe("rotation", () => {
     expect(await p.rotate(id, "production")).toMatchObject({ ok: true });
     await expect(oldSession.query("SELECT 1")).rejects.toBeDefined();
     await oldSession.end().catch(() => {});
+  });
+
+  test("reconciliation after a committed rotation intent terminates old sessions before marking ready", async () => {
+    const id = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    const names = deriveAppDatabaseNames(id, "production");
+    const oldUrl = tenantUrl(p, id, "production");
+    const held = new Client({ connectionString: oldUrl });
+    held.on("error", () => {});
+    await held.connect();
+    await held.query("SELECT 1");
+    const newPassword = randomBytes(32).toString("base64url");
+    expect(store.beginRotation(id, "production", {
+      passwordEnc: crypto.seal(newPassword, { projectId: id, scope: "production" }),
+      keyVersion: crypto.keyVersion,
+    })).toBeDefined();
+
+    expect(await p.reconcile()).toMatchObject({ attempted: 1, ready: [{ projectId: id, scope: "production" }] });
+    const sessions = await asSuperuser((c) =>
+      c.query("SELECT 1 FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()", [names.role]),
+    );
+    expect(sessions.rowCount).toBe(0);
+    const connection = p.connectionFor(id, "production");
+    expect(connection?.password).toBe(newPassword);
+    await expect(withClient(connection!.url, (c) => c.query("SELECT 1"))).resolves.toBeDefined();
+    await held.end().catch(() => {});
   });
 
   test("rotation frees five occupied role slots before probing the new password", async () => {

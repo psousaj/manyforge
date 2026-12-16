@@ -18,6 +18,7 @@ import {
   httpHealthProbe,
   systemClock,
   type ManagedEnvSource,
+  type ManagedReadinessOutcome,
   type ReconcileReport,
   type Supervisor,
 } from "@manyforge/hosting";
@@ -41,7 +42,7 @@ export type HostingRuntime = {
   readonly backend: HostingBackend;
   readonly supervisor: Supervisor;
   /** Recreates what SQLite says should run. Resolves with the report; never rejects (a failure is logged and reported). */
-  reconcile(managedCredentialsReady?: Promise<unknown>): Promise<ReconcileReport | undefined>;
+  reconcile(managedCredentialsReady?: Promise<ManagedReadinessOutcome>): Promise<ReconcileReport | undefined>;
   /** Stops the supervisor's timers, waits for a reconcile in flight, then closes the adapter (VMs end with it). */
   close(): Promise<void>;
 };

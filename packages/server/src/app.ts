@@ -555,7 +555,12 @@ export function createManagementApp(deps: ManagementDeps) {
                 ...(disk !== undefined ? { freeDiskBytes: disk.freeBytes, freeDiskFloorBytes: disk.floorBytes } : {}),
               });
         if (refusal !== undefined) {
-          throw new ApiError(409, "app_database_capacity", "the database quota budget is exhausted; an operator can raise the total", {
+          const message = refusal === "disk_floor"
+            ? "the PostgreSQL data volume is below its free-space floor"
+            : refusal === "measured_usage"
+              ? "measured database usage leaves insufficient room under the total quota"
+              : "the database quota budget is exhausted; an operator can raise the total";
+          throw new ApiError(409, "app_database_capacity", message, {
             details: { reason: refusal },
           });
         }
@@ -691,6 +696,10 @@ export function createManagementApp(deps: ManagementDeps) {
           : "PostgreSQL capacity has not been verified; retry after the capacity check",
         {
           details: { reason: error.code === "suspended" ? "suspended" : "postgres_connections" },
+        });
+      case "disk_capacity_unavailable":
+        return new ApiError(409, "app_database_capacity", "the PostgreSQL data volume is below its free-space floor; retry after capacity is restored", {
+          details: { reason: "disk_floor" },
         });
       case "lock_timeout":
       case "busy":
@@ -1713,8 +1722,15 @@ export function createManagementApp(deps: ManagementDeps) {
           }
           if (admin.store.setQuota(params.id, scope, quotaBytes) === undefined) throw notFound();
         });
-        if (admin.applyQuota !== undefined) await admin.applyQuota(params.id, scope);
-        else await admin.setQuota(params.id, scope, quotaBytes);
+        const resumed = admin.applyQuota !== undefined
+          ? await admin.applyQuota(params.id, scope)
+          : await admin.setQuota(params.id, scope, quotaBytes);
+        if (resumed?.state === "failed" || (resumed !== undefined && resumed.state === "provisioning" && !resumed.quotaSuspended)) {
+          throw appDatabaseProvisionError({
+            code: "provisioning_failed",
+            reason: resumed.failureReason ?? "finalize_failed",
+          });
+        }
         return json(200, databaseView(admin, params.id));
       },
       { parse: "none" },

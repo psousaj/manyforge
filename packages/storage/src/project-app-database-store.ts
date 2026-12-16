@@ -250,7 +250,14 @@ export class ProjectAppDatabaseStore {
   /** Persists quota suspension regardless of lifecycle state. The role is closed by the watcher under its scope lock. */
   suspend(projectId: string, scope: AppDatabaseScope): boolean {
     return this.#db.update(projectAppDatabases)
-      .set({ state: "suspended", failureReason: null, quotaSuspended: true, updatedAt: this.#stamp() })
+      .set({
+        state: "suspended",
+        suspendedState: projectAppDatabases.state,
+        suspendedFailureReason: projectAppDatabases.failureReason,
+        failureReason: null,
+        quotaSuspended: true,
+        updatedAt: this.#stamp(),
+      })
       .where(and(
         eq(projectAppDatabases.projectId, projectId),
         eq(projectAppDatabases.scope, scope),
@@ -264,7 +271,14 @@ export class ProjectAppDatabaseStore {
   /** Clears only a persisted quota suspension after the operator's higher quota was verified against current size. */
   resume(projectId: string, scope: AppDatabaseScope): boolean {
     return this.#db.update(projectAppDatabases)
-      .set({ state: "ready", failureReason: null, quotaSuspended: false, updatedAt: this.#stamp() })
+      .set({
+        state: sql`coalesce(${projectAppDatabases.suspendedState}, 'ready')`,
+        failureReason: projectAppDatabases.suspendedFailureReason,
+        suspendedState: null,
+        suspendedFailureReason: null,
+        quotaSuspended: false,
+        updatedAt: this.#stamp(),
+      })
       .where(and(
         eq(projectAppDatabases.projectId, projectId),
         eq(projectAppDatabases.scope, scope),

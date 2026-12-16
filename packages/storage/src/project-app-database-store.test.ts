@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { openStorage, type Storage } from "./database";
 import { DeploymentStore } from "./deployment-store";
-import { MIGRATIONS } from "./migrations";
+import { MIGRATIONS, migrate } from "./migrations";
 import { ProjectAppDatabaseStore, type AppDatabaseIntent } from "./project-app-database-store";
 
 let storage: Storage;
@@ -38,7 +39,7 @@ describe("migration 0018 and 0019", () => {
     const previewMigrationIndex = MIGRATIONS.findIndex((migration) => migration.id === "0017_preview_slugs_and_access_codes");
     expect(previewMigrationIndex).toBeGreaterThan(0);
     expect(MIGRATIONS[previewMigrationIndex - 1]?.id).toBe("0016_release_source");
-    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 7).map((migration) => migration.id)).toEqual([
+    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 9).map((migration) => migration.id)).toEqual([
       "0017_preview_slugs_and_access_codes",
       "0018_project_app_databases",
       "0019_app_database_quota_suspension",
@@ -46,7 +47,33 @@ describe("migration 0018 and 0019", () => {
       "0021_managed_preview_retries",
       "0022_preview_generation_identity",
       "0023_preview_slug_reservations_no_replace",
+      "0024_app_database_suspension_lifecycle",
+      "0025_preview_runtime_intents",
     ]);
+  });
+
+  test("0024 treats a legacy suspended row as unfinished and requiring credential convergence", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      migrate(sqlite, MIGRATIONS.slice(0, -2));
+      const id = "prj_11111111-1111-4111-8111-111111111111";
+      const name = "mfp_11111111111141118111111111111111";
+      sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${id}', '2026-01-01T00:00:00.000Z')`);
+      sqlite.exec(
+        `INSERT INTO project_app_databases
+          (project_id, scope, db_name, role_name, state, failure_reason, password_enc, key_version,
+           secret_version, size_bytes, size_checked_at, quota_bytes, created_at, updated_at, deleted_at, quota_suspended)
+         VALUES ('${id}', 'production', '${name}', '${name}', 'suspended', NULL, '${ENV("A")}', 1,
+           1, NULL, NULL, 1048576, 1, 1, NULL, 1)`,
+      );
+
+      migrate(sqlite, MIGRATIONS);
+
+      expect(sqlite.query("SELECT suspended_state FROM project_app_databases WHERE project_id = ?").get(id))
+        .toEqual({ suspended_state: "provisioning" });
+    } finally {
+      sqlite.close();
+    }
   });
 });
 
@@ -63,7 +90,19 @@ describe("quota suspension intent", () => {
     expect(store.get(id, "production")).toMatchObject({ state: "suspended", quotaSuspended: true, failureReason: null });
     expect(store.beginRotation(id, "production", { passwordEnc: ENV("B"), keyVersion: 1 })).toBeUndefined();
     expect(store.resume(id, "production")).toBe(true);
-    expect(store.get(id, "production")).toMatchObject({ state: "ready", quotaSuspended: false });
+    expect(store.get(id, "production")).toMatchObject({
+      state: "failed",
+      failureReason: "login_probe_failed",
+      quotaSuspended: false,
+    });
+  });
+
+  test("resuming a suspended provisioning row does not mark it ready", () => {
+    const id = project();
+    store.ensureIntent(id, "production", () => intentFor(id, "production"));
+    expect(store.suspend(id, "production")).toBe(true);
+    expect(store.resume(id, "production")).toBe(true);
+    expect(store.get(id, "production")).toMatchObject({ state: "provisioning", quotaSuspended: false });
   });
 });
 

@@ -178,6 +178,17 @@ export const managedPreviewRetries = sqliteTable("managed_preview_retries", {
   updatedAt: integer("updated_at").notNull(),
 });
 
+/** Migration 0025. Bounded durable runtime recovery intent for a preview generation. */
+export const previewRuntimeIntents = sqliteTable("preview_runtime_intents", {
+  previewGenerationId: integer("preview_generation_id").primaryKey(),
+  previewIdHash: text("preview_id_hash").notNull(),
+  projectId: text("project_id").notNull().references(() => projects.id, { onDelete: "restrict" }),
+  digest: text("digest").notNull(),
+  instanceDeadline: integer("instance_deadline").notNull(),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const ARTIFACT_RUNTIME_KINDS = ["astro-ssr", "elysia"] as const;
 
 /**
@@ -366,6 +377,9 @@ export const projectAppDatabases = sqliteTable(
     quotaBytes: integer("quota_bytes").notNull(),
     /** Migration 0019: durable suspension intent, independent of provisioning state. */
     quotaSuspended: integer("quota_suspended", { mode: "boolean" }).notNull().default(false),
+    /** Lifecycle state and failure captured while quota-suspended; resume must not manufacture readiness. */
+    suspendedState: text("suspended_state", { enum: ["provisioning", "ready", "failed"] }),
+    suspendedFailureReason: text("suspended_failure_reason", { enum: APP_DATABASE_FAILURE_REASONS }),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     deletedAt: integer("deleted_at"),

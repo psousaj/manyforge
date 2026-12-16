@@ -59,6 +59,7 @@ export type {
   InstanceStatusView,
   LogSnapshot,
   LogTarget,
+  ManagedReadinessOutcome,
   PreviewRuntimeArgs,
   PreviewStartOutcome,
   ReconcileReport,
