@@ -15,8 +15,7 @@ async function crash(keepVms = false) {
 }
 
 describe("reconciliation after a restart", () => {
-  // Ported in step 3/4: these assertions require the supervisor reconciliation/readiness fences.
-  test.skip("waits for a pending managed credential intent before starting production", async () => {
+  test("waits for a pending managed credential intent before starting production", async () => {
     let ready = true;
     const managed = {
       hasIntent: () => true,
@@ -44,6 +43,7 @@ describe("reconciliation after a restart", () => {
     expect(h.world.serveCalls).toHaveLength(previous + 1);
   });
 
+  // Step 4: capacity watcher / quota transitions are intentionally outside the current 3a/3b acceptance scope.
   test.skip("late insufficient capacity blocks managed recovery but permits unrelated workload recovery", async () => {
     const projectsWithIntent = new Set<string>();
     const managed = {
@@ -100,7 +100,7 @@ describe("reconciliation after a restart", () => {
     ]);
   });
 
-  test.skip("cancelled readiness starts no database-dependent recovery", async () => {
+  test("cancelled readiness starts no database-dependent recovery", async () => {
     const managed = {
       hasIntent: () => true,
       forScope: () => ({ values: { DATABASE_URL: "postgres://previously-ready" }, version: 1, extraSecrets: {}, privateAddresses: [] }),
@@ -120,7 +120,7 @@ describe("reconciliation after a restart", () => {
     expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: false });
   });
 
-  test.skip("a rejected readiness/reconciliation handoff fails closed as unavailable", async () => {
+  test("a rejected readiness/reconciliation handoff fails closed as unavailable", async () => {
     const managed = {
       hasIntent: () => true,
       forScope: () => ({ values: { DATABASE_URL: "postgres://previously-ready" }, version: 1, extraSecrets: {}, privateAddresses: [] }),
@@ -143,7 +143,7 @@ describe("reconciliation after a restart", () => {
     expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: false });
   });
 
-  test.skip("delayed managed recovery discards a release superseded while it waited", async () => {
+  test("delayed managed recovery discards a release superseded while it waited", async () => {
     let credentialsAvailable = true;
     const managed = {
       hasIntent: () => true,

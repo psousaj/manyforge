@@ -17,6 +17,7 @@ import {
   PreviewStore,
   ProjectEnvStore,
   ProjectRuntimeStore,
+  PreviewIntentStore,
   ReleaseStore,
   RolloutStore,
   RuntimeInstanceStore,
@@ -48,6 +49,7 @@ export type Harness = {
   readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
   readonly releases: ReleaseStore;
   readonly previews: PreviewStore;
+  readonly previewIntents: PreviewIntentStore;
   readonly env: ProjectEnvStore;
   readonly instances: RuntimeInstanceStore;
   readonly rollouts: RolloutStore;
@@ -96,6 +98,7 @@ export async function harness(
   };
   const releases = new ReleaseStore(storage.db, { clock: clockFn });
   const previews = new PreviewStore(storage.db, { clock: clockFn });
+  const previewIntents = new PreviewIntentStore(storage.db, { clock: clockFn });
   const env = new ProjectEnvStore(storage.db, createSecretBox({ masterKey: randomBytes(32), info: ENV_HKDF_INFO }), { clock: clockFn });
   const instances = new RuntimeInstanceStore(storage.db, { clock: clockFn });
   const rollouts = new RolloutStore(storage.db, { clock: clockFn });
@@ -118,6 +121,7 @@ export async function harness(
       rollouts,
       releases,
       previews,
+      previewIntents,
       env,
       projectRuntime,
       config,
@@ -138,6 +142,7 @@ export async function harness(
     artifacts,
     releases,
     previews,
+    previewIntents,
     env,
     instances,
     rollouts,

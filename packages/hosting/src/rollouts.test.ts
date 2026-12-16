@@ -11,8 +11,37 @@ const rolloutsOf = (projectId: string) => h.rollouts.list(projectId);
 const instancesOf = (projectId: string) => h.instances.list(projectId);
 
 describe("publish", () => {
-  // Ported in step 3/4: this assertion requires the supervisor credential fence.
-  test.skip("a managed credential missing after admission never creates or routes a rollout candidate", async () => {
+  test("one project actor serializes a publish and a competing rollout across an async create", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const firstDigest = await published(h, projectId, "actor-v1");
+    const secondDigest = await published(h, projectId, "actor-v2");
+    let entered!: () => void;
+    let release!: () => void;
+    const atCreate = new Promise<void>((resolve) => (entered = resolve));
+    const continueCreate = new Promise<void>((resolve) => (release = resolve));
+    h.world.beforeCreate = async () => {
+      entered();
+      await continueCreate;
+    };
+
+    const first = h.supervisor.publish({ projectId, digest: firstDigest, expectedCurrentDigest: null });
+    await atCreate;
+    const second = h.supervisor.publish({ projectId, digest: secondDigest, expectedCurrentDigest: firstDigest });
+    await Promise.resolve();
+
+    expect(h.rollouts.list(projectId)).toHaveLength(1);
+    expect(pointer(projectId)).toBeUndefined();
+    release();
+    const outcomes = await h.clock.until(Promise.all([first, second]));
+
+    expect(outcomes.map((outcome) => outcome.ok)).toEqual([true, true]);
+    expect(pointer(projectId)).toBe(secondDigest);
+    expect(h.rollouts.list(projectId).map((rollout) => rollout.status)).toEqual(["completed", "completed"]);
+    expect(h.world.sandboxes.size).toBe(1);
+  });
+
+  test("a managed credential missing after admission never creates or routes a rollout candidate", async () => {
     let reads = 0;
     h = await harness({ managed: {
       hasIntent: () => true,

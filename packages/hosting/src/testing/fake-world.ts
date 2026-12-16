@@ -51,6 +51,9 @@ export class FakeWorld {
   failDeliver = false;
   /** Called after `serve` succeeded, with the new process (lets a test make it healthy or sick). */
   onServed: ((id: SandboxId) => void) | undefined;
+  /** Async barriers for deterministic lock-order and credential-race tests. */
+  beforeCreate: ((spec: SandboxCreateSpec) => Promise<void>) | undefined;
+  beforeServe: ((id: SandboxId, request: ServeRequest) => Promise<void>) | undefined;
   /**
    * Schedules the adapter's lifetime stop (`maxLifetimeSeconds` after `create`) on the test's clock; the harness sets it.
    * Without it a sandbox lives forever. At the deadline the VM halts (a served process ends with exit code 137) and,
@@ -74,6 +77,7 @@ export class FakeWorld {
 
   readonly runtime: HostingRuntime = {
     create: async (spec: SandboxCreateSpec): Promise<SandboxInfo> => {
+      await this.beforeCreate?.(spec);
       if (this.failCreate !== undefined) throw new SandboxError({ code: this.failCreate });
       const id = `sbx_${this.#nextId++}`;
       this.created.push(spec);
@@ -112,6 +116,7 @@ export class FakeWorld {
         .filter((info) => filter?.purpose === undefined || info.spec.purpose === filter.purpose);
     },
     serve: async (id, request) => {
+      await this.beforeServe?.(id, request);
       const sandbox = this.#require(id);
       if (sandbox.expired) throw new SandboxError({ code: "timeout" });
       this.serveCalls.push({ id, request, at: this.now() });

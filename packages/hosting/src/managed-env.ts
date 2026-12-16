@@ -26,4 +26,6 @@ export type ManagedEnvSource = {
   readiness?(): "ready" | "unavailable" | "cancelled" | "pending";
   /** The managed variables of a project's scope, or `undefined` when there is no ready credential. */
   forScope(projectId: string, scope: ManagedEnvScope): ManagedEnv | undefined;
+  /** A credential/readiness change can kick blocked recovery without polling. */
+  subscribe?(listener: () => void): () => void;
 };
