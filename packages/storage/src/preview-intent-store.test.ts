@@ -110,12 +110,41 @@ describe("migration 0027 preview intent upgrade backfill", () => {
   });
 });
 
-describe("migration 0028 repairs previews lost by the intermediate controller", () => {
-  test("creates only missing intents for current unexpired previews and preserves the original deadline", () => {
+describe("migration 0028 handles legacy missing preview intents conservatively", () => {
+  test("does not infer missing intent for either an unready lost preview or a once-ready preview", () => {
     const sqlite = new Database(":memory:", { strict: true });
     sqlite.exec("PRAGMA foreign_keys = ON");
-    const through0027 = MIGRATIONS.slice(0, MIGRATIONS.findIndex((migration) => migration.id.startsWith("0027_")) + 1);
+    const before0027 = MIGRATIONS.slice(0, MIGRATIONS.findIndex((migration) => migration.id.startsWith("0027_")));
+    migrate(sqlite, before0027);
+    sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${PROJECT}', 'x')`);
+    const now = Date.now();
+    const expiry = now + 600_000;
+    preview(sqlite, 1, HASH, DIGEST, expiry, now);
+    preview(sqlite, 2, HASH_2, OTHER_DIGEST, expiry, now);
+    instance(sqlite, "rin_lost_before_ready", 1, HASH, DIGEST, "provisioning", 0, expiry - 123_456, now + 1);
+    instance(sqlite, "rin_once_ready", 2, HASH_2, OTHER_DIGEST, "ready", 1, expiry - 234_567, now + 1);
+
+    const through0027 = MIGRATIONS.slice(0, before0027.length + 1);
     migrate(sqlite, through0027);
+    expect(sqlite.query("SELECT preview_generation_id FROM preview_runtime_intents ORDER BY preview_generation_id").all())
+      .toEqual([{ preview_generation_id: 1 }, { preview_generation_id: 2 }]);
+
+    // The intermediate controller lost one before readiness; the other intent was deliberately removed on capacity
+    // refusal. Once the intent is absent, these histories are indistinguishable and must not be silently recreated.
+    sqlite.exec("UPDATE runtime_instances SET status='lost'");
+    sqlite.exec("DELETE FROM preview_runtime_intents");
+    migrate(sqlite, MIGRATIONS.slice(0, through0027.length + 1));
+
+    expect(sqlite.query("SELECT preview_generation_id FROM preview_runtime_intents").all()).toEqual([]);
+    sqlite.close();
+  });
+
+  test("preserves affirmative 0027 intents when their latest instances later become lost", () => {
+    const sqlite = new Database(":memory:", { strict: true });
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    const before0027 = MIGRATIONS.slice(0, MIGRATIONS.findIndex((migration) => migration.id.startsWith("0027_")));
+    const through0027 = MIGRATIONS.slice(0, before0027.length + 1);
+    migrate(sqlite, before0027);
     sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${PROJECT}', 'x')`);
     const now = Date.now();
     const expiry = now + 600_000;
@@ -127,6 +156,8 @@ describe("migration 0028 repairs previews lost by the intermediate controller", 
     instance(sqlite, "rin_expired", 2, HASH_2, OTHER_DIGEST, "ready", 1, now - 2, now - 5);
     instance(sqlite, "rin_ended", 4, HASH_4, OTHER_DIGEST, "ready", 1, expiry - 333_333, now + 1);
     sqlite.query("UPDATE previews SET deleted_at = ? WHERE id = 4").run(now + 1);
+
+    migrate(sqlite, through0027);
     sqlite.exec("UPDATE runtime_instances SET status='lost' WHERE status='ready'");
 
     migrate(sqlite);

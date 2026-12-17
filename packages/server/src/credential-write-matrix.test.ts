@@ -426,6 +426,8 @@ describe.each(entries)("credential writes through %s", (entry) => {
         await operation;
       }
       await env.hosting.clock.advance(1_000);
+      await env.hosting.settle(env.hosting.supervisor.converge(projectId, { scope }));
+      await env.hosting.settle(env.hosting.supervisor.idle());
 
       expect(writes.filter((write) => write.scope === scope)).toHaveLength(1);
       expect(writes.filter((write) => write.scope !== scope)).toHaveLength(0);
@@ -451,6 +453,12 @@ describe.each(entries)("credential writes through %s", (entry) => {
         )).toBe(true);
       }
       const afterWrite = serveEnvs.slice(cell.writeServeOffsets.at(-1) ?? serveEnvs.length);
+      const matchingDispatches = afterWrite.filter((served) =>
+        served.projectId === projectId && served.scope === scope,
+      );
+      const previewExpired = scope === "preview" && guest === "pre-maintenance pending destroy";
+      if (previewExpired) expect(matchingDispatches).toHaveLength(0);
+      else expect(matchingDispatches.length).toBeGreaterThan(0);
       for (const served of afterWrite) {
         if (served.projectId !== projectId || served.scope !== scope) continue;
         const parsed = new URL(served.url);

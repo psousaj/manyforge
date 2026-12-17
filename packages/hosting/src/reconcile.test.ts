@@ -15,6 +15,86 @@ async function crash(keepVms = false) {
 }
 
 describe("reconciliation after a restart", () => {
+  test("known pending production cleanup does not prevent the preview credential scope from retrying", async () => {
+    let blockedProject = "";
+    const attempts: string[] = [];
+    h = await harness({
+      config: { maxInstances: 3, maxMemoryMiB: 768 },
+      afterCleanupPump: async () => {
+        const supervisor = h.supervisor;
+        try {
+          await supervisor.withCredentialMaintenance(blockedProject, "production", async () => {
+            attempts.push("blocked-production");
+          });
+        } catch {
+          // This scope remains ineligible until its known guest is confirmed absent.
+        }
+        await supervisor.withCredentialMaintenance(blockedProject, "preview", async () => {
+          attempts.push("safe-preview-scope");
+        });
+      },
+    });
+    blockedProject = h.project();
+    const digest = await h.dynamicArtifact(blockedProject, "cleanup-blocked-production");
+    h.approve(blockedProject, digest);
+    expect((await h.clock.until(h.supervisor.publish({
+      projectId: blockedProject,
+      digest,
+      expectedCurrentDigest: null,
+    }))).ok).toBe(true);
+    const next = await h.dynamicArtifact(blockedProject, "cleanup-next-production");
+    h.approve(blockedProject, next);
+    attempts.length = 0;
+    h.world.failDestroy = true;
+
+    expect(await h.clock.until(h.supervisor.publish({
+      projectId: blockedProject,
+      digest: next,
+      expectedCurrentDigest: digest,
+    }))).toMatchObject({ ok: true, cleanupPending: true });
+    await h.clock.advance(60_000);
+    await settle(h);
+
+    expect(attempts).toContain("safe-preview-scope");
+    expect(attempts).not.toContain("blocked-production");
+  });
+
+  test("a known startup leftover blocks its recorded scope but not the other scope", async () => {
+    let projectId = "";
+    const allowed: string[] = [];
+    h = await harness({
+      afterCleanupPump: async () => {
+        try {
+          await h.supervisor.withCredentialMaintenance(projectId, "production", async () => {
+            allowed.push("production");
+          });
+        } catch {
+          // The captured production leftover remains unconfirmed.
+        }
+        try {
+          await h.supervisor.withCredentialMaintenance(projectId, "preview", async () => {
+            allowed.push("preview");
+          });
+        } catch {
+          // Kept separate so a production cleanup failure cannot hide preview eligibility.
+        }
+      },
+    });
+    const production = await liveProduction(h, "known-startup-leftover");
+    projectId = production.projectId;
+    allowed.length = 0;
+    await crash(true);
+    const supervisor = h.restart();
+    h.world.failDestroy = true;
+
+    await expect(supervisor.reconcile()).rejects.toThrow("runtime leftovers could not be confirmed absent");
+    supervisor.kick(projectId);
+    await settle(h);
+
+    expect(allowed).toContain("preview");
+    expect(allowed).not.toContain("production");
+  });
+
   test("does not treat leftover-sandbox list failure as an empty runtime", async () => {
     h = await harness();
     await liveProduction(h, "list-failure");

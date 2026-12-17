@@ -361,8 +361,9 @@ describe("publish and rollback of dynamic artifacts", () => {
     expect(e.hosting.world.sandboxes.has(v1Sandbox.id)).toBe(true);
 
     e.hosting.world.failDestroy = false;
-    e.hosting.supervisor.kick(id);
-    await waitFor(e, async () => (!e.hosting.world.sandboxes.has(v1Sandbox.id) ? true : undefined));
+    await e.hosting.clock.advance(60_000);
+    await e.hosting.settle(e.hosting.supervisor.idle());
+    expect(e.hosting.world.sandboxes.has(v1Sandbox.id)).toBe(false);
 
     const v2Instance = e.hosting.supervisor.status().instances.find(
       (instance) => instance.projectId === id && instance.kind === "production" && instance.status === "ready",
@@ -386,8 +387,9 @@ describe("publish and rollback of dynamic artifacts", () => {
     expect(e.hosting.world.sandboxes.has(v2Sandbox.id)).toBe(true);
 
     e.hosting.world.failDestroy = false;
-    e.hosting.supervisor.kick(id);
-    await waitFor(e, async () => (!e.hosting.world.sandboxes.has(v2Sandbox.id) ? true : undefined));
+    await e.hosting.clock.advance(60_000);
+    await e.hosting.settle(e.hosting.supervisor.idle());
+    expect(e.hosting.world.sandboxes.has(v2Sandbox.id)).toBe(false);
     expect(e.hosting.world.sandboxes.size).toBe(1);
   });
 

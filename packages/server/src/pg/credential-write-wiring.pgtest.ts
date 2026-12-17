@@ -106,7 +106,7 @@ afterAll(async () => {
 async function createGuest(scope: AppDatabaseScope): Promise<CredentialFixture> {
   const project = await createProject({ server: env!.server, adminToken: env!.adminToken });
   const provision = await api(env!.server, `/v1/projects/${project.id}/database`, project.token, "POST");
-  if (provision.status !== 200) throw new Error(`initial app-database provisioning failed: ${provision.status} ${provision.text}`);
+  if (provision.status !== 200) throw new Error(`initial app-database provisioning failed: project=${project.id} status=${provision.status}`);
   writes.length = 0;
   const upload = encodeArtifactUpload({
     "index.html": "<!doctype html><title>credential wiring</title>",
@@ -119,7 +119,7 @@ async function createGuest(scope: AppDatabaseScope): Promise<CredentialFixture> 
     digest: upload.digest,
     ttlSeconds: 3600,
   }));
-  if (preview.status !== 201) throw new Error(`preview create failed: ${preview.status} ${preview.text}`);
+  if (preview.status !== 201) throw new Error(`preview create failed: project=${project.id} scope=${scope} status=${preview.status}`);
   if (scope === "production") {
     const publish = await env!.hosting!.settle(api(env!.server, `/v1/projects/${project.id}/publish`, project.token, "POST", {
       digest: upload.digest,
@@ -133,7 +133,14 @@ async function createGuest(scope: AppDatabaseScope): Promise<CredentialFixture> 
     await env!.hosting!.clock.advance(500);
   }
   const guest = served.findLast((item) => item.projectId === project.id && item.scope === scope);
-  if (guest === undefined) throw new Error(`no ${scope} guest served; served=${JSON.stringify(served)} calls=${JSON.stringify(env!.hosting!.world.serveCalls)} states=${JSON.stringify(env!.hosting!.supervisor.status().instances)} errors=${JSON.stringify(env!.internalErrors)}`);
+  if (guest === undefined) {
+    const sandboxIds = served.filter((item) => item.projectId === project.id && item.scope === scope).map((item) => item.sandboxId);
+    throw new Error(
+      `no guest served: project=${project.id} scope=${scope} servedCount=${sandboxIds.length} ` +
+        `serveCallCount=${env!.hosting!.world.serveCalls.length} instanceCount=${env!.hosting!.supervisor.status().instances.length} ` +
+        `internalErrorCount=${env!.internalErrors.length} sandboxIds=${sandboxIds.join(",") || "none"}`,
+    );
+  }
   return { projectId: project.id, token: project.token, initialUrl: guest.url, digest: upload.digest };
 }
 
@@ -177,11 +184,16 @@ async function assertCredentialReplacement(
   const replacement = served.slice(afterServeStart).find((guest) => guest.projectId === projectId && guest.scope === scope);
   expect(replacement).toBeDefined();
   const current = new Client({ connectionString: replacement!.url, connectionTimeoutMillis: 2_000 });
-  await current.connect();
+  try {
+    await current.connect();
+  } catch {
+    throw new Error(`replacement credential rejected: project=${projectId} scope=${scope} sandboxId=${replacement!.sandboxId}`);
+  }
   expect((await current.query<{ ok: number }>("SELECT 1 AS ok")).rows[0]?.ok).toBe(1);
   await current.end();
   const old = new Client({ connectionString: originalUrl, connectionTimeoutMillis: 2_000 });
-  await expect(old.connect()).rejects.toThrow();
+  const oldAccepted = await old.connect().then(() => true, () => false);
+  expect(oldAccepted).toBe(false);
   await old.end().catch(() => {});
 }
 
@@ -226,7 +238,7 @@ async function rotateRouteCell(fixture: CredentialFixture): Promise<void> {
   expect(writes.filter((write) => write.projectId === projectId)).toHaveLength(0);
   barrier.release();
   const result = await operation;
-  if (result.status !== 200) throw new Error(`rotate failed: ${result.status} ${result.text}`);
+  if (result.status !== 200) throw new Error(`rotate failed: project=${projectId} scope=production status=${result.status}`);
   await settleReplacement(projectId, "production", start);
   await assertCredentialReplacement(projectId, "production", initialUrl, start);
   writes.length = 0;
@@ -252,8 +264,8 @@ async function quotaResumeCell(fixture: CredentialFixture, initialUrl: string): 
   ]);
   if (quotaBarrier !== "destroy-entered") {
     throw new Error(
-      `quota route completed without entering guest destruction: ${quotaBarrier.result.status} ${quotaBarrier.result.text}; ` +
-        `verifier writes=${JSON.stringify(writes.filter((write) => write.projectId === projectId))}`,
+      `quota route skipped expected destruction: project=${projectId} scope=preview status=${quotaBarrier.result.status} ` +
+        `writeCount=${writes.filter((write) => write.projectId === projectId).length}`,
     );
   }
   expect(writes.filter((write) => write.projectId === projectId)).toHaveLength(0);
@@ -277,7 +289,9 @@ async function startupReconcileCell(fixture: CredentialFixture, initialUrl: stri
   expect(writes.filter((write) => write.projectId === projectId)).toHaveLength(0);
   barrier.release();
   const report = await operation;
-  if (report.failed.length !== 0) throw new Error(`startup credential reconciliation failed: ${JSON.stringify(report.failed)}`);
+  if (report.failed.length !== 0) {
+    throw new Error(`startup credential reconciliation failed: project=${projectId} scopeCount=${report.failed.length}`);
+  }
   await settleReplacement(projectId, "preview", start);
   await assertCredentialReplacement(projectId, "production", initialUrl, start);
   writes.length = 0;
@@ -317,7 +331,7 @@ test("production credential-write wiring covers rotate, quota resume, startup re
   await createEnsureCell(fixture);
 });
 
-test("failed startup database reconciliation retries only that scope after a later cleanup pump", async () => {
+test("failed startup database reconciliation retries only that scope on a later cleanup pump", async () => {
   const fixture = await createGuest("production");
   const previewBefore = served.findLast((guest) => guest.projectId === fixture.projectId && guest.scope === "preview");
   const productionBefore = served.findLast((guest) => guest.projectId === fixture.projectId && guest.scope === "production");
@@ -345,11 +359,13 @@ test("failed startup database reconciliation retries only that scope after a lat
   expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "production")).toHaveLength(0);
   expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "preview")).toMatchObject([{ alive: false }]);
 
+  // Direct startup reconciliation does not depend on a managed-store notification here: the raw SQL staging above
+  // intentionally bypasses that test seam. A later pump must retry only the failed production scope.
+  supervisor.kick(fixture.projectId);
+  await env!.hosting!.settle(supervisor.idle());
   await settleReplacement(fixture.projectId, "preview", previewStart);
   await assertCredentialReplacement(fixture.projectId, "preview", previewBefore.url, previewStart);
 
-  supervisor.kick(fixture.projectId);
-  await env!.hosting!.settle(supervisor.idle());
   await settleReplacement(fixture.projectId, "production", productionStart);
   await assertCredentialReplacement(fixture.projectId, "production", productionBefore.url, productionStart);
   expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "production")).toMatchObject([{ alive: false }]);

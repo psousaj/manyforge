@@ -217,11 +217,12 @@ export function createSupervisor(deps: SupervisorDeps) {
     finalize: (() => void) | undefined;
   }>();
   const startupCleanupBlockedProjects = new Set<string>();
+  const startupCleanupBlockedScopes = new Set<string>();
   let startupCleanupUnknownBlocked = deps.startupCleanupUnknown === true;
   let startupAdapterReverifyPending = deps.startupCleanupUnknown === true;
   let startupAdapterInitialCleanupPassDone = false;
   let startupCleanupCaptured = false;
-  const startupCleanupTargets = new Map<string, string | undefined>();
+  const startupCleanupTargets = new Map<string, { readonly projectId?: string; readonly scope?: "production" | "preview" }>();
   /** project id -> the production instance that serves it, and the candidate marked pending during a rollout. */
   const routes = new Map<string, { readonly instanceId: string; readonly digest: string }>();
   const pendingRoutes = new Map<string, string>();
@@ -418,6 +419,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   function credentialGate(projectId: string, scope: "production" | "preview"): CredentialGate {
     if (startupCleanupUnknownBlocked) return { kind: "waiting", why: "platform_pending" };
     if (startupCleanupBlockedProjects.has(projectId)) return { kind: "waiting", why: "platform_pending" };
+    if (startupCleanupBlockedScopes.has(`${projectId}/${scope}`)) return { kind: "waiting", why: "platform_pending" };
     if (credentialMaintenance.has(`${projectId}/${scope}`)) return { kind: "waiting", why: "platform_pending" };
     const source = deps.managed;
     if (source === undefined) return { kind: "not_required" };
@@ -660,8 +662,9 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   async function cleanupRuntimeLeftovers(projectIds: Iterable<string>): Promise<number | undefined> {
     const projects = new Set(projectIds);
-    for (const projectId of projects) startupCleanupBlockedProjects.add(projectId);
     if (!startupCleanupCaptured) {
+      // Until ownership is captured, each project that might have durable workload state is held closed.
+      for (const projectId of projects) startupCleanupBlockedProjects.add(projectId);
       let sandboxes;
       try {
         // Capture exactly once, before this controller admits workloads. Retries must never infer that a newly
@@ -673,32 +676,46 @@ export function createSupervisor(deps: SupervisorDeps) {
       }
       for (const sandbox of sandboxes) {
         const projectId = sandbox.spec.owner.projectId;
-        startupCleanupTargets.set(sandbox.id, projectId);
-        if (projectId !== undefined) startupCleanupBlockedProjects.add(projectId);
+        const deploymentId = sandbox.spec.owner.deploymentId;
+        const instance = deploymentId === undefined ? undefined : deps.instances.get(deploymentId);
+        const scope = instance?.projectId === projectId
+          ? instance.kind === "production" ? "production" : "preview"
+          : undefined;
+        startupCleanupTargets.set(sandbox.id, {
+          ...(projectId !== undefined ? { projectId } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+        });
+        if (projectId !== undefined && scope !== undefined) startupCleanupBlockedScopes.add(`${projectId}/${scope}`);
+        else if (projectId !== undefined) startupCleanupBlockedProjects.add(projectId);
         else startupCleanupUnknownBlocked = true;
       }
       startupCleanupCaptured = true;
     }
     let destroyed = 0;
-    const failedProjects = new Set<string>();
-    const confirmedProjects = new Set<string>(projects);
     let failedAny = false;
-    for (const [sandboxId, projectId] of startupCleanupTargets) {
+    for (const [sandboxId, owner] of startupCleanupTargets) {
       try {
         await runtime.destroy(sandboxId as SandboxId);
         destroyed += 1;
         startupCleanupTargets.delete(sandboxId);
-        if (projectId !== undefined) confirmedProjects.add(projectId);
       } catch {
         failedAny = true;
-        if (projectId !== undefined) failedProjects.add(projectId);
-        else {
+        if (owner.projectId === undefined) {
           startupCleanupUnknownBlocked = true;
-          for (const candidate of projects) failedProjects.add(candidate);
         }
       }
     }
-    for (const projectId of confirmedProjects) if (!failedProjects.has(projectId)) startupCleanupBlockedProjects.delete(projectId);
+    startupCleanupBlockedProjects.clear();
+    startupCleanupBlockedScopes.clear();
+    for (const owner of startupCleanupTargets.values()) {
+      if (owner.projectId === undefined) {
+        startupCleanupUnknownBlocked = true;
+      } else if (owner.scope === undefined) {
+        startupCleanupBlockedProjects.add(owner.projectId);
+      } else {
+        startupCleanupBlockedScopes.add(`${owner.projectId}/${owner.scope}`);
+      }
+    }
     if (startupAdapterReverifyPending) {
       if (!startupAdapterInitialCleanupPassDone) {
         // The adapter's startup report itself is not sufficient to clear a survivor block. Re-check on a later pump.
@@ -1834,6 +1851,8 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   type WorkloadPass = {
     readonly productionConverged: boolean;
+    /** A failed attempt is parked until desired state changes; it must not globally starve preview work. */
+    readonly productionParked: boolean;
     readonly previewsConverged: boolean;
     readonly productionPlatformPending: boolean;
     readonly productionRecreated: boolean;
@@ -1877,16 +1896,14 @@ export function createSupervisor(deps: SupervisorDeps) {
         while (!closed && (dirtyProjects.size > 0 || startupCleanupRecoveryRequested)) {
           await retryPendingDestructions();
           releaseConfirmedMaintenanceBlocks();
-          if (startupCleanupBlockedProjects.size > 0 || startupCleanupUnknownBlocked || startupCleanupRecoveryRequested) {
+          if (startupCleanupBlockedProjects.size > 0 || startupCleanupBlockedScopes.size > 0 ||
+            startupCleanupTargets.size > 0 || startupCleanupUnknownBlocked || startupCleanupRecoveryRequested) {
             await cleanupRuntimeLeftovers(startupCleanupBlockedProjects);
           }
           startupCleanupRecoveryRequested = false;
-          if (
-            startupCleanupTargets.size === 0 &&
-            startupCleanupBlockedProjects.size === 0 &&
-            !startupCleanupUnknownBlocked &&
-            pendingDestructions.size === 0
-          ) {
+          // Known cleanup failures are isolated to their owner project/scope by the maintenance gate. Only unknown
+          // ownership is a global safety barrier; do not let one known target starve unrelated startup retries.
+          if (!startupCleanupUnknownBlocked) {
             await deps.afterCleanupPump?.().catch((error: unknown) => {
               emit({ event: "background_failed", detail: error instanceof Error ? error.name : "error" });
             });
@@ -1897,7 +1914,7 @@ export function createSupervisor(deps: SupervisorDeps) {
           for (const projectId of projects) {
             try {
               const result = await ensureProjectWorkloads(projectId, "production");
-              if (deps.releases.current(projectId) !== undefined && !result.productionConverged) {
+              if (deps.releases.current(projectId) !== undefined && !result.productionConverged && !result.productionParked) {
                 productionWaitingProjects.add(projectId);
               } else {
                 productionWaitingProjects.delete(projectId);
@@ -1914,6 +1931,7 @@ export function createSupervisor(deps: SupervisorDeps) {
               if (deps.releases.current(projectId) !== undefined) productionWaitingProjects.add(projectId);
               production.set(projectId, {
                 productionConverged: false,
+                productionParked: false,
                 previewsConverged: false,
                 productionPlatformPending: false,
                 productionRecreated: false,
@@ -1997,7 +2015,8 @@ export function createSupervisor(deps: SupervisorDeps) {
       let completed = false;
       let destructionConfirmed = false;
       try {
-        if (startupCleanupUnknownBlocked || startupCleanupBlockedProjects.has(projectId)) {
+        if (startupCleanupUnknownBlocked || startupCleanupBlockedProjects.has(projectId) ||
+          startupCleanupBlockedScopes.has(key)) {
           throw new Error("credential maintenance refused while startup sandbox cleanup is unconfirmed");
         }
         await provisioning.run(async () => {
@@ -2029,7 +2048,8 @@ export function createSupervisor(deps: SupervisorDeps) {
         else if (!destructionConfirmed && [...pendingDestructions.values()].some(({ live }) =>
           live.projectId === projectId && live.kind === scope,
         )) blockedCredentialMaintenance.add(key);
-        else if (startupCleanupUnknownBlocked || startupCleanupBlockedProjects.has(projectId)) {
+        else if (startupCleanupUnknownBlocked || startupCleanupBlockedProjects.has(projectId) ||
+          startupCleanupBlockedScopes.has(key)) {
           credentialMaintenance.delete(key);
         }
         kick(projectId);
@@ -2045,6 +2065,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     if (phase === "production") {
       const empty: WorkloadPass = {
         productionConverged: true,
+        productionParked: false,
         previewsConverged: true,
         productionPlatformPending: false,
         productionRecreated: false,
@@ -2075,7 +2096,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       if (live !== undefined && live.digest === current.digest && live.envRevision === envRevision &&
         live.managedVersion === credentialVersion && live.state === "ready") return empty;
       if (live === undefined && parkedProduction.get(projectId) === desiredPark) {
-        return { ...empty, productionConverged: false };
+        return { ...empty, productionConverged: false, productionParked: true };
       }
       if (live === undefined) {
         const result = await recreateProduction(projectId, current.digest, desc, envRevision);
@@ -2084,8 +2105,9 @@ export function createSupervisor(deps: SupervisorDeps) {
           return { ...empty, productionRecreated: true };
         }
         const latestGate = credentialGate(projectId, "production");
-        if (latestGate.kind !== "waiting" && latestGate.kind !== "cancelled") parkedProduction.set(projectId, desiredPark);
-        return { ...empty, productionConverged: false };
+        const parked = latestGate.kind !== "waiting" && latestGate.kind !== "cancelled";
+        if (parked) parkedProduction.set(projectId, desiredPark);
+        return { ...empty, productionConverged: false, productionParked: parked };
       }
       if (live.state !== "ready") {
         const resumed = await withProject(projectId, "high", async (ctx) => {
@@ -2115,8 +2137,9 @@ export function createSupervisor(deps: SupervisorDeps) {
         parkedProduction.delete(projectId);
         return empty;
       }
-      if (outcome.reason !== "closed") parkedProduction.set(projectId, desiredPark);
-      return { ...empty, productionConverged: false };
+      const parked = outcome.reason !== "closed";
+      if (parked) parkedProduction.set(projectId, desiredPark);
+      return { ...empty, productionConverged: false, productionParked: parked };
     }
 
     const recreated: string[] = [];
@@ -2194,6 +2217,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     }
     return {
       productionConverged: true,
+      productionParked: false,
       previewsConverged: converged,
       productionPlatformPending: false,
       productionRecreated: false,
@@ -2217,13 +2241,18 @@ export function createSupervisor(deps: SupervisorDeps) {
   const scheduleSafetyTick = (): void => {
     if (closed) return;
     safetyTickCancel = clock.timer(60_000, () => {
-      for (const projectId of managedProjectIds()) {
+      const projects = managedProjectIds();
+      for (const { live } of pendingDestructions.values()) projects.add(live.projectId);
+      for (const projectId of projects) {
         const current = deps.releases.current(projectId);
         const live = liveProduction(projectId);
         const gate = credentialGate(projectId, "production");
         const productionMismatch = current !== undefined && live !== undefined &&
           (live.digest !== current.digest || live.managedVersion !== (gate.kind === "ready" ? gate.snapshot?.version ?? 0 : live.managedVersion));
-        if (deps.previewIntents.previewIntents(projectId).length > 0 ||
+        const hasPendingDestruction = [...pendingDestructions.values()].some(({ live: pending }) =>
+          pending.projectId === projectId,
+        );
+        if (hasPendingDestruction || deps.previewIntents.previewIntents(projectId).length > 0 ||
           managedIntentExists(projectId, "production") || managedIntentExists(projectId, "preview") ||
           productionMismatch || (live !== undefined && live.state !== "ready")) kick(projectId);
       }
@@ -2637,7 +2666,10 @@ export function createSupervisor(deps: SupervisorDeps) {
         capacity: { used: lives.size, max: config.maxInstances, memoryMiB: memoryInUse(), maxMemoryMiB: config.maxMemoryMiB },
         unfinishedRollouts: unfinished,
         reconciled,
-        startupCleanup: { blocked: startupCleanupUnknownBlocked || startupCleanupBlockedProjects.size > 0 || startupCleanupTargets.size > 0 },
+        startupCleanup: {
+          blocked: startupCleanupUnknownBlocked || startupCleanupBlockedProjects.size > 0 ||
+            startupCleanupBlockedScopes.size > 0 || startupCleanupTargets.size > 0,
+        },
       };
     },
 

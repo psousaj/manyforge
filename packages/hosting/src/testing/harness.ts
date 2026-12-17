@@ -81,6 +81,7 @@ export async function harness(
     readonly startupCleanupUnknown?: boolean;
     /** Test-only adapter injection for cross-layer startup cleanup regressions. */
     readonly runtime?: HostingRuntime;
+    readonly afterCleanupPump?: () => Promise<void>;
     readonly onEvent?: (event: { event: string; instanceId?: string; projectId?: string }) => void;
   } = {},
 ): Promise<Harness> {
@@ -135,6 +136,7 @@ export async function harness(
       host: world.host,
       ...(options.startupCleanupUnknown === true ? { startupCleanupUnknown: true } : {}),
       ...(options.managed !== undefined ? { managed: options.managed } : {}),
+      ...(options.afterCleanupPump !== undefined ? { afterCleanupPump: options.afterCleanupPump } : {}),
       ...(options.hosts === false ? {} : { hosts: { site: (id: string) => `${id}.sites.test`, preview: (id: string) => `${id}.previews.test` } }),
       newId: (prefix) => `${prefix}_${(++idCounter).toString(16).padStart(6, "0")}`,
        onEvent: (event) => {

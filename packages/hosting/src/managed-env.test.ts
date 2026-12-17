@@ -947,6 +947,8 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
       env: { required: ["DATABASE_URL"] },
     });
     h.approve(productionProject, badProduction);
+    expect(h.releases.publish({ projectId: productionProject, digest: badProduction, expectedCurrentDigest: null }))
+      .toMatchObject({ ok: true });
     h.world.failCreate = "unavailable_runtime";
     h.supervisor.kick(productionProject);
     await h.clock.until(h.supervisor.idle());
