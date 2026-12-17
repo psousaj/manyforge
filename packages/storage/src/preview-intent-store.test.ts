@@ -15,7 +15,7 @@ const HASH_4 = "4".repeat(64);
 function fixture() {
   const sqlite = new Database(":memory:", { strict: true });
   sqlite.exec("PRAGMA foreign_keys = ON");
-  migrate(sqlite, MIGRATIONS.slice(0, -3));
+  migrate(sqlite, MIGRATIONS.slice(0, -4));
   sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${PROJECT}', 'x')`);
   return sqlite;
 }
@@ -34,9 +34,9 @@ function instance(sqlite: Database, id: string, generation: number, hash: string
 
 describe("migration 0025_preview_runtime_intents", () => {
   test("is appended after 0024 and creates durable generation-scoped intents", () => {
-    expect(MIGRATIONS.at(-4)?.id).toBe("0024_app_database_suspension_lifecycle");
-    expect(MIGRATIONS.at(-3)?.id).toBe("0025_preview_runtime_intents");
-    expect(MIGRATIONS.at(-2)?.id).toBe("0026_remove_managed_preview_retries");
+    expect(MIGRATIONS.at(-5)?.id).toBe("0024_app_database_suspension_lifecycle");
+    expect(MIGRATIONS.at(-4)?.id).toBe("0025_preview_runtime_intents");
+    expect(MIGRATIONS.at(-3)?.id).toBe("0026_remove_managed_preview_retries");
     const sqlite = fixture();
     migrate(sqlite);
     expect(sqlite.query<{ name: string }, []>(
@@ -64,7 +64,7 @@ describe("migration 0025_preview_runtime_intents", () => {
       (preview_id_hash, preview_generation_id, project_id, digest, expires_at, updated_at)
       VALUES (?, 3, ?, ?, 60_000, 4)`).run(HASH_3, PROJECT, DIGEST);
 
-    migrate(sqlite, MIGRATIONS.slice(0, -2));
+    migrate(sqlite, MIGRATIONS.slice(0, -3));
 
     expect(sqlite.query("SELECT preview_generation_id, instance_deadline FROM preview_runtime_intents ORDER BY preview_generation_id").all())
       .toEqual([
@@ -106,6 +106,33 @@ describe("migration 0027 preview intent upgrade backfill", () => {
         { preview_generation_id: 2, instance_deadline: expiry - 22_222 },
         { preview_generation_id: 4, instance_deadline: expiry - 44_444 },
       ]);
+    sqlite.close();
+  });
+});
+
+describe("migration 0028 repairs previews lost by the intermediate controller", () => {
+  test("creates only missing intents for current unexpired previews and preserves the original deadline", () => {
+    const sqlite = new Database(":memory:", { strict: true });
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    const through0027 = MIGRATIONS.slice(0, MIGRATIONS.findIndex((migration) => migration.id.startsWith("0027_")) + 1);
+    migrate(sqlite, through0027);
+    sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${PROJECT}', 'x')`);
+    const now = Date.now();
+    const expiry = now + 600_000;
+    preview(sqlite, 1, HASH, DIGEST, expiry, now);
+    preview(sqlite, 2, HASH_2, OTHER_DIGEST, now - 1, now - 10_000);
+    preview(sqlite, 3, HASH_3, DIGEST, now - 1, now - 10_000);
+    preview(sqlite, 4, HASH_4, OTHER_DIGEST, expiry, now);
+    instance(sqlite, "rin_transition", 1, HASH, DIGEST, "ready", 1, expiry - 123_456, now + 1);
+    instance(sqlite, "rin_expired", 2, HASH_2, OTHER_DIGEST, "ready", 1, now - 2, now - 5);
+    instance(sqlite, "rin_ended", 4, HASH_4, OTHER_DIGEST, "ready", 1, expiry - 333_333, now + 1);
+    sqlite.query("UPDATE previews SET deleted_at = ? WHERE id = 4").run(now + 1);
+    sqlite.exec("UPDATE runtime_instances SET status='lost' WHERE status='ready'");
+
+    migrate(sqlite);
+
+    expect(sqlite.query("SELECT preview_generation_id, instance_deadline FROM preview_runtime_intents").all())
+      .toEqual([{ preview_generation_id: 1, instance_deadline: expiry - 123_456 }]);
     sqlite.close();
   });
 });

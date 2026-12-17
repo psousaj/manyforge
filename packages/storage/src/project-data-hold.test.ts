@@ -117,8 +117,9 @@ describe("migration order", () => {
       "0023_preview_slug_reservations_no_replace",
        "0024_app_database_suspension_lifecycle",
        "0025_preview_runtime_intents",
-       "0026_remove_managed_preview_retries",
-       "0027_credential_resume_and_preview_intent_recovery",
+        "0026_remove_managed_preview_retries",
+        "0027_credential_resume_and_preview_intent_recovery",
+        "0028_lost_preview_intent_recovery",
      ]);
   });
 

@@ -103,6 +103,39 @@ describe("publish", () => {
     expect(h.world.sandboxes.size).toBe(1);
   });
 
+  test("a post-promotion destroy rejection remains a successful rollout with cleanup pending", async () => {
+    h = await harness();
+    const { projectId, digest: v1 } = await liveProduction(h, "cleanup-v1");
+    const oldRoute = route(h, projectId);
+    if (!oldRoute.ok) throw new Error("initial production route missing");
+    const oldSandbox = [...h.world.sandboxes.values()].find((sandbox) => sandbox.spec.owner.deploymentId === oldRoute.instanceId);
+    if (oldSandbox === undefined) throw new Error("initial production sandbox missing");
+    const v2 = await published(h, projectId, "cleanup-v2");
+    let entered!: () => void;
+    let release!: () => void;
+    const atDestroy = new Promise<void>((resolve) => (entered = resolve));
+    const barrier = new Promise<void>((resolve) => (release = resolve));
+    h.world.beforeDestroy = async (id) => {
+      if (id === oldSandbox.id) {
+        entered();
+        await barrier;
+      }
+    };
+
+    const publishing = h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 });
+    await h.clock.until(atDestroy);
+    h.world.failDestroy = true;
+    release();
+    const outcome = await h.clock.until(publishing);
+
+    expect(outcome).toMatchObject({ ok: true, cleanupPending: true });
+    expect(pointer(projectId)).toBe(v2);
+    const currentRoute = route(h, projectId);
+    expect(currentRoute).toMatchObject({ ok: true, liveDigest: v2 });
+    expect(h.rollouts.list(projectId)[0]).toMatchObject({ status: "completed" });
+    expect(h.world.sandboxes.has(oldSandbox.id)).toBe(true);
+  });
+
   test("a failed health gate leaves the pointer, the route and the old instance untouched; the candidate is destroyed", async () => {
     h = await harness();
     const { projectId, digest: v1 } = await liveProduction(h, "v1", { health: { path: "/healthz", timeoutSeconds: 5 } });

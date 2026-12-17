@@ -127,7 +127,14 @@ export type RolloutFailure =
     };
 
 export type RolloutOutcome =
-  | { readonly ok: true; readonly changed: boolean; readonly release: CurrentRelease | undefined; readonly rolloutId: string | undefined }
+  | {
+      readonly ok: true;
+      readonly changed: boolean;
+      readonly release: CurrentRelease | undefined;
+      readonly rolloutId: string | undefined;
+      /** The release is committed and routed; cleanup of the previous instance remains retryable. */
+      readonly cleanupPending?: true;
+    }
   | RolloutFailure;
 
 export type InstanceStatusView = {

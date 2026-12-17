@@ -381,21 +381,21 @@ describe("provisioning", () => {
     expect(calls).toBe(1);
   });
 
-  test("known suspended rotation refusal does not destroy guests or enter maintenance", async () => {
+  test("known suspended rotation refusal is checked inside the actor before maintenance drains guests", async () => {
     const env = await make({ hosting: {} });
     const project = await provisioned(env);
     env.appDatabase!.store.suspend(project.id, "production");
     const supervisor = env.hosting!.supervisor;
     const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
     let calls = 0;
-    supervisor.withCredentialMaintenance = async (projectId, scope, operation) => {
+    supervisor.withCredentialMaintenance = async (projectId, scope, operation, shouldMaintain) => {
       calls += 1;
-      return maintenance(projectId, scope, operation);
+      return maintenance(projectId, scope, operation, shouldMaintain);
     };
 
     const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
     expect(reply.status).toBe(409);
-    expect(calls).toBe(0);
+    expect(calls).toBe(1);
   });
 
   test("a failed quota repair is reported, and a successful retry adopts the same durable credential version", async () => {

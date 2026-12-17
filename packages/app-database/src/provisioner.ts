@@ -412,9 +412,15 @@ export class AppDatabaseProvisioner {
     const failed: { projectId: string; scope: AppDatabaseScope; error: AppDatabaseProvisionError }[] = [];
     for (const row of rows) {
       const run = () => this.#forced(row.projectId, row.scope);
-      const result = withMaintenance === undefined
-        ? await run()
-        : await withMaintenance(row.projectId, row.scope, run);
+      let result: AppDatabaseProvisionResult;
+      try {
+        result = withMaintenance === undefined
+          ? await run()
+          : await withMaintenance(row.projectId, row.scope, run);
+      } catch {
+        // One scope's startup cleanup/gate failure must not starve other durable intents in this pass.
+        result = { ok: false, error: { code: "provisioning_failed", reason: "finalize_failed" } };
+      }
       if (result.ok) ready.push({ projectId: row.projectId, scope: row.scope });
       else failed.push({ projectId: row.projectId, scope: row.scope, error: result.error });
     }

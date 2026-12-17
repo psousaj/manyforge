@@ -39,7 +39,7 @@ describe("migration 0018 and 0019", () => {
     const previewMigrationIndex = MIGRATIONS.findIndex((migration) => migration.id === "0017_preview_slugs_and_access_codes");
     expect(previewMigrationIndex).toBeGreaterThan(0);
     expect(MIGRATIONS[previewMigrationIndex - 1]?.id).toBe("0016_release_source");
-    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 11).map((migration) => migration.id)).toEqual([
+    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 12).map((migration) => migration.id)).toEqual([
       "0017_preview_slugs_and_access_codes",
       "0018_project_app_databases",
       "0019_app_database_quota_suspension",
@@ -49,15 +49,16 @@ describe("migration 0018 and 0019", () => {
       "0023_preview_slug_reservations_no_replace",
        "0024_app_database_suspension_lifecycle",
        "0025_preview_runtime_intents",
-       "0026_remove_managed_preview_retries",
-       "0027_credential_resume_and_preview_intent_recovery",
+        "0026_remove_managed_preview_retries",
+        "0027_credential_resume_and_preview_intent_recovery",
+        "0028_lost_preview_intent_recovery",
      ]);
   });
 
   test("0024 treats a legacy suspended row as unfinished and requiring credential convergence", () => {
     const sqlite = new Database(":memory:");
     try {
-      migrate(sqlite, MIGRATIONS.slice(0, -4));
+      migrate(sqlite, MIGRATIONS.slice(0, -6));
       const id = "prj_11111111-1111-4111-8111-111111111111";
       const name = "mfp_11111111111141118111111111111111";
       sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${id}', '2026-01-01T00:00:00.000Z')`);

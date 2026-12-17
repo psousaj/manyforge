@@ -540,6 +540,56 @@ describe("admission", () => {
     expect(h.supervisor.status().capacity).toEqual({ used: 2, max: 2, memoryMiB: 512, maxMemoryMiB: 512 });
   });
 
+  test("a retiring preview reserves capacity until destruction is confirmed, including after rejection", async () => {
+    h = await harness();
+    const firstProject = h.project();
+    const secondProject = h.project();
+    const thirdProject = h.project();
+    const firstDigest = await h.dynamicArtifact(firstProject, "first");
+    const secondDigest = await h.dynamicArtifact(secondProject, "second");
+    const thirdDigest = await h.dynamicArtifact(thirdProject, "third");
+    const first = await startPreview(h, firstProject, firstDigest);
+    await startPreview(h, secondProject, secondDigest);
+    const firstId = (first.outcome as { instanceId: string }).instanceId;
+    const sandbox = [...h.world.sandboxes.values()].find((item) => item.spec.owner.deploymentId === firstId);
+    if (sandbox === undefined) throw new Error("preview sandbox missing");
+
+    let signalEntered!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (signalEntered = resolve));
+    const blocked = new Promise<void>((resolve) => (release = resolve));
+    h.world.beforeDestroy = async (id) => {
+      if (id !== sandbox.id) return;
+      signalEntered();
+      await blocked;
+    };
+    const retiring = h.supervisor.previewDeleted(first.previewId);
+    await entered;
+
+    const unrelatedAdmission = startPreview(h, thirdProject, thirdDigest);
+    expect(h.supervisor.status().capacity.used).toBe(2);
+
+    h.world.failDestroy = true;
+    release();
+    await expect(retiring).rejects.toThrow();
+    expect((await unrelatedAdmission).outcome).toMatchObject({
+      ok: false,
+      reason: "runtime_capacity",
+      refusal: "instances",
+    });
+    expect(h.world.sandboxes.has(sandbox.id)).toBe(true);
+    expect((await startPreview(h, thirdProject, thirdDigest)).outcome).toMatchObject({
+      ok: false,
+      reason: "runtime_capacity",
+      refusal: "instances",
+    });
+    expect(h.supervisor.status().capacity.used).toBe(2);
+
+    h.world.failDestroy = false;
+    await h.supervisor.withCredentialMaintenance(firstProject, "preview", async () => undefined);
+    expect(h.world.sandboxes.has(sandbox.id)).toBe(false);
+  });
+
   test("the total memory limit counts guest memory (256 MiB each)", async () => {
     h = await harness({ config: { maxInstances: 4, maxMemoryMiB: 512 } });
     const project = h.project();

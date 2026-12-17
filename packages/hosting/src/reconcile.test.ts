@@ -35,6 +35,36 @@ describe("reconciliation after a restart", () => {
     await expect(supervisor.reconcile()).rejects.toThrow("could not be confirmed absent");
   });
 
+  test("a startup cleanup retry never destroys a guest started by the current controller", async () => {
+    h = await harness({ config: { maxInstances: 3 } });
+    const oldProject = h.project();
+    const oldDigest = await h.dynamicArtifact(oldProject, "captured-old-runtime");
+    await startPreview(h, oldProject, oldDigest);
+    await crash(true);
+    const supervisor = h.restart();
+    h.world.failDestroy = true;
+
+    await expect(supervisor.reconcile()).rejects.toThrow("could not be confirmed absent");
+
+    const currentProject = h.project();
+    const currentDigest = await h.dynamicArtifact(currentProject, "current-controller-runtime");
+    const currentPreview = await startPreview(h, currentProject, currentDigest);
+    await settle(h);
+    const currentRoute = supervisor.routeFor({ kind: "preview", previewId: currentPreview.previewId });
+    if (!currentRoute.ok) throw new Error("current-controller preview did not start");
+    const currentSandbox = [...h.world.sandboxes.values()].find(
+      (sandbox) => sandbox.spec.owner.deploymentId === currentRoute.instanceId,
+    );
+    if (currentSandbox === undefined) throw new Error("current-controller sandbox missing");
+
+    h.world.failDestroy = false;
+    supervisor.kick(oldProject);
+    await settle(h);
+
+    expect(h.world.sandboxes.has(currentSandbox.id)).toBe(true);
+    expect(supervisor.routeFor({ kind: "preview", previewId: currentPreview.previewId })).toMatchObject({ ok: true });
+  });
+
   test("waits for a pending managed credential intent before starting production", async () => {
     let ready = true;
     const managed = {

@@ -152,6 +152,8 @@ export type ReconcileContext = {
   readonly cgroupDirs: readonly string[];
   readonly socketDirs: readonly string[];
   readonly isOwnerLive: OwnerLiveness | undefined;
+  /** Process identities the pre-SDK reaper could not prove gone. */
+  readonly survivingProcessIds?: ReadonlySet<number>;
   readonly audit: (event: SandboxAuditEvent) => void;
 };
 
@@ -160,7 +162,8 @@ export type ReconcileContext = {
  * boxes without a trustworthy record are removed, records whose box is gone are dropped, destroys that were
  * interrupted are completed, sandboxes whose owner is no longer wanted are destroyed, and anything left
  * running is stopped (no sandbox may survive a controller restart in `running`). Cleanup failures are
- * reported, not fatal. Returns the surviving records.
+   * reported, not fatal. A destroying record with an observed process that survived the pre-SDK reaper remains durable.
+   * Returns the surviving records.
  */
 export async function reconcileState(
   context: ReconcileContext,
@@ -212,12 +215,15 @@ export async function reconcileState(
       continue;
     }
     if (record.lifecycle === "destroying") {
-      if (await removeBox(box)) {
+      if (await removeBox(box) && !record.observedProcesses?.some((identity) => context.survivingProcessIds?.has(identity.pid))) {
         removedGoneBoxes.push(record.id);
         audit({ action: "remove_gone_box", subject: record.id });
         store.remove(record.id);
         records.delete(record.id);
-      } else liveBoxIds.add(box.id);
+      } else {
+        fail(record.id);
+        liveBoxIds.add(box.id);
+      }
       continue;
     }
     if (record.boxId === undefined) {
@@ -257,6 +263,11 @@ export async function reconcileState(
   for (const record of [...records.values()]) {
     if (survivingIds.has(record.id)) continue;
     // No surviving box: creation never finished, the box is gone, or its removal failed (kept as a record).
+    if (record.lifecycle === "destroying" &&
+      record.observedProcesses?.some((identity) => context.survivingProcessIds?.has(identity.pid))) {
+      fail(record.id);
+      continue;
+    }
     if (failures.includes(record.boxId ?? "")) continue;
     store.remove(record.id);
     records.delete(record.id);

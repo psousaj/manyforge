@@ -2,8 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { removeEmptyBoxCgroups } from "./reconcile";
-import { SANDBOX_ID } from "./state";
+import { reconcileState, removeEmptyBoxCgroups } from "./reconcile";
+import { SANDBOX_ID, SandboxStateStore } from "./state";
 import { harness, spec, type Harness } from "./testing/harness";
 
 const harnesses: Harness[] = [];
@@ -90,6 +90,33 @@ describe("startup reconciliation", () => {
     expect(h.fake.boxes.size).toBe(0);
     expect(recordFiles(h)).toEqual([]);
     await expect(second.inspect(dying.id)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  test("startup keeps a destroying record when its SDK box is removed but an observed process survives", async () => {
+    const h = make();
+    const first = await h.open();
+    const created = await first.create(spec());
+    await first.close();
+    const recordPath = join(h.stateDir, "sandboxes", `${created.id}.json`);
+    const record = JSON.parse(readFileSync(recordPath, "utf8"));
+    record.lifecycle = "destroying";
+    record.observedProcesses = [{ pid: 4_000_011, startTicks: 23 }];
+    writeFileSync(recordPath, JSON.stringify(record));
+
+    const report = await reconcileState({
+      runtime: h.fake.runtime() as never,
+      store: new SandboxStateStore(h.stateDir),
+      cgroupDirs: [],
+      socketDirs: [],
+      isOwnerLive: undefined,
+      survivingProcessIds: new Set([4_000_011]),
+      audit: () => {},
+    });
+
+    expect(report.report.failures).toContain(created.id);
+    expect(report.records.get(created.id)?.observedProcesses).toEqual([{ pid: 4_000_011, startTicks: 23 }]);
+    expect(recordFiles(h)).toEqual([`${created.id}.json`]);
+    expect(h.fake.boxes.size).toBe(0);
   });
 
   test("destroys sandboxes whose owner the control plane no longer wants", async () => {

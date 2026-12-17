@@ -120,6 +120,8 @@ export type SupervisorDeps = {
   readonly clock: Clock;
   readonly probe: HealthProbe;
   readonly host: HostProbe;
+  /** Startup adapter reconciliation found survivors or an unconfirmed cleanup; credential writes must fail closed. */
+  readonly startupCleanupUnknown?: boolean;
   /** Public host names, used as the `Host` header of health requests. */
   readonly hosts?: {
     readonly site: (projectId: string) => string;
@@ -209,7 +211,10 @@ export function createSupervisor(deps: SupervisorDeps) {
     finalize: (() => void) | undefined;
   }>();
   const startupCleanupBlockedProjects = new Set<string>();
-  let startupCleanupUnknownBlocked = false;
+  const startupAdapterCleanupUnknown = deps.startupCleanupUnknown === true;
+  let startupCleanupUnknownBlocked = startupAdapterCleanupUnknown;
+  let startupCleanupCaptured = false;
+  const startupCleanupTargets = new Map<string, string | undefined>();
   /** project id -> the production instance that serves it, and the candidate marked pending during a rollout. */
   const routes = new Map<string, { readonly instanceId: string; readonly digest: string }>();
   const pendingRoutes = new Map<string, string>();
@@ -642,23 +647,33 @@ export function createSupervisor(deps: SupervisorDeps) {
   async function cleanupRuntimeLeftovers(projectIds: Iterable<string>): Promise<number | undefined> {
     const projects = new Set(projectIds);
     for (const projectId of projects) startupCleanupBlockedProjects.add(projectId);
-    let sandboxes;
-    try {
-      sandboxes = await runtime.list({ purpose: "runtime" });
-    } catch {
-      if (projects.size === 0) startupCleanupUnknownBlocked = true;
-      return undefined;
+    if (!startupCleanupCaptured) {
+      let sandboxes;
+      try {
+        // Capture exactly once, before this controller admits workloads. Retries must never infer that a newly
+        // created current-controller guest is a startup leftover from a later active-only list.
+        sandboxes = await runtime.list({ purpose: "runtime" });
+      } catch {
+        startupCleanupUnknownBlocked = true;
+        return undefined;
+      }
+      for (const sandbox of sandboxes) {
+        const projectId = sandbox.spec.owner.projectId;
+        startupCleanupTargets.set(sandbox.id, projectId);
+        if (projectId !== undefined) startupCleanupBlockedProjects.add(projectId);
+        else startupCleanupUnknownBlocked = true;
+      }
+      startupCleanupCaptured = true;
     }
     let destroyed = 0;
     const failedProjects = new Set<string>();
     const confirmedProjects = new Set<string>(projects);
     let failedAny = false;
-    for (const sandbox of sandboxes) {
-      const projectId = sandbox.spec.owner.projectId;
-      if (projectId !== undefined) startupCleanupBlockedProjects.add(projectId);
+    for (const [sandboxId, projectId] of startupCleanupTargets) {
       try {
-        await runtime.destroy(sandbox.id);
+        await runtime.destroy(sandboxId as SandboxId);
         destroyed += 1;
+        startupCleanupTargets.delete(sandboxId);
         if (projectId !== undefined) confirmedProjects.add(projectId);
       } catch {
         failedAny = true;
@@ -670,7 +685,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       }
     }
     for (const projectId of confirmedProjects) if (!failedProjects.has(projectId)) startupCleanupBlockedProjects.delete(projectId);
-    if (!failedAny) startupCleanupUnknownBlocked = false;
+    if (!failedAny && !startupAdapterCleanupUnknown && startupCleanupTargets.size === 0) startupCleanupUnknownBlocked = false;
     return failedAny ? undefined : destroyed;
   }
 
@@ -1123,7 +1138,6 @@ export function createSupervisor(deps: SupervisorDeps) {
     if (isClosed(live)) return;
     live.state = "closed";
     clearTimers(live);
-    lives.delete(live.id);
     if (pendingRoutes.get(live.projectId) === live.id) pendingRoutes.delete(live.projectId);
     if (productionStarting.get(live.projectId) === live.id) productionStarting.delete(live.projectId);
     if (routes.get(live.projectId)?.instanceId === live.id) routes.delete(live.projectId);
@@ -1135,6 +1149,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     flushRing(live);
     if (how.note !== undefined) system(live, how.note);
       const finalize = (): void => {
+        lives.delete(live.id);
         retired.retire(
           live.previewHash === undefined || live.previewGenerationId === undefined
             ? `production:${live.projectId}`
@@ -1650,9 +1665,15 @@ export function createSupervisor(deps: SupervisorDeps) {
     if (candidate !== undefined) scheduleRecycle(candidate);
 
     // 6. Drain and destroy the old instance. The pointer has moved, so nothing after this can fail the rollout.
+    let cleanupPending = false;
     try {
       if (old !== undefined && old !== candidate) await drainAndDestroy(old);
       deps.rollouts.event(rolloutId, "drained");
+    } catch {
+      // The pointer and route already moved atomically. Retire keeps the old guest in the pending-destruction registry,
+      // so the pump can retry it; cleanup failure cannot turn an already-committed publish into an API failure.
+      cleanupPending = true;
+      emit({ event: "cleanup_pending", ...(old !== undefined ? { instanceId: old.id } : {}), projectId });
     } finally {
       try {
         deps.rollouts.complete(rolloutId);
@@ -1660,7 +1681,13 @@ export function createSupervisor(deps: SupervisorDeps) {
         emit({ event: "rollout_write_failed", projectId });
       }
     }
-    return { ok: true, changed: moved.changed, release: deps.releases.current(projectId), rolloutId };
+    return {
+      ok: true,
+      changed: moved.changed,
+      release: deps.releases.current(projectId),
+      rolloutId,
+      ...(cleanupPending ? { cleanupPending: true as const } : {}),
+    };
   }
 
   function liveProduction(projectId: string): Live | undefined {
@@ -1894,10 +1921,12 @@ export function createSupervisor(deps: SupervisorDeps) {
     projectId: string,
     scope: "production" | "preview",
     operation: () => Promise<T>,
+    shouldMaintain?: () => boolean | Promise<boolean>,
   ): Promise<T> {
     return withProject(projectId, "high", async (ctx) => {
       assertProject(ctx, projectId);
       assertOpen();
+      if (shouldMaintain !== undefined && !await shouldMaintain()) return operation();
       const key = `${projectId}/${scope}`;
       credentialMaintenance.add(key);
       let completed = false;

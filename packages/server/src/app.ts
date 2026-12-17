@@ -581,7 +581,11 @@ export function createManagementApp(deps: ManagementDeps) {
         };
         return deps.hosting === undefined
           ? ensure()
-          : deps.hosting.supervisor.withCredentialMaintenance(projectId, scope, ensure);
+          : deps.hosting.supervisor.withCredentialMaintenance(projectId, scope, ensure, () => {
+              const current = admin.store.get(projectId, scope);
+              return current !== undefined && current.deletedAt === null &&
+                !(current.state === "ready" && !current.quotaSuspended);
+            });
       };
       const production = await ensureScope("production");
       const preview = await ensureScope("preview");
@@ -960,6 +964,7 @@ export function createManagementApp(deps: ManagementDeps) {
       at: iso(release.at),
       siteUrl: siteUrl(release.projectId),
       rolloutId: outcome.rolloutId ?? null,
+      ...(outcome.cleanupPending === true ? { cleanupPending: true } : {}),
     });
   }
 
@@ -1712,18 +1717,14 @@ export function createManagementApp(deps: ManagementDeps) {
           // indeterminate credential. The API can answer, but maintenance remains held until PG settles.
           return bounded === TIMED_OUT ? await operation : bounded;
         };
-        const observed = admin.store.get(params.id, scope);
-        const knownRefusal = observed === undefined || observed.deletedAt !== null
-          ? ({ ok: false, error: { code: "project_not_found" } } as const)
-          : observed.quotaSuspended || observed.state === "suspended"
-            ? ({ ok: false, error: { code: "suspended" } } as const)
-            : undefined;
-        if (knownRefusal !== undefined) {
-          throw appDatabaseProvisionError(knownRefusal.error);
-        }
+        const shouldMaintain = (): boolean => {
+          const current = admin.store.get(params.id, scope);
+          return current !== undefined && current.deletedAt === null &&
+            !current.quotaSuspended && current.state !== "suspended";
+        };
         const maintenance = deps.hosting === undefined
           ? runRotation()
-          : deps.hosting.supervisor.withCredentialMaintenance(params.id, scope, runRotation);
+          : deps.hosting.supervisor.withCredentialMaintenance(params.id, scope, runRotation, shouldMaintain);
         void maintenance.catch(rejectResult);
         let completed: AppDatabaseProvisionResult | typeof TIMED_OUT;
         try {

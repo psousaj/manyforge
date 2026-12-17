@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SandboxError, type SandboxCreateSpec } from "@manyforge/sandbox";
 import { allowlistContains } from "./network";
@@ -350,6 +350,41 @@ describe("lifecycle", () => {
     expect(restarted.reconciliation.removedGoneBoxes).toEqual([created.id]);
     expect(h.fake.boxes.size).toBe(0);
   });
+
+  test("a successful remove cannot forget a process identity that survives into a retry", async () => {
+    const h = make();
+    const procRoot = join(h.root, "proc");
+    mkdirSync(procRoot);
+    mkdirSync(join(procRoot, String(process.pid)));
+    writeFileSync(join(procRoot, String(process.pid), "stat"), readFileSync(`/proc/${process.pid}/stat`));
+    const runtime = await h.open({ procRoot });
+    const created = await runtime.create(spec());
+    await runtime.start(created.id);
+    const pid = 4_000_001;
+    mkdirSync(join(procRoot, String(pid)));
+    const fields = Array.from({ length: 20 }, () => "0");
+    fields[0] = "S";
+    fields[1] = "1";
+    fields[11] = "0";
+    fields[12] = "0";
+    fields[19] = "123";
+    writeFileSync(join(procRoot, String(pid), "stat"), `${pid} (boxlite-shim) ${fields.join(" ")}\n`);
+    const box = h.fake.boxes.values().next().value;
+    if (box === undefined) throw new Error("fake BoxLite box missing");
+    box.pid = pid;
+
+    await rejectsWith(runtime.destroy(created.id), "unavailable_runtime");
+    expect(h.fake.boxes.size).toBe(0);
+    const destroying = JSON.parse(readFileSync(join(h.stateDir, "sandboxes", `${created.id}.json`), "utf8"));
+    expect(destroying.observedProcesses).toEqual([{ pid, startTicks: 123 }]);
+
+    await rejectsWith(runtime.destroy(created.id), "unavailable_runtime");
+    expect(existsSync(join(h.stateDir, "sandboxes", `${created.id}.json`))).toBe(true);
+
+    rmSync(join(procRoot, String(pid)), { recursive: true, force: true });
+    await runtime.destroy(created.id);
+    expect(existsSync(join(h.stateDir, "sandboxes", `${created.id}.json`))).toBe(false);
+  }, 30_000);
 
   test("operations on the same sandbox are serialised", async () => {
     const h = make();

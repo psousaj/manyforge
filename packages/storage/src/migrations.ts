@@ -1987,6 +1987,36 @@ WHERE i.kind = 'preview'
   );
 `,
   },
+  {
+    id: "0028_lost_preview_intent_recovery",
+    // A 0026 controller can mark its last ready guest lost after 0027 has already migrated the database.
+    sql: `
+INSERT OR IGNORE INTO preview_runtime_intents
+  (preview_generation_id, preview_id_hash, project_id, digest, instance_deadline, created_at, updated_at)
+SELECT i.preview_generation_id, i.preview_id_hash, i.project_id, i.digest,
+       min(i.expires_at, p.expires_at), i.created_at, i.updated_at
+FROM runtime_instances i
+JOIN previews p ON p.id = i.preview_generation_id
+  AND p.id_hash = i.preview_id_hash
+  AND p.project_id = i.project_id
+  AND p.digest = i.digest
+WHERE i.kind = 'preview'
+  AND i.status = 'lost'
+  AND i.was_ready = 1
+  AND i.expires_at > CAST(unixepoch('subsec') * 1000 AS INTEGER)
+  AND p.expires_at > CAST(unixepoch('subsec') * 1000 AS INTEGER)
+  AND p.deleted_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM preview_runtime_intents intent
+    WHERE intent.preview_generation_id = i.preview_generation_id
+  )
+  AND i.id = (
+    SELECT latest.id FROM runtime_instances latest
+    WHERE latest.kind = 'preview' AND latest.preview_generation_id = i.preview_generation_id
+    ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+  );
+`,
+  },
 ];
 
 export class MigrationError extends Error {

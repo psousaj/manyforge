@@ -113,6 +113,8 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
 
   const hooks = createRuntimeHooks();
   const adapter = await openAdapter(input, hooks);
+  const startupCleanupUnknown =
+    adapter.reconciliation.survivingProcesses.length > 0 || adapter.reconciliation.failures.length > 0;
   const layout: HostLayout = config.hostLayout ?? "nested";
   const rollouts = new RolloutStore(storage.db);
   const projectRuntime = new ProjectRuntimeStore(storage.db);
@@ -132,6 +134,7 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       previewIntents: new PreviewIntentStore(storage.db),
       env: new ProjectEnvStore(storage.db, input.envBox),
       ...(input.managed !== undefined ? { managed: input.managed } : {}),
+      ...(startupCleanupUnknown ? { startupCleanupUnknown: true } : {}),
       projectRuntime,
       config: runtime.hosting,
       clock: systemClock,

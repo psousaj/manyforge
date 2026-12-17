@@ -102,6 +102,31 @@ describe("what needs no PostgreSQL", () => {
     expect(report.failed).toHaveLength(1);
   });
 
+  test("startup reconcile continues other scopes when one scope's maintenance gate rejects", async () => {
+    const id = project();
+    for (const scope of ["production", "preview"] as const) {
+      const names = deriveAppDatabaseNames(id, scope);
+      store.ensureIntent(id, scope, () => ({
+        dbName: names.database,
+        roleName: names.role,
+        passwordEnc: crypto.seal("p".repeat(43), { projectId: id, scope }),
+        keyVersion: crypto.keyVersion,
+        quotaBytes: 1024 ** 3,
+      }));
+    }
+    const entered: string[] = [];
+    const report = await make().reconcile(async (_projectId, scope, operation) => {
+      entered.push(scope);
+      if (scope === "production") throw new Error("startup cleanup pending");
+      return operation();
+    });
+
+    expect(entered).toHaveLength(2);
+    expect(new Set(entered)).toEqual(new Set(["production", "preview"]));
+    expect(report.attempted).toBe(2);
+    expect(new Set(report.failed.map((entry) => entry.scope))).toEqual(new Set(["production", "preview"]));
+  });
+
   test("rotating a database that does not exist is project_not_found", async () => {
     expect(await make().rotate(project(), "production")).toEqual({ ok: false, error: { code: "project_not_found" } });
   });

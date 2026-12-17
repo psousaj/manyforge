@@ -673,6 +673,9 @@ type AppDatabaseRuntime = {
   ) => Promise<ManagedReadinessOutcome>;
   readonly startQuotaWatcher: () => void;
   readonly setCapacityWatch: (watch: CapacityWatch) => void;
+  readonly setCredentialMaintenance: (
+    withMaintenance: <T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>,
+  ) => void;
   readonly close: () => Promise<void>;
 };
 
@@ -789,6 +792,7 @@ function startAppDatabase(
     setCapacityWatch: (watch) => {
       capacityWatch = watch;
     },
+    setCredentialMaintenance: (withMaintenance) => quotaWatcher.setCredentialMaintenance(withMaintenance),
     close: async () => {
       await quotaWatcher.close();
       await provisioner.close();
@@ -858,6 +862,9 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
         envBox,
         ...(appDatabaseRuntime !== undefined ? { managed: appDatabaseRuntime.managed } : {}),
       });
+      appDatabaseRuntime?.setCredentialMaintenance(
+        hostingRuntime.supervisor.withCredentialMaintenance.bind(hostingRuntime.supervisor),
+      );
     }
     if (config.auth !== undefined && config.dataEnabled === true && authRuntime !== undefined) {
       dataRuntime = startData(config.auth, storage, authRuntime.capacity);

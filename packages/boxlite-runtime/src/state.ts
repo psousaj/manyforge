@@ -19,6 +19,8 @@ export type SandboxRecord = {
   readonly spec: SandboxCreateSpec;
   state: SandboxState;
   lifecycle: SandboxLifecycle;
+  /** Process identities observed before a destroy, retained until the adapter verifies every identity is gone. */
+  observedProcesses?: Array<{ readonly pid: number; readonly startTicks: number }>;
   readonly createdAt: number;
   readonly deadlineAt: number;
 };
@@ -39,6 +41,12 @@ function isRecord(value: unknown): value is SandboxRecord {
     (record.boxId === undefined || typeof record.boxId === "string") &&
     (record.state === "created" || record.state === "running" || record.state === "stopped") &&
     (record.lifecycle === "active" || record.lifecycle === "destroying") &&
+    (record.observedProcesses === undefined ||
+      (Array.isArray(record.observedProcesses) && record.observedProcesses.every((identity) =>
+        typeof identity === "object" && identity !== null &&
+        Number.isSafeInteger(identity.pid) && identity.pid > 0 &&
+        Number.isSafeInteger(identity.startTicks) && identity.startTicks >= 0,
+      ))) &&
     typeof record.createdAt === "number" &&
     typeof record.deadlineAt === "number" &&
     typeof record.spec === "object" &&

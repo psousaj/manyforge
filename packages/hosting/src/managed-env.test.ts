@@ -208,6 +208,32 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     expect(entered.route).toMatchObject({ ok: false });
   });
 
+  test("an actor-serialized no-op decision does not drain a live workload", async () => {
+    const managed = new FakeManagedEnv();
+    h = await harness({ managed });
+    const projectId = h.project();
+    managed.set(projectId, "production", managedValue(1));
+    const digest = await h.dynamicArtifact(projectId, "maintenance-noop", { env: { required: ["DATABASE_URL"] } });
+    h.approve(projectId, digest);
+    expect(await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }))).toMatchObject({ ok: true });
+    const initialRoute = h.supervisor.routeFor({ kind: "site", projectId });
+    if (!initialRoute.ok) throw new Error("production route missing before no-op maintenance");
+    const originalInstance = initialRoute.instanceId;
+    const withPreflight = h.supervisor.withCredentialMaintenance as unknown as (
+      id: string,
+      scope: "production",
+      operation: () => Promise<string>,
+      shouldMaintain: () => Promise<boolean>,
+    ) => Promise<string>;
+
+    const result = await withPreflight(projectId, "production", async () => "already-ready", async () => false);
+
+    expect(result).toBe("already-ready");
+    expect(h.world.sandboxes.size).toBe(1);
+    const finalRoute = h.supervisor.routeFor({ kind: "site", projectId });
+    expect(finalRoute.ok && finalRoute.instanceId).toBe(originalInstance);
+  });
+
   test("credential maintenance refuses its mutation when sandbox destruction is unconfirmed", async () => {
     const managed = new FakeManagedEnv();
     h = await harness({ managed });
@@ -230,6 +256,15 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     h.supervisor.kick(projectId);
     await settle(h);
     expect(h.instances.get(oldInstanceId)?.status).toBe("destroyed");
+  });
+
+  test("startup adapter survivors keep credential writers blocked even when active listing is empty", async () => {
+    h = await harness({ startupCleanupUnknown: true });
+    const projectId = h.project();
+    await h.supervisor.reconcile();
+
+    await expect(h.supervisor.withCredentialMaintenance(projectId, "production", async () => "wrote"))
+      .rejects.toThrow(/startup sandbox cleanup is unconfirmed/);
   });
 
   test("credential maintenance joins an expiry/delete destruction already in flight", async () => {
@@ -870,6 +905,32 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
     expect(createAttempts).toBe(2);
     expect(h.supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: digest });
     expect(h.supervisor.status().instances).toMatchObject([{ managedVersion: 2, status: "ready" }]);
+  });
+
+  test("a parked failed production release does not defer another project's preview", async () => {
+    const managed = new FakeManagedEnv();
+    h = await harness({ managed, config: { maxInstances: 2 } });
+    const productionProject = h.project();
+    managed.set(productionProject, "production", managedValue(1));
+    const badProduction = await h.dynamicArtifact(productionProject, "parked-production", {
+      env: { required: ["DATABASE_URL"] },
+    });
+    h.approve(productionProject, badProduction);
+    h.world.failCreate = "unavailable_runtime";
+    h.supervisor.kick(productionProject);
+    await h.clock.until(h.supervisor.idle());
+
+    h.world.failCreate = undefined;
+    const previewProject = h.project();
+    const previewDigest = await h.dynamicArtifact(previewProject, "unrelated-preview");
+    const preview = await startPreview(h, previewProject, previewDigest);
+    await settle(h);
+
+    expect(preview.outcome).toMatchObject({ ok: true });
+    expect(h.supervisor.status().instances.some(
+      (instance) => instance.projectId === previewProject && instance.kind === "preview" && instance.status === "ready",
+    )).toBe(true);
+    expect(h.supervisor.status().capacity.used).toBe(1);
   });
 
   test("preview restart reports convergence only after the replacement is ready", async () => {

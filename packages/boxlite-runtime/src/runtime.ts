@@ -353,6 +353,7 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
         cgroupDirs: options.cgroupDirs ?? discoverBoxliteCgroupDirs({ procRoot }),
         socketDirs: options.socketDirs ?? [`/tmp/bl-${uid}`],
         isOwnerLive: options.isOwnerLive,
+        survivingProcessIds: new Set(reaped.survivors),
         audit,
       });
       const hostAddresses = [...discoverHostAddresses(), ...(options.extraExcludedAddresses ?? [])];
@@ -1181,15 +1182,20 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     this.clearLifetime(record.id);
     await this.killServers(record.id);
     const procRoot = this.options.procRoot ?? DEFAULT_PROC_ROOT;
-    let identities: ProcessIdentity[] = [];
+    const identities = new Map((record.observedProcesses ?? []).map((identity) => [
+      `${identity.pid}:${identity.startTicks}`,
+      identity,
+    ]));
     try {
       const info = await this.runtime.getInfo(record.id);
       if (info?.state.pid !== undefined) {
-        identities = processTree(info.state.pid, procRoot).map((snapshot) => ({
-          pid: snapshot.pid,
-          startTicks: snapshot.startTicks,
-        }));
+        for (const snapshot of processTree(info.state.pid, procRoot)) {
+          const identity = { pid: snapshot.pid, startTicks: snapshot.startTicks };
+          identities.set(`${identity.pid}:${identity.startTicks}`, identity);
+        }
       }
+      record.observedProcesses = [...identities.values()];
+      this.store.save(record);
       if (info?.state.running) {
         const box = await this.boxHandle(record.id);
         await box?.stop().catch(() => undefined);
@@ -1202,7 +1208,7 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     } catch (error) {
       throw this.map(error);
     }
-    let survivors = await waitForExit(identities, STOP_VERIFY_MS, procRoot);
+    let survivors = await waitForExit([...identities.values()], STOP_VERIFY_MS, procRoot);
     if (survivors.length > 0) survivors = await terminateProcesses(survivors, { graceMs: 0, root: procRoot });
     if (survivors.length > 0) throw new SandboxError({ code: "unavailable_runtime" });
     if ((await this.runtime.getInfo(record.id).catch(() => undefined)) !== null) {

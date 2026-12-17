@@ -144,17 +144,8 @@ export class AppDatabaseQuotaWatcher {
   }
 
   async applyQuotaWithOutcome(projectId: string, scope: AppDatabaseScope): Promise<AppDatabaseQuotaApplyOutcome> {
-    const observed = this.#store.get(projectId, scope);
-    if ((observed?.quotaSuspended === true || observed?.state === "suspended") &&
-      this.#withCredentialMaintenance !== undefined) {
-      return this.#withCredentialMaintenance(projectId, scope, () => this.#applyQuotaWithOutcomeLocked(projectId, scope));
-    }
-    return this.#applyQuotaWithOutcomeLocked(projectId, scope);
-  }
-
-  async #applyQuotaWithOutcomeLocked(projectId: string, scope: AppDatabaseScope): Promise<AppDatabaseQuotaApplyOutcome> {
     return this.#serialize(async () => {
-      const began = await this.#withScopeLock(projectId, scope, async (client) => {
+      const classification = await this.#withScopeLock(projectId, scope, async (client) => {
         const row = this.#store.get(projectId, scope);
         if (row === undefined || row.deletedAt !== null) return { row: undefined, resume: false };
         const sizeBytes = await this.#size(client, row.dbName);
@@ -171,10 +162,46 @@ export class AppDatabaseQuotaWatcher {
           return { row: latest, resume: false };
         }
         await this.#verifyProvenance(client, latest);
-        if (!this.#store.beginResume(projectId, scope)) return { row: this.#store.get(projectId, scope), resume: false };
-        return { row: this.#store.get(projectId, scope), resume: true };
+        return { row: latest, resume: true };
       });
-      if (!began.resume) return { row: began.row, resumeAttempted: false, resumeSucceeded: undefined };
+      if (!classification.resume) {
+        return { row: classification.row, resumeAttempted: false, resumeSucceeded: undefined };
+      }
+
+      // Never carry the PostgreSQL scope lock into actor acquisition. The locked observation above decides whether this
+      // is a no-op/suspension or a candidate resume; the candidate is re-read after the actor gate is acquired.
+      const resume = async (): Promise<AppDatabaseQuotaApplyOutcome> => {
+        const began = await this.#withScopeLock(projectId, scope, async (client) => {
+          const row = this.#store.get(projectId, scope);
+          if (row === undefined || row.deletedAt !== null) return { row: undefined, resume: false };
+          const sizeBytes = await this.#size(client, row.dbName);
+          this.#store.recordSize(projectId, scope, sizeBytes);
+          const latest = this.#store.get(projectId, scope);
+          if (latest === undefined) return { row: latest, resume: false };
+          if (sizeBytes >= latest.quotaBytes) {
+            await this.#verifyProvenance(client, latest);
+            await this.#suspend(client, latest);
+            return { row: this.#store.get(projectId, scope), resume: false };
+          }
+          if ((!latest.quotaSuspended && latest.state !== "suspended") || this.#onResumeProvisioning === undefined) {
+            return { row: latest, resume: false };
+          }
+          await this.#verifyProvenance(client, latest);
+          if (!this.#store.beginResume(projectId, scope)) {
+            return { row: this.#store.get(projectId, scope), resume: false };
+          }
+          return { row: this.#store.get(projectId, scope), resume: true };
+        });
+        if (!began.resume) return { row: began.row, resumeAttempted: false, resumeSucceeded: undefined };
+        return this.#finishResume(projectId, scope);
+      };
+      return this.#withCredentialMaintenance === undefined
+        ? resume()
+        : this.#withCredentialMaintenance(projectId, scope, resume);
+    });
+  }
+
+  async #finishResume(projectId: string, scope: AppDatabaseScope): Promise<AppDatabaseQuotaApplyOutcome> {
       let resumeSucceeded = false;
       try {
         const ready = await this.#onResumeProvisioning?.(projectId, scope);
@@ -185,7 +212,6 @@ export class AppDatabaseQuotaWatcher {
         throw error;
       }
       return { row: this.#store.get(projectId, scope), resumeAttempted: true, resumeSucceeded };
-    });
   }
 
   async #restoreSuspension(projectId: string, scope: AppDatabaseScope): Promise<void> {

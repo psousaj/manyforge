@@ -344,4 +344,86 @@ describe("app database quota watcher", () => {
     });
     await f.watcher.close();
   });
+
+  test("a ready observation that becomes suspended under the scope lock acquires maintenance before resume", async () => {
+    let current = { ...row(DEFAULT_DATABASE_QUOTA_BYTES, 1, "ready"), suspendedState: "ready" as const };
+    const events: string[] = [];
+    let lockHeld = false;
+    let initialRead = true;
+    const store = {
+      listAll: () => [current],
+      get: () => {
+        const observed = current;
+        if (initialRead) {
+          initialRead = false;
+          current = { ...current, state: "suspended", quotaSuspended: true };
+        }
+        return observed;
+      },
+      recordSize: (_id: string, _scope: string, sizeBytes: number) => {
+        current = { ...current, sizeBytes };
+        return true;
+      },
+      suspend: () => {
+        current = { ...current, state: "suspended", quotaSuspended: true };
+        return true;
+      },
+      beginResume: () => {
+        events.push(`beginResume:lock=${lockHeld}`);
+        current = { ...current, state: "provisioning", quotaSuspended: false };
+        return true;
+      },
+      setQuota: () => current,
+      totals: () => ({ count: 1, quotaBytes: current.quotaBytes, sizeBytes: 1 }),
+    };
+    const client = {
+      query: async (sql: string) => {
+        if (sql.includes("shobj_description")) return {
+          rows: [{ marker: `manyforge-appdb:v1:${current.projectId}:${current.scope}:${current.roleName}`, owner: current.roleName }],
+        };
+        if (sql.includes("pg_database_size")) return { rows: [{ size_bytes: "1" }] };
+        if (sql.includes("rolcanlogin")) return { rows: [{ rolcanlogin: false }] };
+        if (sql.includes("count(*)::text")) return { rows: [{ count: "0" }] };
+        return { rows: [] };
+      },
+    };
+    const watcher = new AppDatabaseQuotaWatcher({
+      store: store as never,
+      pool: { query: async () => { throw new Error("queries require the scope lock"); } } as never,
+      withScopeLock: async (_id, _scope, work) => {
+        events.push("lock:enter");
+        lockHeld = true;
+        try {
+          return await work(client as never);
+        } finally {
+          lockHeld = false;
+          events.push("lock:leave");
+        }
+      },
+      withCredentialMaintenance: async (_id, _scope, operation) => {
+        events.push(`maintenance:lock=${lockHeld}`);
+        expect(lockHeld).toBe(false);
+        return operation();
+      },
+      onResumeProvisioning: async () => {
+        events.push(`provision:lock=${lockHeld}`);
+        current = { ...current, state: "ready" };
+        return true;
+      },
+    });
+
+    const result = await watcher.applyQuotaWithOutcome(projectId, "production");
+
+    expect(events).toEqual([
+      "lock:enter",
+      "lock:leave",
+      "maintenance:lock=false",
+      "lock:enter",
+      "beginResume:lock=true",
+      "lock:leave",
+      "provision:lock=false",
+    ]);
+    expect(result).toMatchObject({ resumeAttempted: true, resumeSucceeded: true, row: { state: "ready" } });
+    await watcher.close();
+  });
 });
