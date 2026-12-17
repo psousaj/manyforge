@@ -183,4 +183,12 @@ export type ReconcileReport = {
 /** Outcome of the platform database-capacity/readiness gate supplied by server startup. */
 export type ManagedReadinessOutcome = "ready" | "unavailable" | "cancelled";
 
-export type HostingEvent = { readonly event: string; readonly instanceId?: string; readonly projectId?: string; readonly detail?: string | number };
+export type RolloutTerminalOutcome = "completed" | "failed" | "abandoned";
+export type HostingEvent = {
+  readonly event: string;
+  readonly instanceId?: string;
+  readonly projectId?: string;
+  readonly detail?: string | number;
+  readonly rolloutId?: string;
+  readonly outcome?: RolloutTerminalOutcome;
+};

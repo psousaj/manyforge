@@ -66,6 +66,7 @@ export type {
   ReconcileReport,
   RolloutFailure,
   RolloutOutcome,
+  RolloutTerminalOutcome,
   RouteResult,
   RouteTarget,
   RouteUnavailable,

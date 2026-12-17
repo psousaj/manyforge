@@ -65,6 +65,7 @@ import type {
   PreviewStartOutcome,
   ReconcileReport,
   RolloutOutcome,
+  RolloutTerminalOutcome,
   RouteResult,
   RouteTarget,
   RouteUnavailable,
@@ -1666,9 +1667,18 @@ export function createSupervisor(deps: SupervisorDeps) {
       if (error instanceof RolloutConflictError) return { ok: false, reason: "rollout_in_progress" };
       throw error;
     }
+    let terminalEventEmitted = false;
+    const emitRolloutFinished = (outcome: RolloutTerminalOutcome): void => {
+      if (terminalEventEmitted) return;
+      terminalEventEmitted = true;
+      emit({ event: "rollout_finished", projectId, rolloutId, outcome });
+    };
     let candidate: Live | undefined;
     let candidateRecord: InstanceRecord | undefined;
-    const abandon = async (reason: "health_gate_failed" | "provision_failed" | "closed"): Promise<RolloutOutcome> => {
+    const abandon = async (
+      reason: "health_gate_failed" | "provision_failed" | "closed",
+      outcome: RolloutTerminalOutcome = reason === "closed" ? "abandoned" : "failed",
+    ): Promise<RolloutOutcome> => {
       if (candidate !== undefined) {
         await persistLogs(candidate);
         await retire(candidate, { status: "failed", event: "failed", reason });
@@ -1682,6 +1692,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       }
       try {
         deps.rollouts.fail(rolloutId, reason);
+        emitRolloutFinished(outcome);
       } catch {
         emit({ event: "rollout_write_failed", projectId });
       }
@@ -1711,7 +1722,10 @@ export function createSupervisor(deps: SupervisorDeps) {
         system(candidate, `candidate for ${kind}`);
         const outcome = await provisionLive(ctx, candidate);
         if (closed) return abandon("closed");
-        if (outcome !== "ready") return abandon(outcome === "health_gate_failed" ? outcome : "provision_failed");
+        if (outcome !== "ready") {
+          if (outcome === "runtime_capacity") return abandon("provision_failed", "abandoned");
+          return abandon(outcome === "health_gate_failed" ? outcome : "provision_failed");
+        }
       }
 
       // 3. Route pending, 4. one transaction moves the pointer, 5. promote synchronously.
@@ -1738,6 +1752,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     }
     if (!moved.switched) {
       pendingRoutes.delete(projectId);
+      emitRolloutFinished("failed");
       if (candidate !== undefined) await retire(candidate, { status: "destroyed", event: "destroyed", note: "the release move was refused; the candidate is discarded" });
       return { ok: false, reason: "release", error: moved.error };
     }
@@ -1760,7 +1775,8 @@ export function createSupervisor(deps: SupervisorDeps) {
       emit({ event: "cleanup_pending", ...(old !== undefined ? { instanceId: old.id } : {}), projectId });
     } finally {
       try {
-        deps.rollouts.complete(rolloutId);
+        const completed = deps.rollouts.complete(rolloutId);
+        if (completed.status === "completed") emitRolloutFinished("completed");
       } catch {
         emit({ event: "rollout_write_failed", projectId });
       }
@@ -2298,6 +2314,8 @@ export function createSupervisor(deps: SupervisorDeps) {
     reconciling = true;
     const lost = deps.instances.markUnfinishedLost();
     const { completed, interrupted } = deps.rollouts.reconcileAfterCrash();
+    for (const rollout of completed) emit({ event: "rollout_finished", projectId: rollout.projectId, rolloutId: rollout.id, outcome: "completed" });
+    for (const rollout of interrupted) emit({ event: "rollout_finished", projectId: rollout.projectId, rolloutId: rollout.id, outcome: "failed" });
     const projectIds = new Set(deps.releases.projectsWithRelease());
     for (const intent of deps.previewIntents.previewIntents()) projectIds.add(intent.projectId);
     for (const row of lost) projectIds.add(row.projectId);

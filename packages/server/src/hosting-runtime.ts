@@ -81,6 +81,56 @@ const LOCK_HELD =
   "the runtime lock is held by another process: BoxLite's home (and the sandbox state) belongs to one manyforge at a time " +
   "(a second container on the same data volume, for example during a rolling update?); stop the other one first";
 
+type SupervisorLogEvent = {
+  readonly event: string;
+  readonly instanceId?: string;
+  readonly projectId?: string;
+  readonly rolloutId?: string;
+  readonly outcome?: string;
+};
+
+const SAFE_LOG_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SAFE_INSTANCE_ID = /^rin_[A-Za-z0-9_-]{1,36}$/;
+const SAFE_ROLLOUT_ID = /^rol_[A-Za-z0-9_-]{1,36}$/;
+
+/** Formats only fixed event codes, validated identifiers and the database-backed instance kind. */
+export function supervisorEventLogLine(
+  event: SupervisorLogEvent,
+  instanceKind?: "production" | "preview",
+): string | undefined {
+  if (event.event === "ready") {
+    if (
+      event.instanceId === undefined ||
+      !SAFE_INSTANCE_ID.test(event.instanceId) ||
+      event.projectId === undefined ||
+      !SAFE_LOG_ID.test(event.projectId) ||
+      (instanceKind !== "production" && instanceKind !== "preview")
+    ) {
+      return undefined;
+    }
+    return `manyforge-runtime: instance ready ${event.instanceId} project=${event.projectId} kind=${instanceKind}`;
+  }
+
+  if (event.event === "rollout_finished") {
+    if (
+      event.rolloutId === undefined ||
+      !SAFE_ROLLOUT_ID.test(event.rolloutId) ||
+      event.projectId === undefined ||
+      !SAFE_LOG_ID.test(event.projectId) ||
+      (event.outcome !== "completed" && event.outcome !== "failed" && event.outcome !== "abandoned")
+    ) {
+      return undefined;
+    }
+    return `manyforge-runtime: rollout ${event.rolloutId} project=${event.projectId} ${event.outcome}`;
+  }
+
+  if ((event.event.endsWith("_failed") || event.event === "failed") && /^[a-z][a-z0-9_]{0,63}$/.test(event.event)) {
+    const project = event.projectId !== undefined && SAFE_LOG_ID.test(event.projectId) ? ` project=${event.projectId}` : "";
+    return `manyforge-runtime: ${event.event}${project}`;
+  }
+  return undefined;
+}
+
 /** Opens the adapter. A held lock is a PreflightError; everything else is thrown as the adapter reported it. */
 export async function openAdapter(
   input: Pick<HostingRuntimeInput, "runtime" | "log">,
@@ -154,8 +204,16 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
         preview: (previewId) => previewHostname(previewId, config.previewBaseDomain, layout),
       },
       onEvent: (event) => {
-        // Fixed codes and ids only; tenant text never reaches an event.
-        if (event.event.endsWith("_failed") || event.event === "failed") log(`manyforge-runtime: ${event.event}${event.projectId !== undefined ? ` project=${event.projectId}` : ""}`);
+        let instanceKind: "production" | "preview" | undefined;
+        if (event.event === "ready" && event.instanceId !== undefined) {
+          try {
+            instanceKind = instances.get(event.instanceId)?.kind;
+          } catch {
+            // A diagnostic read must not interfere with runtime readiness.
+          }
+        }
+        const line = supervisorEventLogLine(event, instanceKind);
+        if (line !== undefined) log(line);
       },
     });
   } catch (error) {

@@ -39,6 +39,7 @@ import {
 } from "@manyforge/gateway";
 import {
   ArtifactRuntimeStore,
+  type AppDatabaseRow,
   DeploymentStore,
   DomainStore,
   ENV_HKDF_INFO,
@@ -720,6 +721,7 @@ export function startAppDatabase(
 ): AppDatabaseRuntime {
   const crypto = createAppDatabaseCrypto({ masterKey: secretsKey.masterKey });
   const store = new ProjectAppDatabaseStore(storage.db);
+  const stopStateLogging = subscribeAppDatabaseStateLogs(store);
   const provisioner = new AppDatabaseProvisioner({
     config: { databaseUrl: auth.databaseUrl },
     store,
@@ -865,10 +867,44 @@ export function startAppDatabase(
       quotaWatcher.setCredentialMaintenance(withMaintenance);
     },
     close: async () => {
-      await quotaWatcher.close();
-      await provisioner.close();
+      try {
+        await quotaWatcher.close();
+        await provisioner.close();
+      } finally {
+        stopStateLogging();
+      }
     },
   };
+}
+
+const APP_DATABASE_LOG_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const APP_DATABASE_LOG_STATES = new Set(["ready", "suspended", "failed", "provisioning"]);
+
+/** Formats only fixed lifecycle fields; secret material and tenant configuration are never interpolated. */
+export function appDatabaseStateLogLine(
+  row: Pick<AppDatabaseRow, "projectId" | "scope" | "state" | "secretVersion">,
+): string | undefined {
+  if (
+    !APP_DATABASE_LOG_ID.test(row.projectId) ||
+    (row.scope !== "production" && row.scope !== "preview") ||
+    !APP_DATABASE_LOG_STATES.has(row.state) ||
+    !Number.isSafeInteger(row.secretVersion) ||
+    row.secretVersion < 1
+  ) {
+    return undefined;
+  }
+  return `manyforge-appdb: database ${row.projectId}/${row.scope} state=${row.state} version=${row.secretVersion}`;
+}
+
+/** Logs only committed lifecycle/version transitions; other store changes remain invisible to this observer. */
+export function subscribeAppDatabaseStateLogs(
+  store: Pick<ProjectAppDatabaseStore, "onStateTransition">,
+  log: (line: string) => void = (line) => console.error(line),
+): () => void {
+  return store.onStateTransition((row) => {
+    const line = appDatabaseStateLogLine(row);
+    if (line !== undefined) log(line);
+  });
 }
 
 /**

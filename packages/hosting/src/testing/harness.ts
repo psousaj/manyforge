@@ -29,7 +29,7 @@ import { FakeWorld, type FakeWorldOptions } from "./fake-world";
 import { hostingConfig, type HostingConfig } from "../config";
 import { createSupervisor, type Supervisor } from "../supervisor";
 import type { ManagedEnvSource } from "../managed-env";
-import type { HostingRuntime } from "../types";
+import type { HostingEvent, HostingRuntime } from "../types";
 
 const enc = new TextEncoder();
 const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
@@ -58,7 +58,7 @@ export type Harness = {
   readonly projectRuntime: ProjectRuntimeStore;
   config: HostingConfig;
   readonly dir: string;
-  readonly events: Array<{ event: string; instanceId?: string; detail?: string | number }>;
+  readonly events: HostingEvent[];
   supervisor: Supervisor;
   /** A supervisor over the same database and store but a fresh fake runtime hooks object: a controller restart. */
   restart(overrides?: Partial<HostingConfig>): Supervisor;
@@ -83,7 +83,7 @@ export async function harness(
     /** Test-only adapter injection for cross-layer startup cleanup regressions. */
     readonly runtime?: HostingRuntime;
     readonly afterCleanupPump?: () => Promise<void>;
-    readonly onEvent?: (event: { event: string; instanceId?: string; projectId?: string }) => void;
+    readonly onEvent?: (event: HostingEvent) => void;
   } = {},
 ): Promise<Harness> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-hosting-")));

@@ -9,6 +9,7 @@ afterEach(() => h.cleanup());
 const pointer = (projectId: string) => h.releases.current(projectId)?.digest;
 const rolloutsOf = (projectId: string) => h.rollouts.list(projectId);
 const instancesOf = (projectId: string) => h.instances.list(projectId);
+const terminalEventsFor = (rolloutId: string) => h.events.filter((event) => event.event === "rollout_finished" && event.rolloutId === rolloutId);
 
 describe("publish", () => {
   test("one project actor serializes a publish and a competing rollout across an async create", async () => {
@@ -74,6 +75,9 @@ describe("publish", () => {
     const rollout = rolloutsOf(project)[0]!;
     expect(rollout).toMatchObject({ kind: "publish", status: "completed", targetDigest: digest, fromDigest: null });
     expect(h.rollouts.events(rollout.id).map((e) => e.event)).toEqual(["admitted", "candidate_started", "health_gate_passed", "route_pending", "switched", "promoted", "drained", "completed"]);
+    expect(terminalEventsFor(rollout.id)).toEqual([
+      { event: "rollout_finished", projectId: project, rolloutId: rollout.id, outcome: "completed" },
+    ]);
     expect(h.instances.get(rollout.candidateInstanceId!)).toMatchObject({ kind: "production", status: "ready", envRevision: 0 });
   });
 
@@ -155,6 +159,9 @@ describe("publish", () => {
     const rollout = rolloutsOf(projectId)[0]!;
     expect(rollout).toMatchObject({ status: "failed", failureReason: "health_gate_failed" });
     expect(h.instances.get(rollout.candidateInstanceId!)).toMatchObject({ status: "failed", failureReason: "health_gate_failed" });
+    expect(terminalEventsFor(rollout.id)).toEqual([
+      { event: "rollout_finished", projectId, rolloutId: rollout.id, outcome: "failed" },
+    ]);
     expect(h.supervisor.status().unfinishedRollouts).toEqual([]);
   });
 
@@ -168,6 +175,22 @@ describe("publish", () => {
     expect(pointer(projectId)).toBe(v1);
     expect(route(h, projectId)).toMatchObject({ ok: true });
     expect(h.world.sandboxes.size).toBe(1);
+  });
+
+  test("a capacity refusal after rollout admission emits one abandoned terminal event", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await published(h, projectId, "capacity-refusal");
+    h.world.failNextCreate = "capacity_exhausted";
+
+    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }));
+
+    expect(outcome).toMatchObject({ ok: false, reason: "provision_failed" });
+    const rollout = rolloutsOf(projectId)[0]!;
+    expect(rollout.status).toBe("failed");
+    expect(terminalEventsFor(rollout.id)).toEqual([
+      { event: "rollout_finished", projectId, rolloutId: rollout.id, outcome: "abandoned" },
+    ]);
   });
 
   test("stale_current at admission: the caller's expectation is wrong, nothing starts", async () => {
@@ -196,6 +219,9 @@ describe("publish", () => {
     expect(h.releases.history(projectId).map((e) => e.digest)).toEqual([v3, v1]);
     const failed = rolloutsOf(projectId)[0]!;
     expect(failed).toMatchObject({ status: "failed", failureReason: "stale_current" });
+    expect(terminalEventsFor(failed.id)).toEqual([
+      { event: "rollout_finished", projectId, rolloutId: failed.id, outcome: "failed" },
+    ]);
     expect(h.instances.get(failed.candidateInstanceId!)?.status).toBe("destroyed");
     expect(h.world.sandboxes.size).toBe(1); // the v1 production instance; the candidate is gone
   });

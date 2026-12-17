@@ -40,6 +40,7 @@ export type ProjectAppDatabaseStoreOptions = {
   readonly clock?: () => number;
 };
 export type AppDatabaseChangeListener = (projectId: string, scope: AppDatabaseScope) => void;
+export type AppDatabaseStateTransitionListener = (row: AppDatabaseRow) => void;
 
 export function isAppDatabaseScope(value: unknown): value is AppDatabaseScope {
   return typeof value === "string" && (APP_DATABASE_SCOPES as readonly string[]).includes(value);
@@ -71,6 +72,7 @@ export class ProjectAppDatabaseStore {
   readonly #db: StorageDb;
   readonly #clock: () => number;
   readonly #listeners = new Set<AppDatabaseChangeListener>();
+  readonly #stateTransitionListeners = new Set<AppDatabaseStateTransitionListener>();
 
   constructor(db: StorageDb, options: ProjectAppDatabaseStoreOptions = {}) {
     this.#db = db;
@@ -83,12 +85,35 @@ export class ProjectAppDatabaseStore {
     return () => this.#listeners.delete(listener);
   }
 
-  #notify(projectId: string, scope: AppDatabaseScope): void {
+  /** Subscribe only to committed lifecycle/version transitions, including silent quota-resume preparation. */
+  onStateTransition(listener: AppDatabaseStateTransitionListener): () => void {
+    this.#stateTransitionListeners.add(listener);
+    return () => this.#stateTransitionListeners.delete(listener);
+  }
+
+  #notify(
+    projectId: string,
+    scope: AppDatabaseScope,
+    options: { readonly stateTransition?: boolean } = {},
+  ): void {
+    if (options.stateTransition !== false) this.#notifyStateTransition(projectId, scope);
     for (const listener of this.#listeners) {
       try {
         listener(projectId, scope);
       } catch {
         // A notification consumer cannot turn a committed database write into an apparent failure.
+      }
+    }
+  }
+
+  #notifyStateTransition(projectId: string, scope: AppDatabaseScope): void {
+    const row = this.get(projectId, scope);
+    if (row === undefined) return;
+    for (const listener of this.#stateTransitionListeners) {
+      try {
+        listener(row);
+      } catch {
+        // Logging/observation cannot turn a committed state transition into an apparent failure.
       }
     }
   }
@@ -237,7 +262,7 @@ export class ProjectAppDatabaseStore {
   /** Starts quota resumption in a non-ready state without notifying managed-environment readers. */
   beginResume(projectId: string, scope: AppDatabaseScope): boolean {
     assertScope(scope);
-    return this.#db.update(projectAppDatabases)
+    const changed = this.#db.update(projectAppDatabases)
       .set({
         state: "provisioning",
         failureReason: null,
@@ -253,6 +278,8 @@ export class ProjectAppDatabaseStore {
         isNull(projectAppDatabases.deletedAt),
       ))
       .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
+    if (changed) this.#notifyStateTransition(projectId, scope);
+    return changed;
   }
 
   /**
@@ -368,7 +395,7 @@ export class ProjectAppDatabaseStore {
       .where(and(eq(projectAppDatabases.projectId, projectId), eq(projectAppDatabases.scope, scope), isNull(projectAppDatabases.deletedAt)))
         .returning()
         .get();
-    if (row !== undefined) this.#notify(projectId, scope);
+    if (row !== undefined) this.#notify(projectId, scope, { stateTransition: false });
     return row;
   }
 

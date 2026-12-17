@@ -522,6 +522,9 @@ describe("reconciliation after a restart", () => {
     const report = await h.clock.until(supervisor.reconcile());
     expect(report).toMatchObject({ rolloutsInterrupted: 1, rolloutsCompleted: 0 });
     expect(h.rollouts.get("rol_dead")).toMatchObject({ status: "failed", failureReason: "interrupted" });
+    expect(h.events.filter((event) => event.event === "rollout_finished" && event.rolloutId === "rol_dead")).toEqual([
+      { event: "rollout_finished", projectId, rolloutId: "rol_dead", outcome: "failed" },
+    ]);
     expect(h.instances.get("rin_deadcandidate")?.status).toBe("lost");
     expect(pointer(projectId)).toBe(v1);
     expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: v1 });
@@ -544,6 +547,9 @@ describe("reconciliation after a restart", () => {
     const report = await h.clock.until(supervisor.reconcile());
     expect(report).toMatchObject({ rolloutsCompleted: 1, rolloutsInterrupted: 0 });
     expect(h.rollouts.get("rol_switched")?.status).toBe("completed");
+    expect(h.events.filter((event) => event.event === "rollout_finished" && event.rolloutId === "rol_switched")).toEqual([
+      { event: "rollout_finished", projectId, rolloutId: "rol_switched", outcome: "completed" },
+    ]);
     expect(pointer(projectId)).toBe(v2);
     expect(supervisor.routeFor({ kind: "site", projectId })).toMatchObject({ ok: true, liveDigest: v2 });
   });

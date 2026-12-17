@@ -135,6 +135,27 @@ describe("quota suspension intent", () => {
 });
 
 describe("ProjectAppDatabaseStore.ensureIntent", () => {
+  test("publishes committed state-transition snapshots while marking resume preparation invisible to managed readers", () => {
+    const id = project();
+    const changes: Array<{ readonly state: string; readonly secretVersion: number }> = [];
+    store.onStateTransition((row) => changes.push({ state: row.state, secretVersion: row.secretVersion }));
+    const managedChanges: string[] = [];
+    store.onChange((_projectId, scope) => managedChanges.push(scope));
+
+    store.ensureIntent(id, "production", () => intentFor(id, "production"));
+    store.markReady(id, "production");
+    store.suspend(id, "production");
+    store.beginResume(id, "production");
+
+    expect(changes).toEqual([
+      { state: "provisioning", secretVersion: 1 },
+      { state: "ready", secretVersion: 1 },
+      { state: "suspended", secretVersion: 1 },
+      { state: "provisioning", secretVersion: 1 },
+    ]);
+    expect(managedChanges).toEqual(["production", "production", "production"]);
+  });
+
   test("notifies listeners synchronously after each successful durable mutation", () => {
     const id = project();
     const writes: string[] = [];
