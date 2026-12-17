@@ -12,6 +12,12 @@ import { confineDirectory, UploadRootError, type LocalUploads } from "./uploads"
 import { z } from "zod";
 
 const PROJECT_ID = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "malformed project id").describe("Project id, for example prj_...");
+/** A project group label: a lowercase slug (the server enforces the same shape). */
+const PROJECT_GROUP = z
+  .string()
+  .regex(/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/, "malformed group")
+  .describe("Group label: 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen, for example clinicare");
+const GROUP_NOTE = "A group only identifies several independent projects together (for example clinicare-api, clinicare-web) so get_runtime_status without project_id sums their instances and memory; it shares no routing, publishing, environment, database or permission.";
 const DIGEST = z.string().regex(/^[0-9a-f]{64}$/, "must be 64 lowercase hex characters");
 /** A preview id: a legacy 32-hex id, a 12-character short id, or a slug (lowercase letters, digits and hyphens, no `--`). */
 const PREVIEW_ID = z
@@ -282,21 +288,26 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_project",
       title: "Create project",
       description:
-        "Create a hosting project (requires an admin token; 403 forbidden otherwise). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project. Next: upload the compiled site (which gives an artifact digest), then create_preview.",
-      inputSchema: z.strictObject({ include_project_token: z.boolean().optional().describe("Return the one-time project token (a secret). Default false.") }),
+        "Create a hosting project (requires an admin token; 403 forbidden otherwise). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project. Optional group puts it in a project group. " + GROUP_NOTE + " Next: upload the compiled site (which gives an artifact digest), then create_preview.",
+      inputSchema: z.strictObject({
+        include_project_token: z.boolean().optional().describe("Return the one-time project token (a secret). Default false."),
+        group: PROJECT_GROUP.optional(),
+      }),
       outputSchema: {
         projectId: z.string(),
         siteUrl: z.string().nullable(),
         createdAt: timestamp,
+        group: z.string().nullable().describe("The project's group label, null for none"),
         projectToken: z.string().optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      run: async ({ include_project_token }) => {
-        const project = await client.createProject();
+      run: async ({ include_project_token, group }) => {
+        const project = await client.createProject(group === undefined ? undefined : { group });
         return {
           projectId: project.id,
           siteUrl: project.siteUrl,
           createdAt: project.createdAt,
+          group: project.group,
           ...(include_project_token === true ? { projectToken: project.token } : {}),
         };
       },
@@ -305,14 +316,27 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_project",
       title: "Create project",
       description:
-        "Create a hosting project (requires a full-access grant; a one-project grant gets 403 forbidden). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. Project-scoped tokens are never returned on this surface; the grant already works for the project. Next: upload the compiled site with begin_upload, put_files and finish_upload (which gives an artifact digest), then create_preview.",
-      inputSchema: z.strictObject({}),
-      outputSchema: { projectId: z.string(), siteUrl: z.string().nullable(), createdAt: timestamp },
+        "Create a hosting project (requires a full-access grant; a one-project grant gets 403 forbidden). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. Project-scoped tokens are never returned on this surface; the grant already works for the project. Optional group puts it in a project group. " + GROUP_NOTE + " Next: upload the compiled site with begin_upload, put_files and finish_upload (which gives an artifact digest), then create_preview.",
+      inputSchema: z.strictObject({ group: PROJECT_GROUP.optional() }),
+      outputSchema: { projectId: z.string(), siteUrl: z.string().nullable(), createdAt: timestamp, group: z.string().nullable().describe("The project's group label, null for none") },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      run: async () => {
+      run: async ({ group }) => {
         // This surface never shows a project token, so none is minted (the grant already works for the project).
-        const project = await client.createProjectWithoutToken();
-        return { projectId: project.id, siteUrl: project.siteUrl, createdAt: project.createdAt };
+        const project = await client.createProjectWithoutToken(group === undefined ? undefined : { group });
+        return { projectId: project.id, siteUrl: project.siteUrl, createdAt: project.createdAt, group: project.group };
+      },
+    }),
+    defineTool({
+      name: "set_project_group",
+      title: "Set project group",
+      description:
+        "Set, change or clear (group null) a project's group label. Requires what create_project requires: an admin token on the local server, a full-access grant on the remote one (a one-project grant or project token gets 403 forbidden). " + GROUP_NOTE + " Idempotent. 404 project_not_found for an unknown, deleted or being-deleted project; 400 invalid_request for a malformed group.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, group: PROJECT_GROUP.nullable().describe("The group label, or null to remove the project from its group") }),
+      outputSchema: { projectId: z.string(), group: z.string().nullable() },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, group }) => {
+        const updated = await client.setProjectGroup(project_id, group);
+        return { projectId: updated.id, group: updated.group };
       },
     }),
     ...(options.surface === "local" ? [
@@ -552,10 +576,11 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "get_runtime_status",
       title: "Get runtime status",
       description:
-        "Read-only. For a dynamic app (an artifact with a runtime descriptor): what is running. With project_id: the project's egress policy (none or public_internet), what production runs (digest, whether it is dynamic, state, and its instance: env revision, exits in the last 15 minutes, expiry), the latest rollout, every instance and app database quota status (including the 80% warning flag). Without project_id (needs an admin grant, else 403): the whole server's capacity (instances, memory), host headroom (free memory and disk) and every instance and unfinished rollout. 503 runtime_unavailable on a server without dynamic hosting. For one preview use create_preview's instance state, or restart_preview.",
+        "Read-only. For a dynamic app (an artifact with a runtime descriptor): what is running. With project_id: the project's egress policy (none or public_internet), what production runs (digest, whether it is dynamic, state, and its instance: env revision, exits in the last 15 minutes, expiry), the latest rollout, every instance and app database quota status (including the 80% warning flag). The project's group label (null for none) is included. Without project_id (needs an admin grant, else 403): the whole server's capacity (instances, memory), host headroom (free memory and disk), every instance and unfinished rollout (each with its project's group), and groups: for each project group its project ids (a static-only project counts zero), the number of instances holding a guest VM and their guest memory in MiB, each instance at its own size. 503 runtime_unavailable on a server without dynamic hosting. For one preview use create_preview's instance state, or restart_preview.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID.optional().describe("Omit for the server-wide view (admin only)") }),
       outputSchema: {
         projectId: z.string().optional(),
+        group: z.string().nullable().optional().describe("Project view: the project's group label, null for none"),
         databases: z
           .object({ production: APP_DATABASE_SCOPE_VIEW.nullable() })
           .nullable()
@@ -578,7 +603,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
           })
           .nullable()
           .optional(),
-        instances: z.array(INSTANCE_INFO.extend({ projectId: z.string().optional() })),
+        instances: z.array(INSTANCE_INFO.extend({ projectId: z.string().optional(), group: z.string().nullable().optional() })),
         reconciled: z.boolean().optional().describe("Server-wide view: the supervisor finished its startup reconciliation"),
         capacity: z
           .object({
@@ -587,7 +612,11 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
           })
           .optional(),
         host: z.object({ memAvailableMiB: z.number().int(), cgroupHeadroomMiB: z.number().int().nullable(), freeDiskBytes: z.number().int() }).optional(),
-        unfinishedRollouts: z.array(z.object({ rolloutId: z.string(), projectId: z.string(), kind: z.string(), state: z.string() })).optional(),
+        unfinishedRollouts: z.array(z.object({ rolloutId: z.string(), projectId: z.string(), group: z.string().nullable().optional(), kind: z.string(), state: z.string() })).optional(),
+        groups: z
+          .array(z.object({ group: z.string(), projectIds: z.array(z.string()), instances: z.number().int(), memoryMiB: z.number().int() }))
+          .optional()
+          .describe("Server-wide view: per project group, its project ids, instances holding a guest VM and their total guest memory in MiB"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       run: async ({ project_id }) => {

@@ -177,6 +177,42 @@ describe("the deploy loop of a dynamic app over MCP", () => {
     expect([foreignLogs.status, foreignLogs.code]).toEqual([404, "preview_not_found"]);
   });
 
+  test("project groups: create_project and set_project_group, then get_runtime_status per project and server-wide", async () => {
+    env = (await setup({ mode: "artifact-hosting", mcp: await testMcpConfig(), hosting: { config: { maxInstances: undefined, maxMemoryMiB: 2048 } } })) as Fixture;
+    const e = env;
+    const { client } = await authorizedClient(e);
+    const tool = asTool(e, client);
+    const upload = async (projectId: string, descriptor: Record<string, unknown>) => {
+      const files: Record<string, string> = { ...FILES, ".manyforge/runtime.json": JSON.stringify(descriptor) };
+      const uploadId = ok(await tool("begin_upload", { project_id: projectId })).uploadId as string;
+      for (const [path, content] of Object.entries(files)) {
+        ok(await tool("put_files", { upload_id: uploadId, files: [{ path, offset: 0, data_base64: b64(content), size: content.length, last: true }] }));
+      }
+      return ok(await tool("finish_upload", { upload_id: uploadId })).digest as string;
+    };
+    const api = ok(await tool("create_project", { group: "clinicare" })).projectId as string;
+    const web = ok(await tool("create_project", {})).projectId as string;
+    const landing = ok(await tool("create_project", { group: "clinicare" })).projectId as string; // static only: never gets an instance
+    expect(ok(await tool("set_project_group", { project_id: web, group: "clinicare" }))).toEqual({ projectId: web, group: "clinicare" });
+    for (const [projectId, memoryMiB] of [[api, 128], [web, 192]] as const) {
+      const digest = await upload(projectId, { ...DESCRIPTOR, memoryMiB });
+      ok(await tool("create_preview", { project_id: projectId, digest, ttl_seconds: 3600 }));
+    }
+    await waitFor(e, async () => {
+      const wide = ok(await tool("get_runtime_status", {}));
+      return wide.instances.length === 2 && wide.instances.every((i: { state: string }) => i.state === "ready") ? true : undefined;
+    });
+
+    expect(ok(await tool("get_runtime_status", { project_id: api })).group).toBe("clinicare");
+    const wide = ok(await tool("get_runtime_status", {}));
+    expect(wide.groups).toEqual([{ group: "clinicare", projectIds: [api, web, landing].sort(), instances: 2, memoryMiB: 128 + 192 }]);
+    expect(wide.instances.map((i: { group: string | null }) => i.group)).toEqual(["clinicare", "clinicare"]);
+
+    expect(ok(await tool("set_project_group", { project_id: web, group: null }))).toEqual({ projectId: web, group: null });
+    expect(ok(await tool("get_runtime_status", { project_id: web })).group).toBeNull();
+    expect(ok(await tool("get_runtime_status", {})).groups).toEqual([{ group: "clinicare", projectIds: [api, landing].sort(), instances: 1, memoryMiB: 128 }]);
+  });
+
   test("the schemas are strict: unknown fields and malformed values are refused before anything runs", async () => {
     env = (await setup({ mode: "artifact-hosting", mcp: await testMcpConfig(), hosting: {} })) as Fixture;
     const { client } = await authorizedClient(env);
@@ -198,6 +234,12 @@ describe("the deploy loop of a dynamic app over MCP", () => {
       ["restart_preview", { project_id: project }],
       ["restart_preview", { project_id: project, preview_id: "ABC" }],
       ["update_env", { project_id: project, scope: "production", set: { A: "1" }, apply: "yes" }],
+      ["create_project", { group: "Bad Group" }],
+      ["create_project", { group: "-a" }],
+      ["set_project_group", { project_id: project }],
+      ["set_project_group", { project_id: project, group: "" }],
+      ["set_project_group", { project_id: project, group: "x".repeat(41) }],
+      ["set_project_group", { project_id: project, group: "ok", extra: 1 }],
     ];
     for (const [name, args] of calls) {
       const reply = (await client.callTool({ name, arguments: args }).catch((error: unknown) => ({ isError: true, content: [{ type: "text", text: String(error) }] }))) as unknown as Reply;

@@ -592,7 +592,7 @@ describe("runtime, logs and rollouts", () => {
     const { id, token, digest } = await liveRelease(e);
     const view = await api(e.server, `/v1/projects/${id}/runtime`, token);
     expect(view.status).toBe(200);
-    expect(Object.keys(view.json).sort()).toEqual(["databases", "egress", "instances", "lastRollout", "production"]);
+    expect(Object.keys(view.json).sort()).toEqual(["databases", "egress", "group", "instances", "lastRollout", "production"]);
     expect(view.json.databases).toBeNull();
     expect(view.json).toMatchObject({ egress: "none", production: { digest, dynamic: true, state: "ready", instance: { kind: "production", digest, state: "ready" } } });
     expect(view.json.instances.length).toBeGreaterThanOrEqual(1);

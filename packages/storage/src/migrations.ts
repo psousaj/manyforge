@@ -1944,6 +1944,25 @@ END;
 ALTER TABLE artifact_runtimes ADD COLUMN memory_mib INTEGER CHECK (memory_mib IS NULL OR memory_mib BETWEEN 96 AND 4096);
 `,
   },
+  {
+    id: "0027_project_group",
+    // An optional label that identifies several independent projects together (for example clinicare-api, clinicare-web) so their
+    // resource use can be summed. It is only a label: it gives no shared routing, publish, environment, database or permission.
+    // NULL means no group, so every project that exists before this migration keeps its meaning. The CHECK repeats the API's shape
+    // (^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$: 1 to 40 characters, lowercase letters, digits and hyphens, no leading or trailing
+    // hyphen) as a backstop; a test keeps them equal. Unlike the other project columns it may change (the projects_guard_update
+    // trigger only protects the identity and the deletion marks).
+    sql: `
+ALTER TABLE projects ADD COLUMN group_label TEXT CHECK (
+  group_label IS NULL OR (
+    length(group_label) BETWEEN 1 AND 40
+    AND group_label NOT GLOB '*[^a-z0-9-]*'
+    AND group_label NOT GLOB '-*'
+    AND group_label NOT GLOB '*-'
+  )
+);
+`,
+  },
 ];
 
 export class MigrationError extends Error {

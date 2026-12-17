@@ -48,6 +48,8 @@ export const projects = sqliteTable("projects", {
   deletingAt: integer("deleting_at"),
   /** Migration 0025. Set last, when the deletion finished (the project row stays as a tombstone). */
   deletedAt: integer("deleted_at"),
+  /** Migration 0027. Optional group label (a lowercase slug); null for a project with none. Only a label: no shared behaviour. */
+  groupLabel: text("group_label"),
 });
 
 export const deployments = sqliteTable(

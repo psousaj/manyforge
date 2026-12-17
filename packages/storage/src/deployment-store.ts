@@ -37,7 +37,14 @@ export type StoredDeployment = {
   readonly deployment: DeploymentPreparation;
 };
 
-export type CreateProjectResult = { readonly id: string; readonly createdAt: string };
+export type CreateProjectResult = { readonly id: string; readonly createdAt: string; readonly group: string | null };
+
+/** The shape of a project group label: 1 to 40 lowercase letters, digits and hyphens, none leading or trailing. Migration 0027 repeats it. */
+export const PROJECT_GROUP = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+
+export function isProjectGroup(value: unknown): value is string {
+  return typeof value === "string" && PROJECT_GROUP.test(value);
+}
 
 export type CreateDeploymentInput = {
   readonly projectId: string;
@@ -144,11 +151,51 @@ export class DeploymentStore {
     this.#clock = options.clock ?? Date.now;
   }
 
-  createProject(input: { readonly at: string }): CreateProjectResult {
-    const row = { id: this.#generateId("prj"), createdAt: input.at };
-    // Only the two columns every schema version has: the deletion marks (migration 0025) start NULL by default.
-    this.#db.run(sql`INSERT INTO projects (id, created_at) VALUES (${row.id}, ${row.createdAt})`);
+  createProject(input: { readonly at: string; readonly group?: string | null }): CreateProjectResult {
+    const group = input.group ?? null;
+    if (group !== null && !isProjectGroup(group)) throw new RangeError("group is not a valid project group label");
+    const row = { id: this.#generateId("prj"), createdAt: input.at, group };
+    // Without a group, only the two columns every schema version has: the deletion marks (migration 0025) and the group (0027) start NULL.
+    if (group === null) this.#db.run(sql`INSERT INTO projects (id, created_at) VALUES (${row.id}, ${row.createdAt})`);
+    else this.#db.run(sql`INSERT INTO projects (id, created_at, group_label) VALUES (${row.id}, ${row.createdAt}, ${group})`);
     return row;
+  }
+
+  /**
+   * Sets (a label) or clears (`null`) the group of a live project. `false` for an unknown project or one that is being deleted or is
+   * deleted. A group is only a label: it changes nothing about how the project is served, published or authorized.
+   */
+  setProjectGroup(projectId: string, group: string | null): boolean {
+    if (group !== null && !isProjectGroup(group)) throw new RangeError("group is not a valid project group label");
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return false;
+    return (
+      this.#db
+        .update(projects)
+        .set({ groupLabel: group })
+        .where(and(eq(projects.id, projectId), isNull(projects.deletingAt)))
+        .returning({ id: projects.id })
+        .all().length > 0
+    );
+  }
+
+  /** The group of a project, `null` when it has none or is unknown. */
+  projectGroup(projectId: string): string | null {
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return null;
+    return this.#db.select({ group: projects.groupLabel }).from(projects).where(eq(projects.id, projectId)).get()?.group ?? null;
+  }
+
+  /**
+   * Every project that has a group and is not yet fully deleted (one that is still being deleted can still hold instances), in id order.
+   * A deleted project is a tombstone and is not listed.
+   */
+  groupedProjects(): { readonly projectId: string; readonly group: string }[] {
+    return this.#db
+      .select({ projectId: projects.id, group: projects.groupLabel })
+      .from(projects)
+      .where(and(isNotNull(projects.groupLabel), isNull(projects.deletedAt)))
+      .orderBy(asc(projects.id))
+      .all()
+      .flatMap((row) => (row.group === null ? [] : [{ projectId: row.projectId, group: row.group }]));
   }
 
   /**

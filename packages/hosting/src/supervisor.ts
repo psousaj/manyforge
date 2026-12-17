@@ -1621,6 +1621,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         recentExits: live.exits.filter((at) => at > now - CRASHLOOP_WINDOW_MS).length,
         expiresAt: live.expiresAt,
         lastUsedAt: live.lastUsed,
+        memoryMiB: live.memoryMiB,
       }));
       const unfinished: Array<{ id: string; projectId: string; kind: string; status: string }> = [];
       for (const projectId of new Set([...lives.values()].map((live) => live.projectId))) {

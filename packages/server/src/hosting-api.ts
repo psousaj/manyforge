@@ -90,6 +90,37 @@ export function rolloutView(hosting: HostingBackend, record: RolloutRecord): Rol
   };
 }
 
+/** One group's share of the server's runtime: its projects, how many instances hold a guest VM and those guests' memory in total. */
+export type GroupUsage = { readonly group: string; readonly projectIds: readonly string[]; readonly instances: number; readonly memoryMiB: number };
+
+/**
+ * Sums the running instances of every group. A group lists every one of its projects (a static-only project has no instance and counts
+ * as zero), and each instance contributes its own guest memory, not a shared default. Ungrouped projects are not summarised. Groups are
+ * sorted by name and each group's projects by id, so the answer is stable.
+ */
+export function groupUsage(
+  grouped: readonly { readonly projectId: string; readonly group: string }[],
+  instances: readonly { readonly projectId: string; readonly memoryMiB: number }[],
+): GroupUsage[] {
+  const byProject = new Map(grouped.map((entry) => [entry.projectId, entry.group]));
+  const groups = new Map<string, { projectIds: string[]; instances: number; memoryMiB: number }>();
+  for (const { projectId, group } of grouped) {
+    const entry = groups.get(group) ?? { projectIds: [], instances: 0, memoryMiB: 0 };
+    entry.projectIds.push(projectId);
+    groups.set(group, entry);
+  }
+  for (const instance of instances) {
+    const group = byProject.get(instance.projectId);
+    const entry = group === undefined ? undefined : groups.get(group);
+    if (entry === undefined) continue;
+    entry.instances += 1;
+    entry.memoryMiB += instance.memoryMiB;
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([group, entry]) => ({ group, projectIds: [...entry.projectIds].sort(), instances: entry.instances, memoryMiB: entry.memoryMiB }));
+}
+
 const retryAfter = (seconds: number) => ({ "Retry-After": String(seconds) });
 
 /** `runtime_capacity` details: the refusal reason is a fixed code (`instances`, `memory`, `memory_floor`, ...). */

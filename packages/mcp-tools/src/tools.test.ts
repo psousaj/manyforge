@@ -172,16 +172,47 @@ describe("app databases", () => {
   });
 });
 
+describe("project groups", () => {
+  test.each(["local", "remote"] as const)("create_project takes an optional group and set_project_group changes or clears it (%s)", async (surface) => {
+    const { agent, use } = await connect(surface);
+    const tools = (await agent.listTools()).tools;
+    const setTool = tools.find((t) => t.name === "set_project_group")!;
+    expect(setTool.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true });
+    const schema = setTool.inputSchema as { properties: Record<string, unknown>; required?: string[]; additionalProperties?: boolean };
+    expect(Object.keys(schema.properties).sort()).toEqual(["group", "project_id"]);
+    expect(schema.required?.sort()).toEqual(["group", "project_id"]);
+    expect(schema.additionalProperties).toBe(false);
+    expect(setTool.description).toMatch(/shares no routing/);
+
+    const created = await use("create_project", { group: "clinicare" });
+    expect(created.isError).toBeUndefined();
+    expect(created.structuredContent.group).toBe("clinicare");
+    const projectId = created.structuredContent.projectId as string;
+    expect((await use("create_project", {})).structuredContent.group).toBeNull();
+    expect((await use("set_project_group", { project_id: projectId, group: "labs" })).structuredContent).toEqual({ projectId, group: "labs" });
+    expect((await use("set_project_group", { project_id: projectId, group: null })).structuredContent).toEqual({ projectId, group: null });
+    const row = () => (env.storage.sqlite.query("SELECT group_label AS g FROM projects WHERE id = ?").get(projectId) as { g: string | null }).g;
+    expect(row()).toBeNull();
+    for (const bad of ["Bad", "", "-a", "a-", "x".repeat(41), 7]) {
+      const refused = await use("set_project_group", { project_id: projectId, group: bad }).catch((e: Error) => e);
+      expect(refused instanceof Error || (refused as Result).isError === true).toBe(true);
+    }
+    expect(row()).toBeNull();
+    const missing = await use("set_project_group", { project_id: "prj_00000000-0000-4000-8000-000000000000", group: "x" });
+    expect(JSON.parse(missing.content[0]!.text).error).toMatchObject({ kind: "api", status: 404, code: "project_not_found" });
+  });
+});
+
 describe("surfaces", () => {
   test("local exposes the local-path tools and the project token option", async () => {
     const { names, agent } = await connect("local");
     expect(names).toEqual([
       "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "delete_project", "deploy_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_logs", "get_releases",
       "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback", "set_auth_enabled",
-      "set_auth_provider", "update_env", "upload_artifact", "verify_domain",
+      "set_auth_provider", "set_project_group", "update_env", "upload_artifact", "verify_domain",
     ]);
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
-    expect(Object.keys((create.inputSchema as { properties: object }).properties)).toEqual(["include_project_token"]);
+    expect(Object.keys((create.inputSchema as { properties: object }).properties)).toEqual(["include_project_token", "group"]);
   });
 
   test("remote has no local-path tools and create_project cannot return a project token", async () => {
@@ -189,12 +220,12 @@ describe("surfaces", () => {
     expect(names).toEqual([
       "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_guide", "get_logs", "get_releases",
       "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback",
-      "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
+      "set_auth_enabled", "set_auth_provider", "set_project_group", "update_env", "verify_domain",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
-    expect((create.inputSchema as { properties?: object }).properties ?? {}).toEqual({});
+    expect(Object.keys((create.inputSchema as { properties?: object }).properties ?? {})).toEqual(["group"]);
     expect(JSON.stringify(create)).not.toContain("include_project_token");
 
     // the strict schema rejects the dropped option rather than ignoring it
@@ -202,7 +233,7 @@ describe("surfaces", () => {
     expect(refused instanceof Error || (refused as Result).isError === true).toBe(true);
     const created = await use("create_project", {});
     expect(created.isError).toBeUndefined();
-    expect(Object.keys(created.structuredContent).sort()).toEqual(["createdAt", "projectId", "siteUrl"]);
+    expect(Object.keys(created.structuredContent).sort()).toEqual(["createdAt", "group", "projectId", "siteUrl"]);
     expect(JSON.stringify(created)).not.toContain("mfk_");
   });
 

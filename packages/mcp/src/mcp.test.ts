@@ -38,6 +38,7 @@ const TOOL_NAMES = [
   "rollback",
   "set_auth_enabled",
   "set_auth_provider",
+  "set_project_group",
   "update_env",
   "upload_artifact",
   "verify_domain",

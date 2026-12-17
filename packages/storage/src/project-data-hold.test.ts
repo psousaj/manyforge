@@ -118,6 +118,7 @@ describe("migration order", () => {
       "0024_app_database_single_scope",
       "0025_project_deletion",
       "0026_artifact_runtime_memory",
+      "0027_project_group",
     ]);
   });
 

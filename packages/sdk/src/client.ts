@@ -58,7 +58,15 @@ export type CreatePreviewOptions = RequestOptions & {
   readonly slug?: string;
 };
 
-export type CreatedProject = { id: string; token: string; createdAt: string; siteUrl: string | null };
+/** `group` is the project's optional group label (a lowercase slug), `null` for none. */
+export type CreatedProject = { id: string; token: string; createdAt: string; siteUrl: string | null; group: string | null };
+/** Options for `createProject`: an optional group label (see {@link ManyForgeClient.setProjectGroup}). */
+export type CreateProjectOptions = RequestOptions & {
+  /** 1 to 40 lowercase letters, digits and hyphens, none leading or trailing; `null` is the same as none. The server enforces it too (`400 invalid_request`). */
+  readonly group?: string | null;
+};
+/** What `setProjectGroup` answers: the project and its group after the change (`null` when cleared). */
+export type ProjectGroupInfo = { id: string; group: string | null };
 /** What the server understood of a dynamic artifact's `.manyforge/runtime.json` (ADR 0012). */
 export type ArtifactRuntimeSummary = {
   kind: "astro-ssr" | "elysia";
@@ -162,6 +170,8 @@ export type RuntimeInstanceInfo = {
   lastUsedAt: string;
 };
 export type ProjectRuntime = {
+  /** The project's group label, `null` for none (and from a server that predates groups). */
+  group: string | null;
   egress: "none" | "public_internet";
   production: { digest: string; dynamic: boolean; state: PreviewInstanceState; instance: RuntimeInstanceInfo | null } | null;
   lastRollout: { rolloutId: string; kind: RolloutInfo["kind"]; state: RolloutState; targetDigest: string; failureReason: string | null; createdAt: string; updatedAt: string } | null;
@@ -189,9 +199,12 @@ export type ServerRuntime = {
   /** `instances.max` is `null` when the operator set no instance cap (memory is then the only bound). */
   capacity: { instances: { used: number; max: number | null }; memoryMiB: { used: number; max: number } };
   host: { memAvailableMiB: number; cgroupHeadroomMiB: number | null; freeDiskBytes: number };
-  instances: (RuntimeInstanceInfo & { projectId: string })[];
-  unfinishedRollouts: { rolloutId: string; projectId: string; kind: string; state: string }[];
+  instances: (RuntimeInstanceInfo & { projectId: string; group: string | null })[];
+  unfinishedRollouts: { rolloutId: string; projectId: string; group: string | null; kind: string; state: string }[];
+  /** Per group: its projects, the instances holding a guest VM and those guests' memory in total. `[]` from a server that predates groups. */
+  groups: ProjectGroupUsage[];
 };
+export type ProjectGroupUsage = { group: string; projectIds: string[]; instances: number; memoryMiB: number };
 export type ReleaseHistoryEntry = {
   seq: number;
   digest: string;
@@ -309,6 +322,14 @@ export type ArtifactFiles = Readonly<Record<string, string | Uint8Array>> | Arti
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 /** A preview id in a `target` string: a legacy 32-hex id, a 12-char short id or a slug. */
 const PREVIEW_ID_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+const PROJECT_GROUP = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+/** The group to send on creation: none (absent or `null`) sends no body at all, as before groups existed. */
+function projectGroupOption(opts: CreateProjectOptions | undefined): string | undefined {
+  const group = opts?.group;
+  if (group === undefined || group === null) return undefined;
+  if (typeof group !== "string" || !PROJECT_GROUP.test(group)) invalidArgument("group must be 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
+  return group;
+}
 const PREVIEW_ID = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 const isPreviewId = (value: unknown): value is string =>
   typeof value === "string" && value.length <= 40 && PREVIEW_ID.test(value) && !value.includes("--");
@@ -376,6 +397,8 @@ const rec = (v: unknown, what: string): Rec => (isRec(v) ? v : invalidResponse(w
 const str = (o: Rec, k: string): string => (typeof o[k] === "string" ? (o[k] as string) : invalidResponse(k));
 const nullableStr = (o: Rec, k: string): string | null =>
   o[k] === null ? null : typeof o[k] === "string" ? (o[k] as string) : invalidResponse(k);
+/** A field a server that predates it does not send: absent is `null`, anything but a string or `null` is invalid. */
+const optionalNullableStr = (o: Rec, k: string): string | null => (o[k] === undefined ? null : nullableStr(o, k));
 const int = (o: Rec, k: string): number => (Number.isSafeInteger(o[k]) ? (o[k] as number) : invalidResponse(k));
 const bool = (o: Rec, k: string): boolean => (typeof o[k] === "boolean" ? (o[k] as boolean) : invalidResponse(k));
 const strings = (v: unknown, what: string): string[] =>
@@ -513,6 +536,7 @@ function projectRuntime(value: unknown): ProjectRuntime {
   const last = o.lastRollout === null ? null : rec(o.lastRollout, "lastRollout");
   if (!Array.isArray(o.instances)) return invalidResponse("instances");
   return {
+    group: optionalNullableStr(o, "group"),
     egress: oneOf(o, "egress", ["none", "public_internet"] as const),
     production:
       production === null
@@ -554,6 +578,13 @@ function runtimeLogs(value: unknown): RuntimeLogs {
     }),
   };
 }
+function projectGroups(value: unknown): ProjectGroupUsage[] {
+  if (!Array.isArray(value)) return invalidResponse("groups");
+  return value.map((entry) => {
+    const g = rec(entry, "group");
+    return { group: str(g, "group"), projectIds: strings(g.projectIds, "projectIds"), instances: int(g, "instances"), memoryMiB: int(g, "memoryMiB") };
+  });
+}
 function serverRuntime(value: unknown): ServerRuntime {
   const o = rec(value, "runtime");
   const capacity = rec(o.capacity, "capacity");
@@ -569,11 +600,15 @@ function serverRuntime(value: unknown): ServerRuntime {
       cgroupHeadroomMiB: host.cgroupHeadroomMiB === null ? null : int(host, "cgroupHeadroomMiB"),
       freeDiskBytes: int(host, "freeDiskBytes"),
     },
-    instances: o.instances.map((instance) => ({ ...instanceInfo(instance), projectId: str(rec(instance, "instance"), "projectId") })),
+    instances: o.instances.map((instance) => {
+      const i = rec(instance, "instance");
+      return { ...instanceInfo(instance), projectId: str(i, "projectId"), group: optionalNullableStr(i, "group") };
+    }),
     unfinishedRollouts: o.unfinishedRollouts.map((rollout) => {
       const r = rec(rollout, "rollout");
-      return { rolloutId: str(r, "rolloutId"), projectId: str(r, "projectId"), kind: str(r, "kind"), state: str(r, "state") };
+      return { rolloutId: str(r, "rolloutId"), projectId: str(r, "projectId"), group: optionalNullableStr(r, "group"), kind: str(r, "kind"), state: str(r, "state") };
     }),
+    groups: o.groups === undefined ? [] : projectGroups(o.groups),
   };
 }
 
@@ -738,10 +773,14 @@ export function createClient(options: ClientOptions) {
   }
 
   return {
-    /** Admin only. The returned `token` is shown once; the server stores only its hash. */
-    async createProject(opts?: RequestOptions): Promise<CreatedProject> {
-      const o = rec((await json("POST", "/v1/projects", undefined, opts)).json, "project");
-      return { id: str(o, "id"), token: str(o, "token"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl") };
+    /**
+     * Admin only. The returned `token` is shown once; the server stores only its hash. `opts.group` puts the new project in a group
+     * (a label that identifies several independent projects together and sums their resource use; nothing else is shared).
+     */
+    async createProject(opts?: CreateProjectOptions): Promise<CreatedProject> {
+      const group = projectGroupOption(opts);
+      const o = rec((await json("POST", "/v1/projects", group === undefined ? undefined : { group }, opts)).json, "project");
+      return { id: str(o, "id"), token: str(o, "token"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group") };
     },
 
     /**
@@ -750,12 +789,32 @@ export function createClient(options: ClientOptions) {
      * internal credentials; from any other caller it behaves exactly like `createProject`, so the result has
      * no `token` field here either way.
      */
-    async createProjectWithoutToken(opts?: RequestOptions): Promise<Omit<CreatedProject, "token">> {
+    async createProjectWithoutToken(opts?: CreateProjectOptions): Promise<Omit<CreatedProject, "token">> {
+      const group = projectGroupOption(opts);
       const o = rec(
-        (await send("POST", "/v1/projects", { headers: { "x-manyforge-internal": "no-project-token" }, timeoutMs: requestTimeoutMs, signal: opts?.signal })).json,
+        (
+          await send("POST", "/v1/projects", {
+            headers: { "x-manyforge-internal": "no-project-token", ...(group === undefined ? {} : { "content-type": "application/json" }) },
+            ...(group === undefined ? {} : { body: JSON.stringify({ group }) }),
+            timeoutMs: requestTimeoutMs,
+            signal: opts?.signal,
+          })
+        ).json,
         "project",
       );
-      return { id: str(o, "id"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl") };
+      return { id: str(o, "id"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group") };
+    },
+
+    /**
+     * Admin only (like `createProject`): sets the project's group label, or clears it with `null`. A group only identifies projects
+     * together (their resource use is summed in `getServerRuntime().groups`); the projects stay fully independent. A deleted or
+     * being-deleted project answers `project_not_found`.
+     */
+    async setProjectGroup(projectId: string, group: string | null, opts?: RequestOptions): Promise<ProjectGroupInfo> {
+      const segment = projectSegment(projectId);
+      if (group !== null && !PROJECT_GROUP.test(group)) invalidArgument("group must be null or 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
+      const o = rec((await json("PATCH", `/v1/projects/${segment}`, { group }, opts)).json, "project");
+      return { id: str(o, "id"), group: nullableStr(o, "group") };
     },
 
     /**

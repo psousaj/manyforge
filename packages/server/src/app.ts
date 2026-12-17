@@ -44,6 +44,7 @@ import {
   EnvError,
   ENV_SCOPES,
   isPreviewId,
+  isProjectGroup,
   type AppDatabaseRow,
   type AppDatabaseScope,
   type ArtifactRuntimeStore,
@@ -81,6 +82,7 @@ import {
   boundLogLines,
   capacityError,
   envIncomplete,
+  groupUsage,
   logLineView,
   parseLogTarget,
   previewInstanceState,
@@ -166,7 +168,10 @@ export type ManagementDeps = {
   readonly siteBaseDomain: string;
   readonly previewSecret: Uint8Array;
   readonly storage: Pick<Storage, "sqlite">;
-  readonly projects: Pick<DeploymentStore, "createProject" | "projectExists" | "projectLifecycle" | "beginProjectDeletion" | "completeProjectDeletion">;
+  readonly projects: Pick<
+    DeploymentStore,
+    "createProject" | "projectExists" | "projectLifecycle" | "beginProjectDeletion" | "completeProjectDeletion" | "setProjectGroup" | "projectGroup" | "groupedProjects"
+  >;
   readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken" | "revokeForProject">;
   readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "deleteForProjectGeneration" | "resolve" | "generationForProject" | "createAccessCode" | "revokeAccessCodes" | "retireAllForProject">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
@@ -287,6 +292,23 @@ function digestField(body: Record<string, unknown>, key: string): string {
   const value = body[key];
   if (typeof value !== "string" || !SHA256_HEX.test(value)) {
     throw new ApiError(400, "invalid_request", `${key} must be 64 lowercase hex characters`);
+  }
+  return value;
+}
+
+/**
+ * A project group label from a request body: a lowercase slug of 1 to 40 characters (`PROJECT_GROUP`). `null` clears it. Absent is
+ * `undefined` unless `required`, which is a 400. Anything else, including a string of the wrong shape, is the same fixed 400.
+ */
+function groupField(body: Record<string, unknown>, required: boolean): string | null | undefined {
+  if (!Object.hasOwn(body, "group")) {
+    if (required) throw new ApiError(400, "invalid_request", "group is required: a lowercase slug, or null to clear it");
+    return undefined;
+  }
+  const value = body.group;
+  if (value === null) return null;
+  if (!isProjectGroup(value)) {
+    throw new ApiError(400, "invalid_request", "group must be null or a lowercase slug of 1 to 40 letters, digits and hyphens, not starting or ending with a hyphen");
   }
   return value;
 }
@@ -1102,10 +1124,13 @@ export function createManagementApp(deps: ManagementDeps) {
 
     .post(
       "/v1/projects",
-      ({ request }) => {
+      async ({ request }) => {
         if (authenticate(request).kind !== "admin") {
           throw new ApiError(403, "forbidden", "an admin token is required");
         }
+        // The body is optional (it always was empty): only `group` may be given, validated before anything is created.
+        const hasBody = request.body !== null && request.headers.get("content-length") !== "0";
+        const group = hasBody ? groupField(await readJsonObject(request, ["group"]), false) : undefined;
         // The remote MCP endpoint calls this in-process with an `mfi_` credential and never uses the
         // project token (its grant already works for the project), so it can ask for none. The option
         // exists only for that internal credential: from anyone else the header is ignored.
@@ -1114,14 +1139,29 @@ export function createManagementApp(deps: ManagementDeps) {
         // Project and token are created together or not at all.
         const created = deps.storage.sqlite
           .transaction(() => {
-            const project = projects.createProject({ at: iso(deps.now()) });
-            if (withoutToken) return { id: project.id, createdAt: project.createdAt };
+            const project = projects.createProject({ at: iso(deps.now()), ...(group !== undefined ? { group } : {}) });
+            if (withoutToken) return { id: project.id, createdAt: project.createdAt, group: project.group };
             const issued = tokens.issueProjectToken(project.id);
             if (!issued.ok) throw new Error("project vanished inside its own transaction");
-            return { id: project.id, token: issued.secret, createdAt: project.createdAt };
+            return { id: project.id, token: issued.secret, createdAt: project.createdAt, group: project.group };
           })
           .immediate();
         return json(201, { ...created, siteUrl: siteUrl(created.id) });
+      },
+      { parse: "none" },
+    )
+
+    .patch(
+      "/v1/projects/:id",
+      async ({ request, params }) => {
+        // Authorized like project creation (an admin credential, never a project token). Only the group label can change: it identifies
+        // several independent projects together for resource accounting and gives them nothing in common.
+        if (authenticate(request).kind !== "admin") throw new ApiError(403, "forbidden", "an admin token is required");
+        if (!PROJECT_ID.test(params.id) || !projects.projectExists(params.id)) throw notFound();
+        const group = groupField(await readJsonObject(request, ["group"]), true) ?? null;
+        // A project deleted since the check above is refused here as well (the store only updates a live project).
+        if (!projects.setProjectGroup(params.id, group)) throw notFound();
+        return json(200, { id: params.id, group });
       },
       { parse: "none" },
     )
@@ -1412,6 +1452,7 @@ export function createManagementApp(deps: ManagementDeps) {
         const live = current === undefined ? undefined : mine.find((instance) => instance.kind === "production" && instance.digest === current.digest);
         const last = hosting.rollouts.list(params.id, 1)[0];
         return json(200, {
+          group: projects.projectGroup(params.id),
           databases: deps.appDatabase === undefined ? null : databaseView(deps.appDatabase, params.id),
           egress: hosting.projectRuntime.egress(params.id),
           production:
@@ -1484,6 +1525,8 @@ export function createManagementApp(deps: ManagementDeps) {
         if (authenticate(request).kind !== "admin") throw new ApiError(403, "forbidden", "an admin token is required");
         const hosting = requireHosting();
         const status = hosting.supervisor.status();
+        const grouped = projects.groupedProjects();
+        const groupOf = new Map(grouped.map((entry) => [entry.projectId, entry.group]));
         return json(200, {
           reconciled: status.reconciled,
           capacity: {
@@ -1496,8 +1539,17 @@ export function createManagementApp(deps: ManagementDeps) {
             cgroupHeadroomMiB: hosting.host.cgroupHeadroomMiB() ?? null,
             freeDiskBytes: hosting.host.freeDiskBytes(),
           },
-          instances: status.instances.map((instance) => ({ projectId: instance.projectId, ...instanceView(instance) })),
-          unfinishedRollouts: status.unfinishedRollouts.map((rollout) => ({ rolloutId: rollout.id, projectId: rollout.projectId, kind: rollout.kind, state: rollout.status })),
+          instances: status.instances.map((instance) => ({ projectId: instance.projectId, group: groupOf.get(instance.projectId) ?? null, ...instanceView(instance) })),
+          unfinishedRollouts: status.unfinishedRollouts.map((rollout) => ({
+            rolloutId: rollout.id,
+            projectId: rollout.projectId,
+            group: groupOf.get(rollout.projectId) ?? null,
+            kind: rollout.kind,
+            state: rollout.status,
+          })),
+          // Each group's projects (a static-only one has no instance) with the instances holding a guest VM and their memory, each at
+          // its own size. Ungrouped projects are not summarised.
+          groups: groupUsage(grouped, status.instances),
         });
       },
       { parse: "none" },

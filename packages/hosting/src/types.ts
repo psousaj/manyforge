@@ -150,6 +150,8 @@ export type InstanceStatusView = {
   readonly recentExits: number;
   readonly expiresAt: number;
   readonly lastUsedAt: number;
+  /** This instance's own guest memory, MiB: what admission charges for it (its release's declared value or the operator's default). */
+  readonly memoryMiB: number;
 };
 
 export type SupervisorStatus = {
