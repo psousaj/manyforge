@@ -81,6 +81,27 @@ describe("what needs no PostgreSQL", () => {
     expect(await make().rotate(id, "production")).toEqual({ ok: false, error: { code: "suspended" } });
   });
 
+  test("startup reconcile invokes maintenance per unfinished credential scope before PostgreSQL work", async () => {
+    const id = project();
+    const names = deriveAppDatabaseNames(id, "production");
+    store.ensureIntent(id, "production", () => ({
+      dbName: names.database,
+      roleName: names.role,
+      passwordEnc: crypto.seal("p".repeat(43), { projectId: id, scope: "production" }),
+      keyVersion: crypto.keyVersion,
+      quotaBytes: 1024 ** 3,
+    }));
+    const entered: string[] = [];
+    const report = await make().reconcile(async (projectId, scope, operation) => {
+      entered.push(`${projectId}/${scope}`);
+      return operation();
+    });
+
+    expect(entered).toEqual([`${id}/production`]);
+    expect(report.attempted).toBe(1);
+    expect(report.failed).toHaveLength(1);
+  });
+
   test("rotating a database that does not exist is project_not_found", async () => {
     expect(await make().rotate(project(), "production")).toEqual({ ok: false, error: { code: "project_not_found" } });
   });

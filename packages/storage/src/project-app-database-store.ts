@@ -229,6 +229,28 @@ export class ProjectAppDatabaseStore {
     return this.#transition(projectId, scope, ["provisioning"], { state: "ready", failureReason: null });
   }
 
+  /** Starts quota resumption in a non-ready state without notifying managed-environment readers. */
+  beginResume(projectId: string, scope: AppDatabaseScope): boolean {
+    assertScope(scope);
+    return this.#db.update(projectAppDatabases)
+      .set({
+        state: "provisioning",
+        failureReason: null,
+        suspendedState: null,
+        suspendedFailureReason: null,
+        quotaSuspended: false,
+        updatedAt: this.#stamp(),
+      })
+      .where(and(
+        eq(projectAppDatabases.projectId, projectId),
+        eq(projectAppDatabases.scope, scope),
+        eq(projectAppDatabases.state, "suspended"),
+        eq(projectAppDatabases.quotaSuspended, true),
+        isNull(projectAppDatabases.deletedAt),
+      ))
+      .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
+  }
+
   /**
    * `provisioning` -> `failed`. A `ready` row is never flipped by a failed run. `reason` is one of the fixed codes (never an error
    * message, which could carry secrets). False when the row is not `provisioning`.

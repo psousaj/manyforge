@@ -89,6 +89,8 @@ export type AppDatabaseProvisionerOptions = {
   readonly capacityReady?: () => boolean;
   /** Free-disk floor gate, checked only when the database itself must be allocated. */
   readonly databaseAllocationReady?: () => boolean;
+  /** Test seam at the exact verifier mutation boundary; production leaves this unset. */
+  readonly onVerifierWrite?: (projectId: string, scope: AppDatabaseScope) => void | Promise<void>;
 };
 
 /** Stage failure: carries only a fixed code and, for diagnostics, PostgreSQL's SQLSTATE. */
@@ -144,6 +146,7 @@ export class AppDatabaseProvisioner {
   readonly #probe: (connectionString: string) => Promise<boolean>;
   readonly #capacityReady: () => boolean;
   readonly #databaseAllocationReady: () => boolean;
+  readonly #onVerifierWrite: AppDatabaseProvisionerOptions["onVerifierWrite"];
   readonly #pool: Pool;
   readonly #inflight = new Map<string, { readonly operation: "provision" | "rotate"; readonly promise: Promise<AppDatabaseProvisionResult> }>();
   #queue: Promise<unknown> = Promise.resolve();
@@ -167,6 +170,7 @@ export class AppDatabaseProvisioner {
     this.#probe = options.loginProbe ?? loginWorks;
     this.#capacityReady = options.capacityReady ?? (() => true);
     this.#databaseAllocationReady = options.databaseAllocationReady ?? (() => true);
+    this.#onVerifierWrite = options.onVerifierWrite;
     this.#pool = new Pool({
       // The search path is pinned (and verified per connection) before anything else runs.
       connectionString: trustedConnectionString(this.#databaseUrl),
@@ -400,12 +404,17 @@ export class AppDatabaseProvisioner {
   }
 
   /** Re-drives every row that is provisioning or failed (never a suspended one). */
-  async reconcile(): Promise<AppDatabaseReconcileReport> {
+  async reconcile(
+    withMaintenance?: <T>(projectId: string, scope: AppDatabaseScope, operation: () => Promise<T>) => Promise<T>,
+  ): Promise<AppDatabaseReconcileReport> {
     const rows = this.#store.listNeedingReconcile();
     const ready: { projectId: string; scope: AppDatabaseScope }[] = [];
     const failed: { projectId: string; scope: AppDatabaseScope; error: AppDatabaseProvisionError }[] = [];
     for (const row of rows) {
-      const result = await this.#forced(row.projectId, row.scope);
+      const run = () => this.#forced(row.projectId, row.scope);
+      const result = withMaintenance === undefined
+        ? await run()
+        : await withMaintenance(row.projectId, row.scope, run);
       if (result.ok) ready.push({ projectId: row.projectId, scope: row.scope });
       else failed.push({ projectId: row.projectId, scope: row.scope, error: result.error });
     }
@@ -653,6 +662,7 @@ export class AppDatabaseProvisioner {
 
       // A CREATEROLE admin may not even name SUPERUSER, REPLICATION or BYPASSRLS in ALTER ROLE, so converge only the attributes it may
       // change and verify the rest below.
+      await this.#onVerifierWrite?.(projectId, names.scope);
       await admin.query(
         `ALTER ROLE ${role} LOGIN NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT ${ROLE_CONNECTION_LIMIT} VALID UNTIL 'infinity' PASSWORD '${verifier}'`,
       );

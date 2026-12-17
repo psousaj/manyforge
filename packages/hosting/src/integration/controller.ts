@@ -19,6 +19,7 @@ import {
   ArtifactRuntimeStore,
   ENV_HKDF_INFO,
   PreviewStore,
+  PreviewIntentStore,
   ProjectEnvStore,
   ProjectRuntimeStore,
   ReleaseStore,
@@ -41,6 +42,7 @@ const storage = openStorage(join(dataDir, "manyforge.db"));
 const store = await openArtifactStore({ root: storeRoot, limits: { ...DEFAULT_ARTIFACT_LIMITS, maxEntries: 10_000, maxTotalBytes: 192 * 1024 * 1024 } });
 const releases = new ReleaseStore(storage.db);
 const previews = new PreviewStore(storage.db);
+const previewIntents = new PreviewIntentStore(storage.db);
 const instances = new RuntimeInstanceStore(storage.db);
 const rollouts = new RolloutStore(storage.db);
 const runtimes = new ArtifactRuntimeStore(storage.db);
@@ -101,6 +103,7 @@ const supervisor = createSupervisor({
   rollouts,
   releases,
   previews,
+  previewIntents,
   env,
   projectRuntime,
   config: hostingConfig({

@@ -1945,6 +1945,48 @@ DROP TRIGGER IF EXISTS managed_preview_retries_guard_update;
 DROP TABLE managed_preview_retries;
 `,
   },
+  {
+    id: "0027_credential_resume_and_preview_intent_recovery",
+    // Pre-0025 controllers had no durable preview intent for an accepted runtime that was still live at upgrade.
+    sql: `
+DROP TRIGGER project_app_databases_guard_state;
+CREATE TRIGGER project_app_databases_guard_state
+BEFORE UPDATE OF state ON project_app_databases
+WHEN NEW.state <> OLD.state
+  AND NOT (
+    (OLD.state = 'provisioning' AND NEW.state IN ('ready', 'failed', 'suspended'))
+    OR (OLD.state = 'failed' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'ready' AND NEW.state IN ('provisioning', 'suspended'))
+    OR (OLD.state = 'suspended' AND (
+      (OLD.suspended_state IS NOT NULL AND NEW.state = OLD.suspended_state)
+      OR (OLD.suspended_state IS NULL AND NEW.state = 'ready')
+      OR (NEW.state = 'provisioning' AND NEW.quota_suspended = 0)
+    ))
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'project_app_databases: this state change is not allowed');
+END;
+
+INSERT OR IGNORE INTO preview_runtime_intents
+  (preview_generation_id, preview_id_hash, project_id, digest, instance_deadline, created_at, updated_at)
+SELECT i.preview_generation_id, i.preview_id_hash, i.project_id, i.digest, i.expires_at, i.created_at, i.updated_at
+FROM runtime_instances i
+JOIN previews p ON p.id = i.preview_generation_id
+  AND p.id_hash = i.preview_id_hash
+  AND p.project_id = i.project_id
+  AND p.digest = i.digest
+WHERE i.kind = 'preview'
+  AND i.status IN ('ready', 'provisioning', 'restarting', 'draining')
+  AND i.expires_at > CAST(unixepoch('subsec') * 1000 AS INTEGER)
+  AND p.expires_at > CAST(unixepoch('subsec') * 1000 AS INTEGER)
+  AND p.deleted_at IS NULL
+  AND i.id = (
+    SELECT latest.id FROM runtime_instances latest
+    WHERE latest.kind = 'preview' AND latest.preview_generation_id = i.preview_generation_id
+    ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+  );
+`,
+  },
 ];
 
 export class MigrationError extends Error {

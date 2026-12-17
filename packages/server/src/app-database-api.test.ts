@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  AppDatabaseQuotaWatcher,
   DEFAULT_DATABASE_QUOTA_BYTES,
   DEFAULT_TOTAL_QUOTA_BYTES,
   deriveAppDatabaseNames,
@@ -7,12 +8,16 @@ import {
 import {
   FAKE_APP_DATABASE_PASSWORD,
   api,
+  call,
   createProject,
   fakeAppDatabaseAdmin,
+  MGMT,
   setup,
   testEnvBox,
+  uploadInit,
   type Env,
 } from "./test-support";
+import { encodeArtifactUpload } from "./upload-format";
 
 const UNKNOWN_PROJECT = "prj_00000000-0000-4000-8000-000000000000";
 const GATE = "10.250.47.2";
@@ -43,6 +48,42 @@ async function make(options: Parameters<typeof setup>[0] = {}): Promise<Env> {
 
 const db = (env: Env, id: string, token: string, method = "GET", body?: unknown, suffix = "") =>
   api(env.server, `/v1/projects/${id}/database${suffix}`, token, method, body);
+
+const MATRIX_RUNTIME = {
+  schema: 1,
+  kind: "elysia",
+  runtime: "bun-1.4.5",
+  entry: "server/entry.mjs",
+  health: { path: "/healthz", timeoutSeconds: 5 },
+  env: { required: ["DATABASE_URL"], optional: [] },
+};
+
+async function startMatrixGuest(env: Env & { hosting: NonNullable<Env["hosting"]> }, projectId: string, token: string, scope: "production" | "preview") {
+  const encoded = encodeArtifactUpload({
+    "index.html": "<!doctype html><title>managed verifier matrix</title>",
+    "server/entry.mjs": "export default {}",
+    ".manyforge/runtime.json": JSON.stringify(MATRIX_RUNTIME),
+  });
+  const uploaded = await call(env.server, MGMT, `/v1/projects/${projectId}/artifacts`, uploadInit(encoded, token));
+  expect(uploaded.status).toBe(201);
+  const previewReply = await env.hosting.settle(api(env.server, `/v1/projects/${projectId}/previews`, token, "POST", {
+    digest: encoded.digest,
+    ttlSeconds: scope === "preview" ? 1 : 3600,
+  }));
+  expect(previewReply.status).toBe(201);
+  const previewId = previewReply.json.previewId as string;
+  if (scope === "production") {
+    const published = await env.hosting.settle(api(env.server, `/v1/projects/${projectId}/publish`, token, "POST", {
+      digest: encoded.digest,
+      expectedCurrentDigest: null,
+    }));
+    expect(published.status).toBe(200);
+    const removed = await env.hosting.settle(api(env.server, `/v1/projects/${projectId}/previews/${previewId}`, token, "DELETE"));
+    expect(removed.status).toBe(204);
+  }
+  expect(env.hosting.world.sandboxes.size).toBeGreaterThan(0);
+  return { previewId };
+}
 
 async function provisioned(env: Env) {
   const project = await createProject(env);
@@ -92,6 +133,22 @@ describe("access control", () => {
     const project = await createProject(env);
     expect((await db(env, project.id, env.adminToken, "POST")).status).toBe(200);
     expect((await db(env, project.id, env.adminToken)).json.production.state).toBe("ready");
+  });
+
+  test("database creation applies each verifier inside scope maintenance", async () => {
+    const env = await make({ hosting: {} });
+    const project = await createProject(env);
+    const supervisor = env.hosting!.supervisor;
+    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
+    const scopes: string[] = [];
+    supervisor.withCredentialMaintenance = async (projectId, scope, operation) => {
+      scopes.push(`${projectId}/${scope}`);
+      return maintenance(projectId, scope, operation);
+    };
+
+    const reply = await db(env, project.id, project.token, "POST");
+    expect(reply.status).toBe(200);
+    expect(scopes).toEqual([`${project.id}/production`, `${project.id}/preview`]);
   });
 });
 
@@ -145,17 +202,17 @@ describe("provisioning", () => {
     const env = await make();
     const first = await createProject(env);
     const second = await createProject(env);
-    const original = env.appDatabase!.provisioner.ensureBoth.bind(env.appDatabase!.provisioner);
+    const original = env.appDatabase!.provisioner.ensureProvisioned.bind(env.appDatabase!.provisioner);
     let enter!: () => void;
     let release!: () => void;
     const entered = new Promise<void>((resolve) => (enter = resolve));
     const held = new Promise<void>((resolve) => (release = resolve));
-    env.appDatabase!.provisioner.ensureBoth = async (projectId) => {
+    env.appDatabase!.provisioner.ensureProvisioned = async (projectId, scope) => {
       if (projectId === first.id) {
         enter();
         await held;
       }
-      return original(projectId);
+      return original(projectId, scope);
     };
 
     const slow = db(env, first.id, first.token, "POST");
@@ -290,6 +347,57 @@ describe("provisioning", () => {
     expect(store.get(project.id, "production")?.quotaSuspended).toBe(false);
   });
 
+  test("quota resume runs through supervisor credential maintenance", async () => {
+    let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
+    const env = await make({
+      hosting: {},
+      appDatabaseAdmin: (storage) => {
+        fake = fakeAppDatabaseAdmin(storage);
+        return {
+          ...fake,
+          applyQuota: async (projectId, scope) => {
+            fake.store.resume(projectId, scope);
+            return fake.store.get(projectId, scope);
+          },
+        };
+      },
+    });
+    const project = await provisioned(env);
+    fake.store.suspend(project.id, "production");
+    const supervisor = env.hosting!.supervisor;
+    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
+    let calls = 0;
+    supervisor.withCredentialMaintenance = async (projectId, scope, operation) => {
+      calls += 1;
+      return maintenance(projectId, scope, operation);
+    };
+
+    const reply = await db(env, project.id, env.adminToken, "POST", {
+      scope: "production",
+      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2,
+    }, "/quota");
+
+    expect(reply.status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  test("known suspended rotation refusal does not destroy guests or enter maintenance", async () => {
+    const env = await make({ hosting: {} });
+    const project = await provisioned(env);
+    env.appDatabase!.store.suspend(project.id, "production");
+    const supervisor = env.hosting!.supervisor;
+    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
+    let calls = 0;
+    supervisor.withCredentialMaintenance = async (projectId, scope, operation) => {
+      calls += 1;
+      return maintenance(projectId, scope, operation);
+    };
+
+    const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
+    expect(reply.status).toBe(409);
+    expect(calls).toBe(0);
+  });
+
   test("a failed quota repair is reported, and a successful retry adopts the same durable credential version", async () => {
     let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
     let repairAttempts = 0;
@@ -307,11 +415,31 @@ describe("provisioning", () => {
             }
             if (repairAttempts === 1) {
               fake.store.markFailed(projectId, scope, "login_probe_failed");
+              fake.store.suspend(projectId, scope);
             } else {
               if (row?.state === "failed") fake.store.markProvisioning(projectId, scope);
               fake.store.markReady(projectId, scope);
             }
             return fake.store.get(projectId, scope);
+          },
+          applyQuotaWithOutcome: async (projectId, scope) => {
+            const row = await (async () => {
+              repairAttempts++;
+              let current = fake.store.get(projectId, scope);
+              if (current?.state === "suspended") {
+                fake.store.resume(projectId, scope);
+                current = fake.store.get(projectId, scope);
+              }
+              if (repairAttempts === 1) {
+                fake.store.markFailed(projectId, scope, "login_probe_failed");
+                fake.store.suspend(projectId, scope);
+              } else {
+                if (current?.state === "failed") fake.store.markProvisioning(projectId, scope);
+                fake.store.markReady(projectId, scope);
+              }
+              return fake.store.get(projectId, scope);
+            })();
+            return { row, resumeAttempted: true, resumeSucceeded: repairAttempts > 1 };
           },
         };
       },
@@ -333,6 +461,103 @@ describe("provisioning", () => {
     expect(repaired.status).toBe(200);
     expect(fake.store.get(project.id, "production")?.secretVersion).toBe(desiredVersion);
     expect(repairAttempts).toBe(2);
+  });
+
+  test.each([
+    ["failed login probe", false, 502, "suspended"],
+    ["successful login probe", true, 200, "ready"],
+  ] as const)("real quota watcher + HTTP handler: %s resumes with the correct response", async (_label, succeeds, status, finalState) => {
+    const versions: Record<"production" | "preview", number> = { production: 1, preview: 1 };
+    let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
+    const env = await setup({
+      mode: "artifact-hosting",
+      appDatabaseAdmin: (storage) => {
+        fake = fakeAppDatabaseAdmin(storage);
+        fake.onVerifierWrite = (_projectId, scope) => { versions[scope] += 1; };
+        return fake;
+      },
+      hosting: {
+        managed: {
+          readiness: () => "ready",
+          hasIntent: () => true,
+          forScope: (_projectId, scope) => ({
+            values: { DATABASE_URL: `postgres://tenant@10.250.47.2/app?scope=${scope}&credentialVersion=${versions[scope]}` },
+            version: versions[scope],
+            extraSecrets: {},
+            privateAddresses: ["10.250.47.2"],
+          }),
+        },
+      },
+    });
+    envs.push(env);
+    const project = await provisioned(env);
+    const hostedEnvMatchesVersion: boolean[] = [];
+    env.hosting!.world.beforeServe = async (_id, request) => {
+      const url = new URL(request.env?.DATABASE_URL ?? "postgres://invalid");
+      const scope = url.searchParams.get("scope") as "production" | "preview";
+      hostedEnvMatchesVersion.push(Number(url.searchParams.get("credentialVersion")) === versions[scope]);
+    };
+    await startMatrixGuest(env as Env & { hosting: NonNullable<Env["hosting"]> }, project.id, project.token, "production");
+    const servesBeforeResume = env.hosting!.world.serveCalls.length;
+    const admin = env.appDatabase!;
+    admin.store.suspend(project.id, "production");
+    let roleLogin = false;
+    const row = admin.store.get(project.id, "production")!;
+    const watcher = new AppDatabaseQuotaWatcher({
+      store: admin.store as never,
+      pool: {
+        query: async (text: string) => {
+          if (text.includes("shobj_description")) {
+            return { rows: [{ marker: `manyforge-appdb:v1:${row.projectId}:${row.scope}:${row.roleName}`, owner: row.roleName }] };
+          }
+          if (text.includes("pg_database_size")) return { rows: [{ size_bytes: "1" }] };
+          if (text.includes("ALTER ROLE") && text.includes("NOLOGIN")) roleLogin = false;
+          else if (text.includes("ALTER ROLE") && text.includes("LOGIN")) roleLogin = true;
+          if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: roleLogin }] };
+          if (text.includes("count(*)::text")) return { rows: [{ count: "0" }] };
+          return { rows: [] };
+        },
+      } as never,
+      onResumeProvisioning: async (projectId, scope) => {
+        const result = await admin.provisioner.ensureProvisioned(projectId, scope);
+        if (succeeds && result.ok) roleLogin = true;
+        return succeeds && result.ok;
+      },
+      withCredentialMaintenance: (projectId, scope, operation) =>
+        env.hosting!.supervisor.withCredentialMaintenance(projectId, scope, operation),
+    });
+    admin.applyQuotaWithOutcome = (projectId, scope) => watcher.applyQuotaWithOutcome(projectId, scope);
+    Object.assign(admin, { quotaApplyUsesMaintenance: true });
+    const writes: string[] = [];
+    admin.onVerifierWrite = (projectId, scope) => {
+      writes.push(`${projectId}/${scope}`);
+      versions[scope] += 1;
+    };
+    if (!succeeds) admin.failWith = { code: "provisioning_failed", reason: "login_probe_failed" };
+
+    const response = await env.hosting!.settle(db(env, project.id, env.adminToken, "POST", {
+      scope: "production",
+      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2,
+    }, "/quota"));
+
+    try {
+      expect(succeeds ? [200, 202] : [status]).toContain(response.status);
+      expect(admin.store.get(project.id, "production")?.state).toBe(finalState);
+      expect(admin.store.get(project.id, "production")?.quotaSuspended).toBe(!succeeds);
+      expect(roleLogin).toBe(succeeds);
+      expect(writes).toEqual(succeeds ? [`${project.id}/production`] : []);
+      if (succeeds) {
+        for (let attempt = 0; attempt < 20 && env.hosting!.world.serveCalls.length <= servesBeforeResume; attempt++) {
+          await env.hosting!.clock.advance(500);
+        }
+        expect(env.hosting!.world.serveCalls.length).toBeGreaterThan(servesBeforeResume);
+        expect(hostedEnvMatchesVersion.every(Boolean)).toBe(true);
+        expect(new URL(env.hosting!.world.serveCalls.at(-1)!.request.env!.DATABASE_URL!).searchParams.get("credentialVersion"))
+          .toBe(String(versions.production));
+      }
+    } finally {
+      await watcher.close();
+    }
   });
 
   test("a repaired database with incomplete workload adoption returns a convergence response and later polls ready", async () => {
@@ -435,6 +660,23 @@ describe("provisioning", () => {
 });
 
 describe("rotation", () => {
+  test("runs the PostgreSQL rotation through supervisor credential maintenance", async () => {
+    const env = await make({ hosting: {} });
+    const project = await provisioned(env);
+    const supervisor = env.hosting!.supervisor;
+    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
+    let calls = 0;
+    supervisor.withCredentialMaintenance = async (projectId, scope, operation) => {
+      calls += 1;
+      return maintenance(projectId, scope, operation);
+    };
+
+    const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
+
+    expect(reply.status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
   test("a rotation that times out continues into workload convergence when the database intent commits", async () => {
     const env = await make({
       appDatabaseAdmin: (storage) => fakeAppDatabaseAdmin(storage, { provisionTimeoutMs: 2 }),

@@ -39,7 +39,7 @@ describe("migration 0018 and 0019", () => {
     const previewMigrationIndex = MIGRATIONS.findIndex((migration) => migration.id === "0017_preview_slugs_and_access_codes");
     expect(previewMigrationIndex).toBeGreaterThan(0);
     expect(MIGRATIONS[previewMigrationIndex - 1]?.id).toBe("0016_release_source");
-    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 10).map((migration) => migration.id)).toEqual([
+    expect(MIGRATIONS.slice(previewMigrationIndex, previewMigrationIndex + 11).map((migration) => migration.id)).toEqual([
       "0017_preview_slugs_and_access_codes",
       "0018_project_app_databases",
       "0019_app_database_quota_suspension",
@@ -47,16 +47,17 @@ describe("migration 0018 and 0019", () => {
       "0021_managed_preview_retries",
       "0022_preview_generation_identity",
       "0023_preview_slug_reservations_no_replace",
-      "0024_app_database_suspension_lifecycle",
-      "0025_preview_runtime_intents",
-      "0026_remove_managed_preview_retries",
-    ]);
+       "0024_app_database_suspension_lifecycle",
+       "0025_preview_runtime_intents",
+       "0026_remove_managed_preview_retries",
+       "0027_credential_resume_and_preview_intent_recovery",
+     ]);
   });
 
   test("0024 treats a legacy suspended row as unfinished and requiring credential convergence", () => {
     const sqlite = new Database(":memory:");
     try {
-      migrate(sqlite, MIGRATIONS.slice(0, -3));
+      migrate(sqlite, MIGRATIONS.slice(0, -4));
       const id = "prj_11111111-1111-4111-8111-111111111111";
       const name = "mfp_11111111111141118111111111111111";
       sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${id}', '2026-01-01T00:00:00.000Z')`);
@@ -79,6 +80,21 @@ describe("migration 0018 and 0019", () => {
 });
 
 describe("quota suspension intent", () => {
+  test("a resume remains non-ready and silent until PostgreSQL verification marks it ready", () => {
+    const id = project();
+    store.ensureIntent(id, "production", () => intentFor(id, "production"));
+    store.markReady(id, "production");
+    store.suspend(id, "production");
+    const writes: string[] = [];
+    store.onChange((projectId, scope) => writes.push(`${projectId}/${scope}`));
+
+    expect(store.beginResume(id, "production")).toBe(true);
+    expect(store.get(id, "production")).toMatchObject({ state: "provisioning", quotaSuspended: false });
+    expect(writes).toEqual([]);
+    expect(store.markReady(id, "production")).toBe(true);
+    expect(writes).toEqual([`${id}/production`]);
+  });
+
   test("is persisted independently of lifecycle failure and blocks rotation until resume", () => {
     const id = project();
     store.ensureIntent(id, "production", () => intentFor(id, "production"));

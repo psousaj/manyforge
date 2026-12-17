@@ -5,7 +5,7 @@ import { DEFAULT_DATABASE_QUOTA_BYTES, QUOTA_WARN_RATIO } from "./limits";
 import { AppDatabaseQuotaWatcher } from "./quota-watcher";
 
 const projectId = "prj_00000000-0000-4000-8000-000000000001";
-const row = (quotaBytes = DEFAULT_DATABASE_QUOTA_BYTES, sizeBytes: number | null = null, state: "ready" | "suspended" | "failed" = "ready") => ({
+const row = (quotaBytes = DEFAULT_DATABASE_QUOTA_BYTES, sizeBytes: number | null = null, state: "ready" | "suspended" | "failed" | "provisioning" = "ready") => ({
   projectId,
   scope: "production" as const,
   dbName: "mfp_00000000000040008000000000000001",
@@ -14,10 +14,11 @@ const row = (quotaBytes = DEFAULT_DATABASE_QUOTA_BYTES, sizeBytes: number | null
   sizeBytes,
   state,
   quotaSuspended: state === "suspended",
+  suspendedState: undefined as "ready" | "failed" | "provisioning" | undefined,
   deletedAt: null,
 });
 
-function fixture(initial = row(), failMeasure = false) {
+function fixture(initial = row(), failMeasure = false, onResumeProvisioning?: (projectId: string, scope: "production" | "preview") => Promise<boolean>) {
   let current = initial;
   const events: string[] = [];
   const store = {
@@ -40,6 +41,24 @@ function fixture(initial = row(), failMeasure = false) {
       events.push("resumed");
       return true;
     },
+    beginResume: () => {
+      if (current.state !== "suspended") return false;
+      current = { ...current, state: "provisioning" as const, quotaSuspended: false };
+      events.push("resume-started");
+      return true;
+    },
+    markReady: () => {
+      if (current.state !== "provisioning") return false;
+      current = { ...current, state: "ready" as const };
+      events.push("ready");
+      return true;
+    },
+    markFailed: () => {
+      if (current.state !== "provisioning") return false;
+      current = { ...current, state: "failed" as const };
+      events.push("resume-failed");
+      return true;
+    },
     setQuota: (_project: string, _scope: string, quotaBytes: number) => {
       current = { ...current, quotaBytes };
       events.push(`quota:${quotaBytes}`);
@@ -58,7 +77,7 @@ function fixture(initial = row(), failMeasure = false) {
         return { rows: [{ size_bytes: String(current.sizeBytes ?? 0) }] };
       }
       if (text.includes("ALTER ROLE") && text.includes("NOLOGIN")) roleLogin = false;
-      if (text.includes("ALTER ROLE") && text.includes("LOGIN")) roleLogin = true;
+      else if (text.includes("ALTER ROLE") && text.includes("LOGIN")) roleLogin = true;
       if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: roleLogin }] };
         if (text.includes("count(*)::text")) return { rows: [{ count: "0" }] };
         return { rows: [] };
@@ -66,8 +85,9 @@ function fixture(initial = row(), failMeasure = false) {
   };
   return {
     watcher: new AppDatabaseQuotaWatcher({
-      store: store as unknown as Pick<ProjectAppDatabaseStore, "listAll" | "get" | "recordSize" | "suspend" | "resume" | "setQuota" | "totals">,
+      store: store as unknown as Pick<ProjectAppDatabaseStore, "listAll" | "get" | "recordSize" | "suspend" | "resume" | "beginResume" | "setQuota" | "totals">,
       pool: pool as unknown as Pick<Pool, "query">,
+      ...(onResumeProvisioning === undefined ? {} : { onResumeProvisioning }),
     }),
     store,
     events,
@@ -220,6 +240,16 @@ describe("app database quota watcher", () => {
     await f.watcher.close();
   });
 
+  test("lowering quota suspends an already-ready over-quota database immediately", async () => {
+    const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES));
+    await f.watcher.setQuota(projectId, "production", DEFAULT_DATABASE_QUOTA_BYTES / 2);
+
+    expect(f.store.get()).toMatchObject({ state: "suspended", quotaSuspended: true });
+    expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
+    expect(f.statements.some((statement) => statement.includes("pg_terminate_backend"))).toBe(true);
+    await f.watcher.close();
+  });
+
   test("still closes and meters a writable database when its lifecycle state is failed", async () => {
     const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES, "failed"));
     await f.watcher.checkOnce();
@@ -239,10 +269,79 @@ describe("app database quota watcher", () => {
   });
 
   test("an admin quota increase re-enables a suspended role only when its current size fits", async () => {
-    const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES, "suspended"));
+    let f!: ReturnType<typeof fixture>;
+    f = fixture(
+      { ...row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES, "suspended"), suspendedState: "ready" },
+      false,
+      async () => {
+        f.store.markReady();
+        return true;
+      },
+    );
     await f.watcher.setQuota(projectId, "production", DEFAULT_DATABASE_QUOTA_BYTES * 2);
     expect(f.store.get().state).toBe("ready");
-    expect(f.statements.some((statement) => statement.includes("LOGIN"))).toBe(true);
+    await f.watcher.close();
+  });
+
+  test("resume keeps the row non-ready until credential application and login verification succeed", async () => {
+    const initial = { ...row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES, "suspended"), suspendedState: "ready" as const };
+    let observedState: string | undefined;
+    const f = fixture(initial, false, async () => {
+      observedState = f.store.get().state;
+      f.store.markReady();
+      return true;
+    });
+
+    const resumed = await f.watcher.setQuota(projectId, "production", DEFAULT_DATABASE_QUOTA_BYTES * 2);
+
+    expect(observedState).toBe("provisioning");
+    expect(resumed?.state).toBe("ready");
+    expect(f.events).toContain("ready");
+    await f.watcher.close();
+  });
+
+  test("a failed resume remains quota-suspended and can be retried by a later quota update", async () => {
+    let f!: ReturnType<typeof fixture>;
+    let shouldFail = true;
+    f = fixture(
+      { ...row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES, "suspended"), suspendedState: "ready" },
+      false,
+      async () => {
+        if (shouldFail) {
+          f.store.markFailed();
+          return false;
+        }
+        f.store.markReady();
+        return true;
+      },
+    );
+
+    const first = await f.watcher.setQuota(projectId, "production", DEFAULT_DATABASE_QUOTA_BYTES * 2);
+    expect(first).toMatchObject({ state: "suspended", quotaSuspended: true });
+    expect(f.events).toContain("resume-failed");
+
+    shouldFail = false;
+    const retry = await f.watcher.setQuota(projectId, "production", DEFAULT_DATABASE_QUOTA_BYTES * 3);
+    expect(retry?.state).toBe("ready");
+    await f.watcher.close();
+  });
+
+  test("resume reports a failed attempt separately from its final re-suspended row", async () => {
+    const f = fixture(
+      { ...row(DEFAULT_DATABASE_QUOTA_BYTES, DEFAULT_DATABASE_QUOTA_BYTES, "suspended"), suspendedState: "ready" },
+      false,
+      async () => {
+        f.store.markFailed();
+        return false;
+      },
+    );
+    const outcome = await f.watcher.setQuotaWithOutcome(projectId, "production", DEFAULT_DATABASE_QUOTA_BYTES * 2);
+
+    expect(outcome).toMatchObject({
+      resumeAttempted: true,
+      resumeSucceeded: false,
+      row: { state: "suspended", quotaSuspended: true },
+    });
     await f.watcher.close();
   });
 });

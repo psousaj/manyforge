@@ -10,32 +10,33 @@ const OTHER_DIGEST = "b".repeat(64);
 const HASH = "1".repeat(64);
 const HASH_2 = "2".repeat(64);
 const HASH_3 = "3".repeat(64);
+const HASH_4 = "4".repeat(64);
 
 function fixture() {
   const sqlite = new Database(":memory:", { strict: true });
   sqlite.exec("PRAGMA foreign_keys = ON");
-  migrate(sqlite, MIGRATIONS.slice(0, -2));
+  migrate(sqlite, MIGRATIONS.slice(0, -3));
   sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${PROJECT}', 'x')`);
   return sqlite;
 }
 
-function preview(sqlite: Database, id: number, hash: string, digest: string, expiresAt: number): void {
+function preview(sqlite: Database, id: number, hash: string, digest: string, expiresAt: number, createdAt = 0): void {
   sqlite.query(`INSERT INTO previews (id, id_hash, project_id, digest, created_at, expires_at, deleted_at, slug)
-    VALUES (?, ?, ?, ?, 0, ?, NULL, NULL)`).run(id, hash, PROJECT, digest, expiresAt);
+    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`).run(id, hash, PROJECT, digest, createdAt, expiresAt);
 }
 
 function instance(sqlite: Database, id: string, generation: number, hash: string, digest: string, status: string, wasReady: number, expiresAt: number, createdAt = 1): void {
   sqlite.query(`INSERT INTO runtime_instances
-    (id, project_id, kind, digest, preview_id_hash, preview_generation_id, env_revision, status, was_ready, created_at, updated_at, expires_at)
-    VALUES (?, ?, 'preview', ?, ?, ?, 0, ?, ?, ?, ?, ?)`)
-    .run(id, PROJECT, digest, hash, generation, status, wasReady, createdAt, createdAt, expiresAt);
+    (id, project_id, kind, digest, preview_id_hash, preview_generation_id, env_revision, status, failure_reason, was_ready, created_at, updated_at, expires_at)
+    VALUES (?, ?, 'preview', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`)
+    .run(id, PROJECT, digest, hash, generation, status, status === "failed" ? "provision_failed" : null, wasReady, createdAt, createdAt, expiresAt);
 }
 
 describe("migration 0025_preview_runtime_intents", () => {
   test("is appended after 0024 and creates durable generation-scoped intents", () => {
-    expect(MIGRATIONS.at(-3)?.id).toBe("0024_app_database_suspension_lifecycle");
-    expect(MIGRATIONS.at(-2)?.id).toBe("0025_preview_runtime_intents");
-    expect(MIGRATIONS.at(-1)?.id).toBe("0026_remove_managed_preview_retries");
+    expect(MIGRATIONS.at(-4)?.id).toBe("0024_app_database_suspension_lifecycle");
+    expect(MIGRATIONS.at(-3)?.id).toBe("0025_preview_runtime_intents");
+    expect(MIGRATIONS.at(-2)?.id).toBe("0026_remove_managed_preview_retries");
     const sqlite = fixture();
     migrate(sqlite);
     expect(sqlite.query<{ name: string }, []>(
@@ -63,7 +64,7 @@ describe("migration 0025_preview_runtime_intents", () => {
       (preview_id_hash, preview_generation_id, project_id, digest, expires_at, updated_at)
       VALUES (?, 3, ?, ?, 60_000, 4)`).run(HASH_3, PROJECT, DIGEST);
 
-    migrate(sqlite, MIGRATIONS.slice(0, -1));
+    migrate(sqlite, MIGRATIONS.slice(0, -2));
 
     expect(sqlite.query("SELECT preview_generation_id, instance_deadline FROM preview_runtime_intents ORDER BY preview_generation_id").all())
       .toEqual([
@@ -78,6 +79,32 @@ describe("migration 0025_preview_runtime_intents", () => {
       .toEqual([
         { preview_generation_id: 1, instance_deadline: 30_000 },
         { preview_generation_id: 2, instance_deadline: 25_000 },
+      ]);
+    sqlite.close();
+  });
+});
+
+describe("migration 0027 preview intent upgrade backfill", () => {
+  test("preserves exact deadlines for live pre-0025 preview instances and excludes terminal previews", () => {
+    const sqlite = fixture();
+    const createdAt = Date.now();
+    const expiry = createdAt + 300_000;
+    preview(sqlite, 1, HASH, DIGEST, expiry, createdAt);
+    preview(sqlite, 2, HASH_2, OTHER_DIGEST, expiry, createdAt);
+    preview(sqlite, 3, HASH_3, DIGEST, expiry, createdAt);
+    preview(sqlite, 4, HASH_4, OTHER_DIGEST, expiry, createdAt);
+    instance(sqlite, "rin_up_ready", 1, HASH, DIGEST, "ready", 1, expiry - 11_111, createdAt + 1);
+    instance(sqlite, "rin_up_restarting", 2, HASH_2, OTHER_DIGEST, "restarting", 1, expiry - 22_222, createdAt + 1);
+    instance(sqlite, "rin_up_failed", 3, HASH_3, DIGEST, "failed", 1, expiry - 33_333, createdAt + 1);
+    instance(sqlite, "rin_up_draining", 4, HASH_4, OTHER_DIGEST, "draining", 1, expiry - 44_444, createdAt + 1);
+
+    migrate(sqlite);
+
+    expect(sqlite.query("SELECT preview_generation_id, instance_deadline FROM preview_runtime_intents ORDER BY preview_generation_id").all())
+      .toEqual([
+        { preview_generation_id: 1, instance_deadline: expiry - 11_111 },
+        { preview_generation_id: 2, instance_deadline: expiry - 22_222 },
+        { preview_generation_id: 4, instance_deadline: expiry - 44_444 },
       ]);
     sqlite.close();
   });
@@ -133,6 +160,53 @@ describe("PreviewIntentStore", () => {
     expect(intents.previewIntents()).toMatchObject([{ previewGenerationId: 1, instanceDeadline: 9000 }]);
     expect(() => storage.sqlite.exec("UPDATE preview_runtime_intents SET instance_deadline = 9500 WHERE preview_generation_id = 1"))
       .toThrow(/deadline cannot increase/);
+    storage.close();
+  });
+
+  test("an older failed start cannot drop a newer explicit restart intent", () => {
+    let now = 100;
+    const storage = openStorage(":memory:");
+    storage.sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${PROJECT}', 'x')`);
+    preview(storage.sqlite, 1, HASH, DIGEST, 10_000);
+    const intents = new PreviewIntentStore(storage.db, { clock: () => now });
+    const input = (instanceDeadline: number) => ({
+      previewGenerationId: 1,
+      previewIdHash: HASH,
+      projectId: PROJECT,
+      digest: DIGEST,
+      instanceDeadline,
+    });
+    expect(intents.acceptPreviewIntent(input(5000))).toBe(true);
+    const original = intents.previewIntents()[0]!;
+    now = 200;
+    expect(intents.replaceIntentDeadlineOnExplicitRestart(1, 5000)).toBe(true);
+
+    expect(intents.dropPreviewIntent(1, { instanceDeadline: original.instanceDeadline, updatedAt: original.updatedAt })).toBe(false);
+    expect(intents.previewIntents()).toMatchObject([{ instanceDeadline: 5000 }]);
+    expect(intents.previewIntents()[0]?.updatedAt).toBeGreaterThan(original.updatedAt);
+    storage.close();
+  });
+
+  test("idempotent admission preserves the intent revision while explicit restart changes it", () => {
+    let now = 100;
+    const storage = openStorage(":memory:");
+    storage.sqlite.exec(`INSERT INTO projects (id, created_at) VALUES ('${PROJECT}', 'x')`);
+    preview(storage.sqlite, 1, HASH, DIGEST, 10_000);
+    const intents = new PreviewIntentStore(storage.db, { clock: () => now });
+    const input = {
+      previewGenerationId: 1,
+      previewIdHash: HASH,
+      projectId: PROJECT,
+      digest: DIGEST,
+      instanceDeadline: 5000,
+    };
+    expect(intents.acceptPreviewIntent(input)).toBe(true);
+    const original = intents.previewIntents()[0]!;
+    now = 200;
+    expect(intents.acceptPreviewIntent(input)).toBe(true);
+    expect(intents.previewIntents()[0]?.updatedAt).toBe(original.updatedAt);
+    expect(intents.replaceIntentDeadlineOnExplicitRestart(1, 5000)).toBe(true);
+    expect(intents.previewIntents()[0]?.updatedAt).toBeGreaterThan(original.updatedAt);
     storage.close();
   });
 

@@ -279,7 +279,7 @@ describe("an instance", () => {
     const needs = await h.dynamicArtifact(project, "needs", { env: { required: ["API_KEY", "DB_URL"] } });
     h.env.update(project, { scopes: ["preview"], set: { DB_URL: "x" }, unset: [] });
     const { outcome } = await startPreview(h, project, needs);
-    expect(outcome).toMatchObject({ ok: true, state: "starting" });
+    expect(outcome).toMatchObject({ ok: false, reason: "env_incomplete", missing: ["API_KEY"] });
     expect(h.previewIntents.previewIntents(project)).toHaveLength(0);
     expect(h.world.created).toHaveLength(0);
   });

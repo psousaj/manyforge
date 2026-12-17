@@ -92,6 +92,37 @@ const exists = (name: string, kind: "role" | "database") =>
   });
 
 describe("provisioning", () => {
+  test("rotation only writes its verifier after maintenance confirms live guest destruction", async () => {
+    const id = newProject();
+    let verifierWrites = 0;
+    const p = provisioner({ onVerifierWrite: () => { verifierWrites += 1; } });
+    await p.ensureProvisioned(id, "production");
+    verifierWrites = 0;
+    const tenant = new Client({ connectionString: tenantUrl(p, id, "production") });
+    tenant.on("error", () => {});
+    await tenant.connect();
+    await tenant.query("SELECT 1");
+
+    let release!: () => void;
+    let entered!: () => void;
+    const pendingDestroy = new Promise<void>((resolve) => (release = resolve));
+    const inMaintenance = new Promise<void>((resolve) => (entered = resolve));
+    const rotation = (async () => {
+      entered();
+      await pendingDestroy;
+      return p.rotate(id, "production");
+    })();
+    // This is the supervisor's maintenance barrier: a live workload's guest is not confirmed absent yet.
+    await inMaintenance;
+    expect(verifierWrites).toBe(0);
+    await tenant.end();
+    release();
+
+    expect(await rotation).toMatchObject({ ok: true, alreadyReady: false });
+    expect(verifierWrites).toBe(1);
+    await withClient(tenantUrl(p, id, "production"), (client) => client.query("SELECT 1"));
+  });
+
   test("creates the role and database with exactly the specified attributes, and the row is ready", async () => {
     const id = newProject();
     const p = provisioner();
@@ -273,6 +304,47 @@ describe("provisioning", () => {
 });
 
 describe("quota enforcement", () => {
+  test("quota resume waits for pending guest destruction before the real provisioner writes its verifier", async () => {
+    const id = newProject();
+    let verifierWrites = 0;
+    const p = provisioner({ onVerifierWrite: () => { verifierWrites += 1; } });
+    await p.ensureProvisioned(id, "production");
+    verifierWrites = 0;
+    const names = deriveAppDatabaseNames(id, "production");
+    store.setQuota(id, "production", 1024 * 1024);
+    const watcher = new AppDatabaseQuotaWatcher({
+      store,
+      pool: p.adminPool,
+      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
+      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
+    });
+    quotaWatchers.push(watcher);
+    await watcher.checkOnce();
+    expect(store.get(id, "production")?.state).toBe("suspended");
+    const measured = store.get(id, "production")?.sizeBytes;
+    if (measured === null || measured === undefined) throw new Error("quota size was not measured");
+
+    let release!: () => void;
+    let entered!: () => void;
+    const pendingDestroy = new Promise<void>((resolve) => (release = resolve));
+    const inMaintenance = new Promise<void>((resolve) => (entered = resolve));
+    watcher.setCredentialMaintenance(async (_projectId, _scope, operation) => {
+      entered();
+      await pendingDestroy;
+      return operation();
+    });
+    const resume = watcher.setQuota(id, "production", measured + 1024 * 1024);
+    await inMaintenance;
+    expect(verifierWrites).toBe(0);
+    expect(store.get(id, "production")?.state).toBe("suspended");
+    release();
+
+    expect(await resume).toMatchObject({ state: "ready", quotaSuspended: false });
+    expect(verifierWrites).toBe(1);
+    await withClient(tenantUrl(p, id, "production"), (client) => client.query("SELECT 1"));
+    expect(await asSuperuser(async (client) => (await client.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin)).toBe(true);
+  });
+
   test("a marker collision is reported before quota suspension mutates its role", async () => {
     const id = newProject();
     const p = provisioner();
@@ -324,7 +396,12 @@ describe("quota enforcement", () => {
     const preview = store.get(id, "preview");
     if (preview === undefined) throw new Error("preview row missing");
     store.setQuota(id, "preview", 1024 * 1024);
-    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool });
+    const watcher = new AppDatabaseQuotaWatcher({
+      store,
+      pool: p.adminPool,
+      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
+      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
+    });
     quotaWatchers.push(watcher);
 
     await watcher.checkOnce();
@@ -398,7 +475,12 @@ describe("quota enforcement", () => {
     expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true });
     const names = deriveAppDatabaseNames(id, "production");
     store.setQuota(id, "production", 1024 * 1024);
-    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool });
+    const watcher = new AppDatabaseQuotaWatcher({
+      store,
+      pool: p.adminPool,
+      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
+      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
+    });
     quotaWatchers.push(watcher);
 
     await watcher.checkOnce();

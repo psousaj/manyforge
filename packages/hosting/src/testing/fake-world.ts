@@ -48,9 +48,12 @@ export class FakeWorld {
   serveScript: string[] = [];
   /** When set, `create` rejects with this code. */
   failCreate: "capacity_exhausted" | "unavailable_runtime" | undefined;
+  failDestroy = false;
+  beforeDestroy: ((id: SandboxId) => Promise<void>) | undefined;
   failDeliver = false;
   /** Called after `serve` succeeded, with the new process (lets a test make it healthy or sick). */
   onServed: ((id: SandboxId) => void) | undefined;
+  afterProbe: (() => void) | undefined;
   /** Async barriers for deterministic lock-order and credential-race tests. */
   beforeCreate: ((spec: SandboxCreateSpec) => Promise<void>) | undefined;
   beforeServe: ((id: SandboxId, request: ServeRequest) => Promise<void>) | undefined;
@@ -104,6 +107,8 @@ export class FakeWorld {
       return this.#info(id);
     },
     destroy: async (id) => {
+      await this.beforeDestroy?.(id);
+      if (this.failDestroy) throw new SandboxError({ code: "unavailable_runtime" });
       const sandbox = this.sandboxes.get(id);
       if (sandbox === undefined) return;
       if (sandbox.served?.alive === true) this.#die(sandbox, 137);
@@ -151,10 +156,14 @@ export class FakeWorld {
     this.probes.push({ port: target.port, path: request.path, host: request.hostHeader });
     for (const sandbox of this.sandboxes.values()) {
       if (sandbox.served?.alive === true && sandbox.served.endpoint.port === target.port) {
-        if (this.healthScript.length > 0) return this.healthScript.shift();
-        return sandbox.health === "default" ? this.defaultHealth : sandbox.health;
+        const result = this.healthScript.length > 0
+          ? this.healthScript.shift()
+          : sandbox.health === "default" ? this.defaultHealth : sandbox.health;
+        this.afterProbe?.();
+        return result;
       }
     }
+    this.afterProbe?.();
     return undefined;
   };
 

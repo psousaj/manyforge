@@ -24,13 +24,17 @@ export class FakeManagedEnv implements ManagedEnvSource {
   }
 
   set(projectId: string, scope: ManagedEnvScope, value: ManagedEnv): void {
+    this.setSilently(projectId, scope, value);
+    this.notify();
+  }
+
+  setSilently(projectId: string, scope: ManagedEnvScope, value: ManagedEnv): void {
     this.#scopes.set(`${projectId}/${scope}`, Object.freeze({
       values: Object.freeze({ ...value.values }),
       version: value.version,
       extraSecrets: Object.freeze({ ...value.extraSecrets }),
       privateAddresses: Object.freeze([...value.privateAddresses]),
     }));
-    this.#notify();
   }
 
   setReadiness(value: "ready" | "unavailable" | "cancelled" | "pending"): void {
@@ -40,5 +44,9 @@ export class FakeManagedEnv implements ManagedEnvSource {
 
   #notify(): void {
     for (const listener of this.#listeners) listener();
+  }
+
+  notify(): void {
+    this.#notify();
   }
 }

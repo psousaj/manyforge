@@ -82,7 +82,11 @@ export class PreviewIntentStore {
         AND p.deleted_at IS NULL AND p.expires_at > ? AND ? <= p.expires_at
       ON CONFLICT (preview_generation_id) DO UPDATE SET
         instance_deadline = min(preview_runtime_intents.instance_deadline, excluded.instance_deadline),
-        updated_at = max(preview_runtime_intents.updated_at, excluded.updated_at)
+        updated_at = CASE
+          WHEN excluded.instance_deadline < preview_runtime_intents.instance_deadline
+          THEN max(preview_runtime_intents.updated_at, excluded.updated_at)
+          ELSE preview_runtime_intents.updated_at
+        END
       WHERE preview_runtime_intents.preview_id_hash = excluded.preview_id_hash
         AND preview_runtime_intents.project_id = excluded.project_id
         AND preview_runtime_intents.digest = excluded.digest`)
@@ -98,23 +102,40 @@ export class PreviewIntentStore {
     return rows.map(intentOf);
   }
 
-  dropPreviewIntent(generationId: number): void {
+  dropPreviewIntent(
+    generationId: number,
+    expected?: { readonly instanceDeadline: number; readonly updatedAt?: number },
+  ): boolean {
     this.#checkGeneration(generationId);
-    this.#client.query("DELETE FROM preview_runtime_intents WHERE preview_generation_id = ?").run(generationId);
+    if (expected !== undefined) {
+      const result = expected.updatedAt === undefined
+        ? this.#client.query(
+            "DELETE FROM preview_runtime_intents WHERE preview_generation_id = ? AND instance_deadline = ?",
+          ).run(generationId, expected.instanceDeadline)
+        : this.#client.query(
+            "DELETE FROM preview_runtime_intents WHERE preview_generation_id = ? AND instance_deadline = ? AND updated_at = ?",
+          ).run(generationId, expected.instanceDeadline, expected.updatedAt);
+      return result.changes > 0;
+    }
+    return this.#client.query("DELETE FROM preview_runtime_intents WHERE preview_generation_id = ?").run(generationId).changes > 0;
   }
 
   /** Explicit restart is the sole path allowed to replace an intent with a later deadline. */
   replaceIntentDeadlineOnExplicitRestart(generationId: number, deadline: number): boolean {
     this.#checkGeneration(generationId);
     check(Number.isSafeInteger(deadline) && deadline >= 0, "deadline must be a non-negative safe integer");
-    const now = this.#now();
+    const requestedAt = this.#now();
     let inserted = false;
     this.#db.transaction((tx) => {
       const preview = this.#client.query<{ id: number; id_hash: string; project_id: string; digest: string }, [number, number, number]>(
         `SELECT id, id_hash, project_id, digest FROM previews
          WHERE id = ? AND deleted_at IS NULL AND expires_at > ? AND ? <= expires_at`,
-      ).get(generationId, now, deadline);
+      ).get(generationId, requestedAt, deadline);
       if (preview === null || preview === undefined) return;
+      const previous = this.#client.query<{ updated_at: number }, [number]>(
+        "SELECT updated_at FROM preview_runtime_intents WHERE preview_generation_id = ?",
+      ).get(generationId);
+      const now = Math.max(requestedAt, (previous?.updated_at ?? -1) + 1);
       tx.run(sql`DELETE FROM preview_runtime_intents WHERE preview_generation_id = ${generationId}`);
       tx.run(sql`INSERT INTO preview_runtime_intents
         (preview_generation_id, preview_id_hash, project_id, digest, instance_deadline, created_at, updated_at)

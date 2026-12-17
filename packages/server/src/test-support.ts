@@ -22,7 +22,7 @@ import {
   type AppDatabaseProvisionError,
   type AppDatabaseProvisionResult,
 } from "@manyforge/app-database";
-import { createSupervisor, hostingConfig, type HostingConfig, type Supervisor } from "@manyforge/hosting";
+import { createSupervisor, hostingConfig, type HostingConfig, type ManagedEnvSource, type Supervisor } from "@manyforge/hosting";
 import { FakeClock, FakeWorld } from "@manyforge/hosting/test-support";
 import { createSecretBox, type SecretBox } from "@manyforge/secrets";
 import {
@@ -220,6 +220,10 @@ export type FakeAppDatabase = AppDatabaseAdmin & {
   readonly store: ProjectAppDatabaseStore;
   readonly crypto: AppDatabaseCrypto;
   readonly provisionCalls: string[];
+  /** Test-only spy at the fake provisioner's verifier-application boundary. */
+  onVerifierWrite: ((projectId: string, scope: AppDatabaseScope) => void) | undefined;
+  reconcile(withMaintenance?: <T>(projectId: string, scope: AppDatabaseScope, operation: () => Promise<T>) => Promise<T>): Promise<void>;
+  applyQuotaWithOutcome?: NonNullable<AppDatabaseAdmin["applyQuotaWithOutcome"]>;
   failWith: AppDatabaseProvisionError | undefined;
   /** Opens an async window before the intent rows are written; `entered` resolves when the first run reaches it. */
   holdProvisioning(): { readonly release: () => void; readonly entered: Promise<void> };
@@ -259,6 +263,7 @@ export function fakeAppDatabaseAdmin(storage: Storage, options: { provisionTimeo
         if (failure.code === "provisioning_failed") store.markFailed(projectId, scope, failure.reason);
         return { ok: false, error: failure };
       }
+      fake.onVerifierWrite?.(projectId, scope);
       store.markReady(projectId, scope);
       return { ok: true, projectId, scope, alreadyReady: false };
     })();
@@ -268,6 +273,13 @@ export function fakeAppDatabaseAdmin(storage: Storage, options: { provisionTimeo
     store,
     crypto,
     provisionCalls: [],
+    onVerifierWrite: undefined,
+    async reconcile(withMaintenance) {
+      for (const row of store.listNeedingReconcile()) {
+        const run = () => provision(row.projectId, row.scope);
+        await (withMaintenance === undefined ? run() : withMaintenance(row.projectId, row.scope, run));
+      }
+    },
     failWith: undefined,
     ...(options.provisionTimeoutMs !== undefined ? { provisionTimeoutMs: options.provisionTimeoutMs } : {}),
     envName: "DATABASE_URL",
@@ -302,6 +314,10 @@ export function fakeAppDatabaseAdmin(storage: Storage, options: { provisionTimeo
         const preview = await provision(projectId, "preview");
         return { production, preview };
       },
+      async ensureProvisioned(projectId, scope) {
+        fake.provisionCalls.push(projectId);
+        return provision(projectId, scope);
+      },
       reserveBoth(projectId) {
         for (const scope of ["production", "preview"] as const) {
           const names = deriveAppDatabaseNames(projectId, scope);
@@ -329,6 +345,7 @@ export function fakeAppDatabaseAdmin(storage: Storage, options: { provisionTimeo
           keyVersion: crypto.keyVersion,
         });
         if (row === undefined) return Promise.resolve({ ok: false, error: { code: "busy" } } as AppDatabaseProvisionResult);
+        fake.onVerifierWrite?.(projectId, scope);
         store.markReady(projectId, scope);
         return Promise.resolve({ ok: true, projectId, scope, alreadyReady: false } as AppDatabaseProvisionResult);
       },
@@ -350,6 +367,7 @@ export type FakeHosting = {
 };
 export type FakeHostingOptions = {
   readonly config?: Partial<HostingConfig>;
+  readonly managed?: ManagedEnvSource;
   /** How long publish, rollback and env apply wait before answering 202 (real milliseconds). Default 5000. */
   readonly rolloutWaitMs?: number;
 };
@@ -379,6 +397,7 @@ export function fakeHosting(parts: {
     previews: new PreviewStore(storage.db, { clock: parts.clock }),
     previewIntents: new PreviewIntentStore(storage.db, { clock: () => fake.now() }),
     env: new ProjectEnvStore(storage.db, parts.envBox, { clock: parts.clock }),
+    ...(parts.options?.managed !== undefined ? { managed: parts.options.managed } : {}),
     projectRuntime,
     config: hostingConfig({ logDir: join(workDir, "runtime", "logs"), ...parts.options?.config }),
     clock: fake,

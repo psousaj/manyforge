@@ -70,7 +70,7 @@ import {
   appDatabaseRedactedUrl,
   checkProvisionCapacity,
 } from "@manyforge/app-database";
-import type { AppDatabaseProvisioner, AppDatabaseProvisionError, AppDatabaseProvisionResult } from "@manyforge/app-database";
+import type { AppDatabaseProvisioner, AppDatabaseProvisionError, AppDatabaseProvisionResult, AppDatabaseQuotaApplyOutcome } from "@manyforge/app-database";
 import { Elysia } from "elysia";
 import type { ServerMode } from "./config";
 import { listClientViews } from "./oauth/views";
@@ -133,10 +133,14 @@ export type AuthAdmin = {
 /** The management API's side of per-project app databases (ADR 0014). Absent when the feature is not configured. */
 export type AppDatabaseAdmin = {
   readonly store: Pick<ProjectAppDatabaseStore, "get" | "list" | "totals" | "setQuota">;
-  readonly provisioner: Pick<AppDatabaseProvisioner, "ensureBoth" | "reserveBoth" | "rotate" | "defaultQuotaBytes" | "gate">;
+  readonly provisioner: Pick<AppDatabaseProvisioner, "ensureBoth" | "ensureProvisioned" | "reserveBoth" | "rotate" | "defaultQuotaBytes" | "gate">;
   readonly setQuota: (projectId: string, scope: AppDatabaseScope, quotaBytes: number) => Promise<AppDatabaseRow | undefined>;
+  readonly setQuotaWithOutcome?: (projectId: string, scope: AppDatabaseScope, quotaBytes: number) => Promise<AppDatabaseQuotaApplyOutcome>;
   /** Applies the most recently reserved quota under PostgreSQL's per-scope lock. */
   readonly applyQuota?: (projectId: string, scope: AppDatabaseScope) => Promise<AppDatabaseRow | undefined>;
+  readonly applyQuotaWithOutcome?: (projectId: string, scope: AppDatabaseScope) => Promise<AppDatabaseQuotaApplyOutcome>;
+  /** True when the quota applier itself acquires supervisor maintenance for resume (the production watcher does). */
+  readonly quotaApplyUsesMaintenance?: boolean;
   readonly diskCapacity?: () => { readonly freeBytes: number; readonly floorBytes: number };
   /** Live capacity-watch state; allocations fail closed unless PostgreSQL's budget is verified. */
   readonly capacityState?: () => "pending" | "ok" | "insufficient";
@@ -567,7 +571,21 @@ export function createManagementApp(deps: ManagementDeps) {
         if (!admin.provisioner.reserveBoth(projectId)) throw notFound();
       });
       // The SQLite rows reserve quota before releasing the global queue. PostgreSQL calls are serialized only per project.
-      return admin.provisioner.ensureBoth(projectId);
+      const ensureScope = async (scope: AppDatabaseScope): Promise<AppDatabaseProvisionResult> => {
+        const ensure = async (): Promise<AppDatabaseProvisionResult> => {
+          const current = admin.store.get(projectId, scope);
+          if (current?.state === "ready" && !current.quotaSuspended) {
+            return { ok: true, projectId, scope, alreadyReady: true };
+          }
+          return admin.provisioner.ensureProvisioned(projectId, scope);
+        };
+        return deps.hosting === undefined
+          ? ensure()
+          : deps.hosting.supervisor.withCredentialMaintenance(projectId, scope, ensure);
+      };
+      const production = await ensureScope("production");
+      const preview = await ensureScope("preview");
+      return { production, preview };
     });
     appDatabaseCreates.set(projectId, run);
     run.then(
@@ -1669,26 +1687,75 @@ export function createManagementApp(deps: ManagementDeps) {
         }
         const scope = body.scope as AppDatabaseScope;
         const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS;
-        const rotation = admin.provisioner.rotate(params.id, scope).then(async (result) => {
-          if (!result.ok || deps.hosting === undefined) return { result, converged: true };
-          try {
-            return {
-              result,
-              converged: (await deps.hosting.supervisor.converge(params.id, { scope })).converged,
-            };
-          } catch (error) {
-            deps.onInternalError(error);
-            return { result, converged: false };
-          }
+        let resolveResult!: (result: AppDatabaseProvisionResult | typeof TIMED_OUT) => void;
+        let rejectResult!: (error: unknown) => void;
+        const resultPromise = new Promise<AppDatabaseProvisionResult | typeof TIMED_OUT>((resolve, reject) => {
+          resolveResult = resolve;
+          rejectResult = reject;
         });
-        const completed = await withDeadline(rotation, timeoutMs);
+        const runRotation = async (): Promise<AppDatabaseProvisionResult> => {
+          const current = admin.store.get(params.id, scope);
+          if (current === undefined || current.deletedAt !== null) {
+            const refused: AppDatabaseProvisionResult = { ok: false, error: { code: "project_not_found" } };
+            resolveResult(refused);
+            return refused;
+          }
+          if (current.quotaSuspended || current.state === "suspended") {
+            const refused: AppDatabaseProvisionResult = { ok: false, error: { code: "suspended" } };
+            resolveResult(refused);
+            return refused;
+          }
+          const operation = admin.provisioner.rotate(params.id, scope);
+          const bounded = await withDeadline(operation, timeoutMs);
+          resolveResult(bounded);
+          // A timed-out request does not release the project actor or permit a guest to start with an
+          // indeterminate credential. The API can answer, but maintenance remains held until PG settles.
+          return bounded === TIMED_OUT ? await operation : bounded;
+        };
+        const observed = admin.store.get(params.id, scope);
+        const knownRefusal = observed === undefined || observed.deletedAt !== null
+          ? ({ ok: false, error: { code: "project_not_found" } } as const)
+          : observed.quotaSuspended || observed.state === "suspended"
+            ? ({ ok: false, error: { code: "suspended" } } as const)
+            : undefined;
+        if (knownRefusal !== undefined) {
+          throw appDatabaseProvisionError(knownRefusal.error);
+        }
+        const maintenance = deps.hosting === undefined
+          ? runRotation()
+          : deps.hosting.supervisor.withCredentialMaintenance(params.id, scope, runRotation);
+        void maintenance.catch(rejectResult);
+        let completed: AppDatabaseProvisionResult | typeof TIMED_OUT;
+        try {
+          completed = await resultPromise;
+        } catch (error) {
+          deps.onInternalError(error);
+          throw new ApiError(503, "app_database_busy", "the credential maintenance operation could not start");
+        }
         if (completed === TIMED_OUT) {
+          void maintenance.then(async (lateResult) => {
+            if (!lateResult.ok || deps.hosting === undefined) return;
+            try {
+              await deps.hosting.supervisor.converge(params.id, { scope });
+            } catch (error) {
+              deps.onInternalError(error);
+            }
+          }).catch((error: unknown) => deps.onInternalError(error));
           throw new ApiError(504, "app_database_provisioning_timeout", "the rotation is still running; do not rotate again, poll GET /v1/projects/:id/database (read-only) after Retry-After", {
             headers: { "Retry-After": "5" },
           });
         }
-        const { result, converged } = completed;
-        if (!result.ok) throw appDatabaseProvisionError(result.error);
+        await maintenance;
+        if (!completed.ok) throw appDatabaseProvisionError(completed.error);
+        let converged = true;
+        if (deps.hosting !== undefined) {
+          try {
+            converged = (await deps.hosting.supervisor.converge(params.id, { scope })).converged;
+          } catch (error) {
+            deps.onInternalError(error);
+            converged = false;
+          }
+        }
         const view = databaseView(admin, params.id);
         return converged
           ? json(200, view)
@@ -1720,9 +1787,30 @@ export function createManagementApp(deps: ManagementDeps) {
           }
           if (admin.store.setQuota(params.id, scope, quotaBytes) === undefined) throw notFound();
         });
-        const resumed = admin.applyQuota !== undefined
-          ? await admin.applyQuota(params.id, scope)
-          : await admin.setQuota(params.id, scope, quotaBytes);
+        const beforeResume = admin.store.get(params.id, scope);
+        const measuredOverQuota = beforeResume?.sizeBytes !== null &&
+          beforeResume?.sizeBytes !== undefined && beforeResume.sizeBytes >= quotaBytes;
+        const applyQuota = async (): Promise<AppDatabaseQuotaApplyOutcome> => {
+          const current = admin.store.get(params.id, scope);
+          const resumeAttempted = current?.quotaSuspended === true || current?.state === "suspended";
+          return admin.applyQuotaWithOutcome !== undefined
+            ? admin.applyQuotaWithOutcome(params.id, scope)
+            : admin.applyQuota !== undefined
+              ? { row: await admin.applyQuota(params.id, scope), resumeAttempted, resumeSucceeded: undefined }
+              : admin.setQuotaWithOutcome !== undefined
+                ? await admin.setQuotaWithOutcome(params.id, scope, quotaBytes)
+                : { row: await admin.setQuota(params.id, scope, quotaBytes), resumeAttempted, resumeSucceeded: undefined };
+        };
+        const quotaOutcome = !measuredOverQuota && deps.hosting !== undefined && admin.quotaApplyUsesMaintenance !== true
+          ? await deps.hosting.supervisor.withCredentialMaintenance(params.id, scope, applyQuota)
+          : await applyQuota();
+        const resumed = quotaOutcome.row;
+        if (quotaOutcome.resumeAttempted && quotaOutcome.resumeSucceeded === false) {
+          throw appDatabaseProvisionError({
+            code: "provisioning_failed",
+            reason: resumed?.failureReason ?? "finalize_failed",
+          });
+        }
         if (resumed?.state === "failed" || (resumed !== undefined && resumed.state === "provisioning" && !resumed.quotaSuspended)) {
           throw appDatabaseProvisionError({
             code: "provisioning_failed",

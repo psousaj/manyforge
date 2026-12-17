@@ -15,6 +15,26 @@ async function crash(keepVms = false) {
 }
 
 describe("reconciliation after a restart", () => {
+  test("does not treat leftover-sandbox list failure as an empty runtime", async () => {
+    h = await harness();
+    await liveProduction(h, "list-failure");
+    await crash(true);
+    const supervisor = h.restart();
+    h.world.runtime.list = async () => { throw new Error("list unavailable"); };
+
+    await expect(supervisor.reconcile()).rejects.toThrow("could not be confirmed absent");
+  });
+
+  test("does not count a rejected leftover destruction as confirmed cleanup", async () => {
+    h = await harness();
+    await liveProduction(h, "destroy-failure");
+    await crash(true);
+    const supervisor = h.restart();
+    h.world.runtime.destroy = async () => { throw new Error("destroy unconfirmed"); };
+
+    await expect(supervisor.reconcile()).rejects.toThrow("could not be confirmed absent");
+  });
+
   test("waits for a pending managed credential intent before starting production", async () => {
     let ready = true;
     const managed = {
@@ -81,6 +101,31 @@ describe("reconciliation after a restart", () => {
     expect(supervisor.stateOf({ kind: "preview", previewId: preview.previewId })).toBe("ready");
     expect(supervisor.status().instances.filter((instance) => instance.kind === "preview")[0]?.expiresAt)
       .toBe(originalDeadline);
+  });
+
+  test("preview recovery consumes the later explicit-restart deadline without shortening or revising it", async () => {
+    h = await harness();
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "later-explicit-restart-deadline");
+    const preview = h.approve(projectId, digest, 3 * 24 * 60 * 60 * 1000);
+    const resolved = h.previews.resolve(preview.previewId)!;
+    const originalDeadline = h.clock.now() + 24 * 60 * 60 * 1000;
+    expect(h.previewIntents.acceptPreviewIntent({
+      previewGenerationId: resolved.generationId,
+      previewIdHash: hashPreviewId(preview.previewId),
+      projectId,
+      digest,
+      instanceDeadline: originalDeadline,
+    })).toBe(true);
+    expect(h.previewIntents.replaceIntentDeadlineOnExplicitRestart(resolved.generationId, h.clock.now() + 36 * 60 * 60 * 1000)).toBe(true);
+    const restartedIntent = h.previewIntents.previewIntents(projectId)[0]!;
+
+    await crash();
+    const supervisor = h.restart();
+    await h.clock.until(supervisor.reconcile());
+
+    expect(h.previewIntents.previewIntents(projectId)[0]).toEqual(restartedIntent);
+    expect(h.instances.list(projectId, { kind: "preview", limit: 5 })[0]?.expiresAt).toBe(restartedIntent.instanceDeadline);
   });
 
   test("a generation deleted during credential readiness wait is isolated from another preview recovery", async () => {

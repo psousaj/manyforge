@@ -668,7 +668,9 @@ const APP_DATABASE_DATA_VOLUME_PATH = "/run/manyforge-pgdata";
 type AppDatabaseRuntime = {
   readonly admin: AppDatabaseAdmin;
   readonly managed: ManagedEnvSource;
-  readonly reconcileBeforeHosting: () => Promise<ManagedReadinessOutcome>;
+  readonly reconcileBeforeHosting: (
+    withMaintenance?: <T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>,
+  ) => Promise<ManagedReadinessOutcome>;
   readonly startQuotaWatcher: () => void;
   readonly setCapacityWatch: (watch: CapacityWatch) => void;
   readonly close: () => Promise<void>;
@@ -748,7 +750,10 @@ function startAppDatabase(
       provisioner,
       envName: APP_DATABASE_ENV_NAME,
       setQuota: (projectId, scope, quotaBytes) => quotaWatcher.setQuota(projectId, scope, quotaBytes),
+      setQuotaWithOutcome: (projectId, scope, quotaBytes) => quotaWatcher.setQuotaWithOutcome(projectId, scope, quotaBytes),
       applyQuota: (projectId, scope) => quotaWatcher.applyQuota(projectId, scope),
+      applyQuotaWithOutcome: (projectId, scope) => quotaWatcher.applyQuotaWithOutcome(projectId, scope),
+      quotaApplyUsesMaintenance: true,
       diskCapacity: () => {
         const fs = statfsSync(APP_DATABASE_DATA_VOLUME_PATH);
         return { freeBytes: Number(fs.bavail) * Number(fs.bsize), floorBytes: config.runtime!.hosting.minFreeDiskBytes };
@@ -756,7 +761,7 @@ function startAppDatabase(
       capacityState: () => capacityWatch?.state() ?? "pending",
     },
     managed,
-    reconcileBeforeHosting: () => {
+    reconcileBeforeHosting: (withMaintenance) => {
       if (managedReconciliation !== undefined) return managedReconciliation;
       if (capacityWatch === undefined) return Promise.resolve("unavailable");
       managedReconciliation = capacityWatch.waitForReady().then(async (availability): Promise<ManagedReadinessOutcome> => {
@@ -766,7 +771,7 @@ function startAppDatabase(
           return availability;
         }
         try {
-          const report = await provisioner.reconcile();
+          const report = await provisioner.reconcile(withMaintenance);
           if (report.attempted > 0) {
             console.error(`manyforge-appdb: reconciled ${report.attempted} database(s), ${report.failed.length} failed`);
           }
@@ -947,7 +952,9 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     domainReconciler?.start();
     // The BoxLite adapter's controller lock is already held. Start the listener first; recover PostgreSQL intents in the
     // background, and gate only workloads that declare DATABASE_URL while unrelated dynamic hosting reconciles immediately.
-    const managedCredentialsReady = appDatabaseRuntime?.reconcileBeforeHosting().catch((error: unknown): ManagedReadinessOutcome => {
+    const managedCredentialsReady = appDatabaseRuntime?.reconcileBeforeHosting(
+      hostingRuntime?.supervisor.withCredentialMaintenance.bind(hostingRuntime.supervisor),
+    ).catch((error: unknown): ManagedReadinessOutcome => {
       console.error(`manyforge-appdb: startup reconciliation failed (${error instanceof Error ? error.name : "error"})`);
       return "unavailable";
     });

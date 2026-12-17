@@ -77,6 +77,7 @@ export async function harness(
     readonly hosts?: boolean;
     /** The platform-managed variables (the app database's `DATABASE_URL`); absent means none. */
     readonly managed?: ManagedEnvSource;
+    readonly onEvent?: (event: { event: string; instanceId?: string; projectId?: string }) => void;
   } = {},
 ): Promise<Harness> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-hosting-")));
@@ -131,7 +132,10 @@ export async function harness(
       ...(options.managed !== undefined ? { managed: options.managed } : {}),
       ...(options.hosts === false ? {} : { hosts: { site: (id: string) => `${id}.sites.test`, preview: (id: string) => `${id}.previews.test` } }),
       newId: (prefix) => `${prefix}_${(++idCounter).toString(16).padStart(6, "0")}`,
-      onEvent: (event) => events.push(event),
+       onEvent: (event) => {
+         events.push(event);
+         options.onEvent?.(event);
+       },
     });
   }
 
