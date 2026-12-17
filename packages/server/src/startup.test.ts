@@ -361,6 +361,62 @@ describe("startServer", () => {
     }
   });
 
+  test("startServer binds the app-database runtime to the hosting supervisor", async () => {
+    const dataRoot = await root();
+    const config = {
+      ...loadConfig({
+        ...HOSTING_ENV,
+        MANYFORGE_DATA_ROOT: dataRoot,
+        MANYFORGE_SECRETS_KEY: "ab".repeat(32),
+        MANYFORGE_AUTH_DATABASE_URL: "postgres://manyforge:password@127.0.0.1:1/postgres",
+        MANYFORGE_AUTH_KEY: "cd".repeat(32),
+        MANYFORGE_TRUSTED_PROXIES: "127.0.0.1",
+        MANYFORGE_APP_DATABASE_ADDRESS: "10.250.47.2",
+      }),
+      dataRoot,
+      listenPort: 0,
+      previewSecret: SECRET,
+    };
+    let installedMaintenance:
+      | (<T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>)
+      | undefined;
+    let passedPumpRetry = false;
+    const fakeSupervisor = {
+      withCredentialMaintenance: async <T>(_projectId: string, _scope: "production" | "preview", operation: () => Promise<T>) => operation(),
+      close: async () => undefined,
+    };
+    const running = await startServer(config, {
+      print: () => undefined,
+      skipRuntimePreflightForTest: true,
+      appDatabaseRuntimeForTest(runtime) {
+        const original = runtime.setCredentialMaintenance.bind(runtime);
+        Object.defineProperty(runtime, "setCredentialMaintenance", {
+          configurable: true,
+          value: (maintenance: typeof installedMaintenance & {}) => {
+            installedMaintenance = maintenance;
+            original(maintenance);
+          },
+        });
+      },
+      async startHostingRuntimeForTest(input) {
+        passedPumpRetry = input.afterCleanupPump !== undefined;
+        const supervisor = fakeSupervisor as never;
+        return {
+          supervisor,
+          backend: { supervisor },
+          reconcile: async () => undefined,
+          close: async () => undefined,
+        } as never;
+      },
+    });
+    try {
+      expect(installedMaintenance).toBeFunction();
+      expect(passedPumpRetry).toBe(true);
+    } finally {
+      await running.stop();
+    }
+  });
+
   test("refuses a data root that is missing or open to group/others", async () => {
     await expect(startServer(configFor(join(await root(), "missing")))).rejects.toThrow(/existing directory/);
     await expect(startServer(configFor(await root(0o750)))).rejects.toThrow(/0700/);

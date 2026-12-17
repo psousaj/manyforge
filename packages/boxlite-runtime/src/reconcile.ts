@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SandboxOwner, SandboxPurpose } from "@manyforge/sandbox";
-import { DEFAULT_PROC_ROOT, findBoxProcesses, terminateProcesses } from "./procfs";
+import { DEFAULT_PROC_ROOT, findBoxProcesses, isAlive, terminateProcesses, type ProcessIdentity } from "./procfs";
 import type { BoxliteBoxInfo, BoxliteRuntime } from "./sdk";
 import { SANDBOX_ID, type SandboxRecord, type SandboxStateStore } from "./state";
 
@@ -47,15 +47,20 @@ export async function reapOrphanProcesses(options: {
   readonly homeDir: string;
   readonly procRoot?: string;
   readonly audit?: (event: SandboxAuditEvent) => void;
-}): Promise<{ readonly reaped: number[]; readonly survivors: number[] }> {
+}): Promise<{ readonly reaped: number[]; readonly survivors: number[]; readonly survivorIdentities: ProcessIdentity[] }> {
   const root = options.procRoot ?? DEFAULT_PROC_ROOT;
   const orphans = findBoxProcesses(options.homeDir, root);
-  if (orphans.length === 0) return { reaped: [], survivors: [] };
+  if (orphans.length === 0) return { reaped: [], survivors: [], survivorIdentities: [] };
   const survivors = await terminateProcesses(orphans, { graceMs: 1500, root });
   const survivorPids = new Set(survivors.map((survivor) => survivor.pid));
   const reaped = orphans.map((orphan) => orphan.pid).filter((pid) => !survivorPids.has(pid));
   for (const pid of reaped) options.audit?.({ action: "reap_process", subject: String(pid) });
-  return { reaped, survivors: [...survivorPids] };
+  return { reaped, survivors: [...survivorPids], survivorIdentities: survivors };
+}
+
+/** True only when every captured PID/start-time identity is now absent (or the PID was reused). */
+export function startupSurvivorsGone(identities: readonly ProcessIdentity[], root = DEFAULT_PROC_ROOT): boolean {
+  return identities.every((identity) => !isAlive(identity, root));
 }
 
 /** Per-box cgroup parents BoxLite creates with the jailer on (M0 F3: never removed by BoxLite). */

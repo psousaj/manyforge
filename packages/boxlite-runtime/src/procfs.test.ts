@@ -4,7 +4,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } fr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findBoxProcesses, isAlive, parseStat, processTree, readSnapshot, terminateProcesses, treeUsage, waitForExit } from "./procfs";
-import { reapOrphanProcesses } from "./reconcile";
+import { reapOrphanProcesses, startupSurvivorsGone } from "./reconcile";
 
 const dirs: string[] = [];
 const children: Array<{ kill(): void }> = [];
@@ -73,6 +73,21 @@ describe("process discovery and reaping", () => {
     expect(audit).toEqual([`reap_process:${shim.pid}`]);
     expect(await waitForExit([identity], 1000)).toEqual([]);
     expect(findBoxProcesses(home)).toEqual([]);
+  });
+
+  linux("startup survivor re-verification uses the captured PID and start time", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mf-proc-"));
+    dirs.push(root);
+    const home = join(root, "home");
+    mkdirSync(home);
+    const shim = spawnFakeShim(home);
+    const snapshot = readSnapshot(shim.pid);
+    if (snapshot === undefined) throw new Error("fake shim process did not start");
+    const identity = { pid: shim.pid, startTicks: snapshot.startTicks };
+    expect(startupSurvivorsGone([identity])).toBe(false);
+    shim.kill();
+    await waitForExit([identity], 1000);
+    expect(startupSurvivorsGone([identity])).toBe(true);
   });
 
   linux("never signals a pid that was recycled", async () => {

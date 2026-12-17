@@ -56,6 +56,8 @@ export type HostingRuntimeInput = {
   readonly envBox: SecretBox;
   /** The app database's `DATABASE_URL` (ADR 0014); absent means no managed variable. */
   readonly managed?: ManagedEnvSource;
+  /** Retries per-scope managed startup failures after each pump confirms startup cleanup. */
+  readonly afterCleanupPump?: () => Promise<void>;
   readonly log?: (line: string) => void;
 };
 
@@ -134,6 +136,7 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       previewIntents: new PreviewIntentStore(storage.db),
       env: new ProjectEnvStore(storage.db, input.envBox),
       ...(input.managed !== undefined ? { managed: input.managed } : {}),
+      ...(input.afterCleanupPump !== undefined ? { afterCleanupPump: input.afterCleanupPump } : {}),
       ...(startupCleanupUnknown ? { startupCleanupUnknown: true } : {}),
       projectRuntime,
       config: runtime.hosting,

@@ -171,4 +171,6 @@ export interface SandboxRuntime {
   inspect(id: SandboxId): Promise<SandboxInfo>;
   list(filter?: SandboxListFilter): Promise<readonly SandboxInfo[]>;
   stats(id: SandboxId): Promise<SandboxStats>;
+  /** Re-checks adapter-reported startup process survivors without signaling or adopting them. */
+  reverifyStartupSurvivors?(): Promise<boolean>;
 }

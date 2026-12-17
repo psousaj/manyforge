@@ -406,8 +406,10 @@ export class AppDatabaseProvisioner {
   /** Re-drives every row that is provisioning or failed (never a suspended one). */
   async reconcile(
     withMaintenance?: <T>(projectId: string, scope: AppDatabaseScope, operation: () => Promise<T>) => Promise<T>,
+    only?: readonly { readonly projectId: string; readonly scope: AppDatabaseScope }[],
   ): Promise<AppDatabaseReconcileReport> {
-    const rows = this.#store.listNeedingReconcile();
+    const selected = only === undefined ? undefined : new Set(only.map(({ projectId, scope }) => `${projectId}/${scope}`));
+    const rows = this.#store.listNeedingReconcile().filter((row) => selected === undefined || selected.has(`${row.projectId}/${row.scope}`));
     const ready: { projectId: string; scope: AppDatabaseScope }[] = [];
     const failed: { projectId: string; scope: AppDatabaseScope; error: AppDatabaseProvisionError }[] = [];
     for (const row of rows) {

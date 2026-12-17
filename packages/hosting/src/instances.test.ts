@@ -451,6 +451,46 @@ describe("restarts", () => {
     expect(h.world.serveCalls).toHaveLength(calls);
   });
 
+  test("a fresh-VM crash-loop failure with newer managed credentials preserves and replaces the preview intent", async () => {
+    let credentialVersion = 1;
+    const managed = {
+      hasIntent: () => true,
+      forScope: () => ({
+        values: { DATABASE_URL: `postgres://credential-v${credentialVersion}` },
+        version: credentialVersion,
+        extraSecrets: {},
+        privateAddresses: [],
+      }),
+    };
+    h = await harness({ managed });
+    const projectId = h.project();
+    const digest = await h.dynamicArtifact(projectId, "fresh-vm-newer-credential", { env: { required: ["DATABASE_URL"] } });
+    const { previewId, outcome } = await startPreview(h, projectId, digest);
+    const instanceId = (outcome as { instanceId: string }).instanceId;
+    h.world.serveScript = ["exit:1", "exit:1", "exit:1", "exit:1", "exit:1"];
+    let updated = false;
+    h.world.beforeServe = async () => {
+      if (!updated && h.world.created.length === 2) {
+        updated = true;
+        credentialVersion = 2;
+      }
+    };
+
+    h.world.crash(h.world.byOwner(instanceId)!.id, 1);
+    await h.clock.advance(120_000);
+    await settle(h);
+
+    expect(h.previewIntents.previewIntents(projectId)).toEqual([
+      expect.objectContaining({ projectId, digest }),
+    ]);
+    const replacement = h.supervisor.status().instances.find(
+      (instance) => instance.projectId === projectId && instance.kind === "preview" && instance.status === "ready",
+    );
+    expect(replacement).toMatchObject({ managedVersion: 2 });
+    expect(replacement?.id).not.toBe(instanceId);
+    expect(previewRoute(previewId)).toMatchObject({ ok: true });
+  });
+
   test("a fresh VM that comes up but crashes five more times is failed too", async () => {
     const { instanceId } = await previewWithScript(["exit:1", "exit:1", "exit:1", "exit:1"]);
     h.world.crash(h.world.byOwner(instanceId)!.id, 1);

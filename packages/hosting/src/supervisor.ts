@@ -122,6 +122,8 @@ export type SupervisorDeps = {
   readonly host: HostProbe;
   /** Startup adapter reconciliation found survivors or an unconfirmed cleanup; credential writes must fail closed. */
   readonly startupCleanupUnknown?: boolean;
+  /** Retries only failed startup credential intents after this pump has re-verified cleanup. */
+  readonly afterCleanupPump?: () => Promise<void>;
   /** Public host names, used as the `Host` header of health requests. */
   readonly hosts?: {
     readonly site: (projectId: string) => string;
@@ -211,8 +213,9 @@ export function createSupervisor(deps: SupervisorDeps) {
     finalize: (() => void) | undefined;
   }>();
   const startupCleanupBlockedProjects = new Set<string>();
-  const startupAdapterCleanupUnknown = deps.startupCleanupUnknown === true;
-  let startupCleanupUnknownBlocked = startupAdapterCleanupUnknown;
+  let startupCleanupUnknownBlocked = deps.startupCleanupUnknown === true;
+  let startupAdapterReverifyPending = deps.startupCleanupUnknown === true;
+  let startupAdapterInitialCleanupPassDone = false;
   let startupCleanupCaptured = false;
   const startupCleanupTargets = new Map<string, string | undefined>();
   /** project id -> the production instance that serves it, and the candidate marked pending during a rollout. */
@@ -235,6 +238,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   let readinessOverride: ManagedReadinessOutcome | "pending" | undefined;
   let pumpScheduled = false;
   let pumpRunning = false;
+  let startupCleanupRecoveryRequested = false;
   let completedPumpPasses = 0;
   let pumpTask: Promise<void> | undefined;
   const pumpWaiters = new Set<{ readonly target: number; readonly resolve: () => void }>();
@@ -685,7 +689,19 @@ export function createSupervisor(deps: SupervisorDeps) {
       }
     }
     for (const projectId of confirmedProjects) if (!failedProjects.has(projectId)) startupCleanupBlockedProjects.delete(projectId);
-    if (!failedAny && !startupAdapterCleanupUnknown && startupCleanupTargets.size === 0) startupCleanupUnknownBlocked = false;
+    if (startupAdapterReverifyPending) {
+      if (!startupAdapterInitialCleanupPassDone) {
+        // The adapter's startup report itself is not sufficient to clear a survivor block. Re-check on a later pump.
+        startupAdapterInitialCleanupPassDone = true;
+      } else if (startupCleanupTargets.size === 0) {
+        try {
+          if (await runtime.reverifyStartupSurvivors?.() === true) startupAdapterReverifyPending = false;
+        } catch {
+          // An uncertain re-verification keeps credential writers blocked.
+        }
+      }
+    }
+    if (!failedAny && startupCleanupTargets.size === 0 && !startupAdapterReverifyPending) startupCleanupUnknownBlocked = false;
     return failedAny ? undefined : destroyed;
   }
 
@@ -1172,6 +1188,21 @@ export function createSupervisor(deps: SupervisorDeps) {
   }
 
   async function fail(live: Live, reason: string): Promise<void> {
+    if (live.kind === "preview" && live.previewGenerationId !== undefined && reason === "crashloop") {
+      const gate = credentialGate(live.projectId, "preview");
+      if (gate.kind === "ready" && (gate.snapshot?.version ?? 0) > live.managedVersion) {
+        // A fresh-VM boot can fail against an older credential snapshot while a rotation is completing.
+        // Keep the durable preview intent and let the pump create a new instance from the current version.
+        system(live, "replacing failed preview with the newer managed credential generation");
+        await retire(live, {
+          status: "destroyed",
+          event: "destroyed",
+          note: "the failed boot used an older managed credential generation",
+        });
+        kick(live.projectId);
+        return;
+      }
+    }
     if (live.kind === "preview" && live.previewGenerationId !== undefined) {
       dropLivePreviewIntent(live);
       pendingPreviewIds.delete(live.previewGenerationId);
@@ -1813,18 +1844,29 @@ export function createSupervisor(deps: SupervisorDeps) {
   }
 
   function schedulePump(): void {
-    if (closed || pumpScheduled || pumpRunning || dirtyProjects.size === 0) return;
+    if (closed || pumpScheduled || pumpRunning || (dirtyProjects.size === 0 && !startupCleanupRecoveryRequested)) return;
     pumpScheduled = true;
     const task = Promise.resolve().then(async () => {
       pumpScheduled = false;
       if (closed || pumpRunning) return;
       pumpRunning = true;
       try {
-        while (!closed && dirtyProjects.size > 0) {
+        while (!closed && (dirtyProjects.size > 0 || startupCleanupRecoveryRequested)) {
           await retryPendingDestructions();
           releaseConfirmedMaintenanceBlocks();
-          if (startupCleanupBlockedProjects.size > 0 || startupCleanupUnknownBlocked) {
+          if (startupCleanupBlockedProjects.size > 0 || startupCleanupUnknownBlocked || startupCleanupRecoveryRequested) {
             await cleanupRuntimeLeftovers(startupCleanupBlockedProjects);
+          }
+          startupCleanupRecoveryRequested = false;
+          if (
+            startupCleanupTargets.size === 0 &&
+            startupCleanupBlockedProjects.size === 0 &&
+            !startupCleanupUnknownBlocked &&
+            pendingDestructions.size === 0
+          ) {
+            await deps.afterCleanupPump?.().catch((error: unknown) => {
+              emit({ event: "background_failed", detail: error instanceof Error ? error.name : "error" });
+            });
           }
           const projects = [...dirtyProjects];
           dirtyProjects.clear();
@@ -2503,6 +2545,13 @@ export function createSupervisor(deps: SupervisorDeps) {
     /** Enqueues work without waiting for any project actor or runtime operation. */
     kick,
 
+    /** Explicit operator-triggered re-verification of startup survivors. */
+    recheckStartupCleanup(): void {
+      if (closed) return;
+      startupCleanupRecoveryRequested = true;
+      schedulePump();
+    },
+
     productionHealthy(projectId: string): boolean {
       const route = routes.get(projectId);
       const live = route === undefined ? undefined : lives.get(route.instanceId);
@@ -2565,6 +2614,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         capacity: { used: lives.size, max: config.maxInstances, memoryMiB: memoryInUse(), maxMemoryMiB: config.maxMemoryMiB },
         unfinishedRollouts: unfinished,
         reconciled,
+        startupCleanup: { blocked: startupCleanupUnknownBlocked || startupCleanupBlockedProjects.size > 0 || startupCleanupTargets.size > 0 },
       };
     },
 

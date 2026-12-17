@@ -105,6 +105,7 @@ type Cell = {
   }>;
   readonly writeServeOffsets: number[];
   readonly targetGuestAlive: () => boolean;
+  readonly holdNextServe: (scope: AppDatabaseScope) => { readonly entered: Promise<void>; release(): void };
   readonly triggerEntry: () => Promise<unknown>;
   readonly releaseDestroy: () => void;
   readonly rejectDestroy: () => void;
@@ -124,6 +125,9 @@ async function setupCell(entry: Entry, guest: GuestState, scope: AppDatabaseScop
   const versions: Record<AppDatabaseScope, number> = { production: 1, preview: 1 };
   const writes: Cell["writes"] = [];
   const serveEnvs: Cell["serveEnvs"] = [];
+  let nextServeBarrier:
+    | { readonly scope: AppDatabaseScope; readonly entered: () => void; readonly released: Promise<void> }
+    | undefined;
   let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
   const env = await setup({
     mode: "artifact-hosting",
@@ -143,7 +147,12 @@ async function setupCell(entry: Entry, guest: GuestState, scope: AppDatabaseScop
       return fake;
     },
     hosting: {
-      config: { maxInstances: 3 },
+      config: {
+        maxInstances: 3,
+        ...(entry === "rotate route" && guest === "pre-maintenance pending destroy" && scope === "production"
+          ? { maxMemoryMiB: 1024 }
+          : {}),
+      },
       managed: {
         readiness: () => "ready",
         hasIntent: () => true,
@@ -182,6 +191,12 @@ async function setupCell(entry: Entry, guest: GuestState, scope: AppDatabaseScop
       projectId: sandbox.spec.owner.projectId,
       scope: servedScope,
     });
+    if (nextServeBarrier?.scope === servedScope) {
+      const barrier = nextServeBarrier;
+      nextServeBarrier = undefined;
+      barrier.entered();
+      await barrier.released;
+    }
   };
   const target = await startGuest(
     env as Env & { hosting: NonNullable<Env["hosting"]> },
@@ -198,8 +213,9 @@ async function setupCell(entry: Entry, guest: GuestState, scope: AppDatabaseScop
   const writeServeOffsets: number[] = [];
   const oldWriteSpy = fake.onVerifierWrite;
   fake.onVerifierWrite = (projectId, writtenScope) => {
-    if (writtenScope === scope) writeServeOffsets.push(serveEnvs.length);
     oldWriteSpy?.(projectId, writtenScope);
+    // Record after the fake verifier callback has made the new credential version observable.
+    if (writtenScope === scope) writeServeOffsets.push(serveEnvs.length);
   };
 
   if (entry === "create_database ensure" || entry === "startup reconcile" || entry === "quota resume") {
@@ -319,6 +335,14 @@ async function setupCell(entry: Entry, guest: GuestState, scope: AppDatabaseScop
       return error;
     }
   };
+  const holdNextServe = (serveScope: AppDatabaseScope) => {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    nextServeBarrier = { scope: serveScope, entered: enter, released };
+    return { entered, release };
+  };
 
   const releaseDestroy = (): void => {
     barrierArmed = false;
@@ -349,6 +373,7 @@ async function setupCell(entry: Entry, guest: GuestState, scope: AppDatabaseScop
     serveEnvs,
     writeServeOffsets,
     targetGuestAlive,
+    holdNextServe,
     triggerEntry,
     releaseDestroy,
     rejectDestroy,
@@ -407,8 +432,27 @@ describe.each(entries)("credential writes through %s", (entry) => {
       const newVersion = writes.find((write) => write.scope === scope)?.version;
       if (newVersion === undefined) throw new Error("verifier write version missing");
       expect(writes.find((write) => write.scope === scope)?.targetGuestAlive).toBe(false);
+      if (entry === "rotate route" && guest === "pre-maintenance pending destroy" && scope === "production") {
+        // A later preview serve may retain the preview credential generation; it must not be mistaken for
+        // a stale production guest by this production-scoped write assertion.
+        const barrier = cell.holdNextServe("preview");
+        const preview = await api(env.server, `/v1/projects/${projectId}/previews`, cell.token, "POST", {
+          digest: cell.digest,
+          ttlSeconds: 3600,
+        });
+        expect(preview.status).toBe(201);
+        await barrier.entered;
+        barrier.release();
+        await env.hosting.settle(env.hosting.supervisor.converge(projectId, { scope: "preview" }));
+        expect(serveEnvs.slice(cell.writeServeOffsets.at(-1) ?? serveEnvs.length).some((served) =>
+          served.projectId === projectId &&
+          served.scope === "preview" &&
+          Number(new URL(served.url).searchParams.get("credentialVersion")) === 2,
+        )).toBe(true);
+      }
       const afterWrite = serveEnvs.slice(cell.writeServeOffsets.at(-1) ?? serveEnvs.length);
       for (const served of afterWrite) {
+        if (served.projectId !== projectId || served.scope !== scope) continue;
         const parsed = new URL(served.url);
         expect(Number(parsed.searchParams.get("credentialVersion"))).toBe(served.currentVersion);
         expect(Number(parsed.searchParams.get("credentialVersion"))).toBe(newVersion);

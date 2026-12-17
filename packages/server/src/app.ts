@@ -1437,6 +1437,7 @@ export function createManagementApp(deps: ManagementDeps) {
         const status = hosting.supervisor.status();
         return json(200, {
           reconciled: status.reconciled,
+          startupCleanup: status.startupCleanup,
           capacity: {
             instances: { used: status.capacity.used, max: status.capacity.max },
             memoryMiB: { used: status.capacity.memoryMiB, max: status.capacity.maxMemoryMiB },
@@ -1449,6 +1450,17 @@ export function createManagementApp(deps: ManagementDeps) {
           instances: status.instances.map((instance) => ({ projectId: instance.projectId, ...instanceView(instance) })),
           unfinishedRollouts: status.unfinishedRollouts.map((rollout) => ({ rolloutId: rollout.id, projectId: rollout.projectId, kind: rollout.kind, state: rollout.status })),
         });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/runtime/startup-cleanup/recheck",
+      ({ request }) => {
+        if (authenticate(request).kind !== "admin") throw new ApiError(403, "forbidden", "an admin token is required");
+        const hosting = requireHosting();
+        hosting.supervisor.recheckStartupCleanup();
+        return json(202, { scheduled: true });
       },
       { parse: "none" },
     )

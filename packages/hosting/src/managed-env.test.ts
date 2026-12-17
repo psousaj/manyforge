@@ -261,10 +261,41 @@ describe("managed environment (the app database's DATABASE_URL)", () => {
   test("startup adapter survivors keep credential writers blocked even when active listing is empty", async () => {
     h = await harness({ startupCleanupUnknown: true });
     const projectId = h.project();
+    h.world.startupSurvivorsRemain = true;
     await h.supervisor.reconcile();
 
     await expect(h.supervisor.withCredentialMaintenance(projectId, "production", async () => "wrote"))
       .rejects.toThrow(/startup sandbox cleanup is unconfirmed/);
+  });
+
+  test("startup survivor verification retries on a later pump pass and unblocks credential writers when gone", async () => {
+    h = await harness({ startupCleanupUnknown: true });
+    const projectId = h.project();
+    h.world.startupSurvivorsRemain = true;
+    const orphan = await h.world.runtime.create({
+      purpose: "runtime",
+      owner: { projectId, deploymentId: "startup-survivor" },
+      source: { kind: "image", reference: "test-image" },
+      resources: { cpuCount: 1, memoryMiB: 256, diskMiB: 256, maxLifetimeSeconds: 3600 },
+      network: { mode: "none" },
+      volumes: [],
+      ports: [3000],
+    });
+    h.world.failDestroy = true;
+    await expect(h.supervisor.reconcile()).rejects.toThrow(/could not be confirmed absent/);
+    expect(h.supervisor.status().startupCleanup).toEqual({ blocked: true });
+    await expect(h.supervisor.withCredentialMaintenance(projectId, "production", async () => "wrote")).rejects.toThrow();
+
+    h.world.failDestroy = false;
+    h.supervisor.recheckStartupCleanup();
+    await settle(h);
+    expect(h.world.sandboxes.has(orphan.id)).toBe(false);
+    expect(h.supervisor.status().startupCleanup).toEqual({ blocked: true });
+    h.world.startupSurvivorsRemain = false;
+    h.supervisor.recheckStartupCleanup();
+    await settle(h);
+    expect(h.supervisor.status().startupCleanup).toEqual({ blocked: false });
+    await expect(h.supervisor.withCredentialMaintenance(projectId, "production", async () => "wrote")).resolves.toBe("wrote");
   });
 
   test("credential maintenance joins an expiry/delete destruction already in flight", async () => {

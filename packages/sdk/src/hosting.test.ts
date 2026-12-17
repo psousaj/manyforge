@@ -67,6 +67,16 @@ async function upload(marker: string) {
 }
 
 describe("dynamic hosting through the SDK", () => {
+  test("preserves cleanupPending on a committed publish response", async () => {
+    const digest = await upload("cleanup-pending");
+    await agent.createPreview(projectId, digest, 3600);
+    rewrite = (path, json) => path.endsWith("/publish") ? { ...json, cleanupPending: true } : json;
+
+    const published = (await agent.publish(projectId, digest, null)) as ReleaseChange;
+
+    expect(published).toMatchObject({ digest, cleanupPending: true });
+  });
+
   test("preserves managed database quota warnings from runtime status", async () => {
     rewrite = (path, json) => path.endsWith("/runtime")
       ? {

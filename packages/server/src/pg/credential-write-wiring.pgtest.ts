@@ -54,7 +54,17 @@ beforeAll(async () => {
   appCrypto = createAppDatabaseCrypto({ masterKey: secretKey });
   env = await setup({
     mode: "artifact-hosting",
-    hosting: { config: { maxInstances: 3 }, managed: databaseUrlScopes },
+    hosting: {
+      config: { maxInstances: 8, maxMemoryMiB: 2048 },
+      managed: databaseUrlScopes,
+      afterCleanupPump: async () => {
+        if (runtime !== undefined && env?.hosting !== undefined) {
+          await runtime.retryStartupReconciliation(
+            env.hosting.supervisor.withCredentialMaintenance.bind(env.hosting.supervisor),
+          );
+        }
+      },
+    },
     appDatabaseAdminRuntime: (storage) => {
       runtime = startAppDatabase(config, config.auth!, config.appDatabase!, config.secretsKey!, storage, {
         gatePort: tenantPort,
@@ -305,5 +315,43 @@ test("production credential-write wiring covers rotate, quota resume, startup re
   if (currentPreview === undefined) throw new Error("production fixture did not keep its preview guest live");
   await quotaResumeCell(fixture, currentPreview.url);
   await createEnsureCell(fixture);
+});
+
+test("failed startup database reconciliation retries only that scope after a later cleanup pump", async () => {
+  const fixture = await createGuest("production");
+  const previewBefore = served.findLast((guest) => guest.projectId === fixture.projectId && guest.scope === "preview");
+  const productionBefore = served.findLast((guest) => guest.projectId === fixture.projectId && guest.scope === "production");
+  if (previewBefore === undefined || productionBefore === undefined) throw new Error("both startup scopes must be live");
+  await writePendingRotation(fixture.projectId, "production");
+  await writePendingRotation(fixture.projectId, "preview");
+  writes.length = 0;
+  const previewStart = served.length;
+  const productionStart = served.length;
+  let productionAttempted = false;
+  const supervisor = env!.hosting!.supervisor;
+  const withMaintenance = async <T>(
+    projectId: string,
+    scope: AppDatabaseScope,
+    operation: () => Promise<T>,
+  ): Promise<T> => {
+    if (scope === "production" && !productionAttempted) {
+      productionAttempted = true;
+      throw new Error("production startup cleanup is pending");
+    }
+    return supervisor.withCredentialMaintenance(projectId, scope, operation);
+  };
+  const first = await runtime!.reconcileBeforeHosting(withMaintenance);
+  expect(first).toBe("ready");
+  expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "production")).toHaveLength(0);
+  expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "preview")).toMatchObject([{ alive: false }]);
+
+  await settleReplacement(fixture.projectId, "preview", previewStart);
+  await assertCredentialReplacement(fixture.projectId, "preview", previewBefore.url, previewStart);
+
+  supervisor.kick(fixture.projectId);
+  await env!.hosting!.settle(supervisor.idle());
+  await settleReplacement(fixture.projectId, "production", productionStart);
+  await assertCredentialReplacement(fixture.projectId, "production", productionBefore.url, productionStart);
+  expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "production")).toMatchObject([{ alive: false }]);
 });
 

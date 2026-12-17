@@ -41,6 +41,7 @@ import {
   discoverBoxliteCgroupDirs,
   reapOrphanProcesses,
   reconcileState,
+  startupSurvivorsGone,
   type OwnerLiveness,
   type ReconcileReport,
   type SandboxAuditEvent,
@@ -322,6 +323,7 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     private readonly hostAddresses: readonly string[],
     records: Map<string, SandboxRecord>,
     reconciliation: ReconcileReport,
+    private readonly survivingProcessIdentities: readonly ProcessIdentity[],
   ) {
     this.records = records;
     this.reconciliation = reconciliation;
@@ -362,7 +364,7 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
         reapedProcesses: reaped.reaped,
         survivingProcesses: reaped.survivors,
         ...reconciled.report,
-      });
+      }, reaped.survivorIdentities);
     } catch (error) {
       await releaseRuntime(runtime, 3);
       lock.release();
@@ -372,6 +374,11 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
 
   async capabilities(): Promise<SandboxCapabilities> {
     return CAPABILITIES;
+  }
+
+  async reverifyStartupSurvivors(): Promise<boolean> {
+    this.assertOpen();
+    return startupSurvivorsGone(this.survivingProcessIdentities, this.options.procRoot ?? DEFAULT_PROC_ROOT);
   }
 
   async create(spec: SandboxCreateSpec): Promise<SandboxInfo> {

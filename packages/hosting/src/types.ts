@@ -16,6 +16,7 @@ export type DeliverFile = {
  * adapter's method, structurally compatible). Tenant code runs only behind this; there is no host fallback.
  */
 export type HostingRuntime = Pick<SandboxRuntime, "create" | "start" | "stop" | "destroy" | "serve" | "list"> & {
+  reverifyStartupSurvivors?(): Promise<boolean>;
   deliverArtifact(
     id: SandboxId,
     files: readonly DeliverFile[],
@@ -162,6 +163,8 @@ export type SupervisorStatus = {
   };
   readonly unfinishedRollouts: readonly { readonly id: string; readonly projectId: string; readonly kind: string; readonly status: string }[];
   readonly reconciled: boolean;
+  /** Startup leftovers have not yet been confirmed absent; credential writers remain blocked while true. */
+  readonly startupCleanup: { readonly blocked: boolean };
 };
 
 export type ReconcileReport = {

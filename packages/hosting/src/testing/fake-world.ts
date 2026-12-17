@@ -46,6 +46,8 @@ export class FakeWorld {
   readonly probes: Array<{ port: number; path: string; host: string }> = [];
   /** One entry per `serve` call: `ok`, `exit:<code>` (the process dies before it is ready) or `timeout`. */
   serveScript: string[] = [];
+  /** Simulates process identities captured by adapter startup reconciliation. */
+  startupSurvivorsRemain = false;
   /** When set, `create` rejects with this code. */
   failCreate: "capacity_exhausted" | "unavailable_runtime" | undefined;
   failDestroy = false;
@@ -79,6 +81,7 @@ export class FakeWorld {
   }
 
   readonly runtime: HostingRuntime = {
+    reverifyStartupSurvivors: async () => !this.startupSurvivorsRemain,
     create: async (spec: SandboxCreateSpec): Promise<SandboxInfo> => {
       await this.beforeCreate?.(spec);
       if (this.failCreate !== undefined) throw new SandboxError({ code: this.failCreate });

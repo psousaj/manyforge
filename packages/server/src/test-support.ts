@@ -368,6 +368,8 @@ export type FakeHosting = {
 export type FakeHostingOptions = {
   readonly config?: Partial<HostingConfig>;
   readonly managed?: ManagedEnvSource;
+  readonly startupCleanupUnknown?: boolean;
+  readonly afterCleanupPump?: () => Promise<void>;
   /** How long publish, rollback and env apply wait before answering 202 (real milliseconds). Default 5000. */
   readonly rolloutWaitMs?: number;
 };
@@ -398,6 +400,8 @@ export function fakeHosting(parts: {
     previewIntents: new PreviewIntentStore(storage.db, { clock: () => fake.now() }),
     env: new ProjectEnvStore(storage.db, parts.envBox, { clock: parts.clock }),
     ...(parts.options?.managed !== undefined ? { managed: parts.options.managed } : {}),
+    ...(parts.options?.startupCleanupUnknown === true ? { startupCleanupUnknown: true } : {}),
+    ...(parts.options?.afterCleanupPump !== undefined ? { afterCleanupPump: parts.options.afterCleanupPump } : {}),
     projectRuntime,
     config: hostingConfig({ logDir: join(workDir, "runtime", "logs"), ...parts.options?.config }),
     clock: fake,

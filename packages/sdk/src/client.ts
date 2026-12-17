@@ -135,6 +135,8 @@ export type ReleaseChange = {
   siteUrl: string | null;
   /** The rollout that did it (dynamic hosting); `null` when nothing was rolled out; absent from a server without dynamic hosting. */
   rolloutId?: string | null;
+  /** The release is committed and routed; destruction of the previous runtime guest is pending and will be retried. */
+  cleanupPending?: true;
   pending?: false;
 };
 export type RolloutInfo = {
@@ -1303,6 +1305,10 @@ function releaseChange(value: unknown): ReleaseChange {
   const o = rec(value, "release");
   const change: ReleaseChange = { digest: str(o, "digest"), seq: int(o, "seq"), changed: bool(o, "changed"), at: str(o, "at"), siteUrl: nullableStr(o, "siteUrl") };
   if (Object.hasOwn(o, "rolloutId")) change.rolloutId = nullableStr(o, "rolloutId");
+  if (Object.hasOwn(o, "cleanupPending")) {
+    if (!bool(o, "cleanupPending")) return invalidResponse("cleanupPending");
+    change.cleanupPending = true;
+  }
   return change;
 }
 

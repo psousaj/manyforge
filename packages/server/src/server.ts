@@ -505,6 +505,12 @@ export type StartOptions = TuningOptions & {
   readonly print?: (text: string) => void;
   /** Tests only: replaces the public-DNS TXT lookup of custom domains. */
   readonly txtVerifier?: TxtVerifier;
+  /** Test-only observer/injection points for exercising startServer's runtime wiring without KVM or PostgreSQL. */
+  readonly appDatabaseRuntimeForTest?: (runtime: AppDatabaseRuntime) => void;
+  readonly startHostingRuntimeForTest?: (
+    input: import("./hosting-runtime").HostingRuntimeInput,
+  ) => Promise<import("./hosting-runtime").HostingRuntime>;
+  readonly skipRuntimePreflightForTest?: boolean;
 };
 
 async function prepareDataRoot(dataRoot: string): Promise<string> {
@@ -676,6 +682,9 @@ export type AppDatabaseRuntime = {
   readonly setCredentialMaintenance: (
     withMaintenance: <T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>,
   ) => void;
+  readonly retryStartupReconciliation: (
+    withMaintenance?: <T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>,
+  ) => Promise<ManagedReadinessOutcome>;
   readonly close: () => Promise<void>;
 };
 
@@ -741,6 +750,10 @@ export function startAppDatabase(
   let capacityWatch: CapacityWatch | undefined;
   let managedReconciliation: Promise<ManagedReadinessOutcome> | undefined;
   let managedReconciliationOutcome: ManagedReadinessOutcome | "pending" = "pending";
+  let credentialMaintenance:
+    | (<T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>)
+    | undefined;
+  const pendingStartupReconciliation = new Map<string, { readonly projectId: string; readonly scope: "production" | "preview" }>();
   // The password never leaves the supervisor's frame: it is handed to the guest process and fed to the log redactor, nothing stores or returns it.
   const managed: ManagedEnvSource = {
     readiness() {
@@ -792,25 +805,65 @@ export function startAppDatabase(
           return availability;
         }
         try {
-          const report = await provisioner.reconcile(withMaintenance);
+          credentialMaintenance = withMaintenance ?? credentialMaintenance;
+          const report = await provisioner.reconcile(credentialMaintenance);
+          pendingStartupReconciliation.clear();
+          for (const failed of report.failed) {
+            const key = `${failed.projectId}/${failed.scope}`;
+            pendingStartupReconciliation.set(key, { projectId: failed.projectId, scope: failed.scope });
+          }
           if (report.attempted > 0) {
             console.error(`manyforge-appdb: reconciled ${report.attempted} database(s), ${report.failed.length} failed`);
           }
           managedReconciliationOutcome = "ready";
           return "ready";
         } catch (error) {
-          managedReconciliationOutcome = "unavailable";
+          for (const row of store.listNeedingReconcile()) {
+            pendingStartupReconciliation.set(`${row.projectId}/${row.scope}`, { projectId: row.projectId, scope: row.scope });
+          }
+          // The capacity gate is ready; an individual durable intent remains gated by its missing per-scope snapshot.
+          managedReconciliationOutcome = "ready";
           console.error(`manyforge-appdb: startup reconciliation failed (${error instanceof Error ? error.name : "error"})`);
-          return "unavailable";
+          return "ready";
         }
+      }).finally(() => {
+        managedReconciliation = undefined;
       });
       return managedReconciliation;
+    },
+    retryStartupReconciliation: async (withMaintenance): Promise<ManagedReadinessOutcome> => {
+      if (withMaintenance !== undefined) credentialMaintenance = withMaintenance;
+      if (pendingStartupReconciliation.size === 0) return managedReconciliationOutcome === "pending" ? "ready" : managedReconciliationOutcome;
+      if (capacityWatch === undefined) return "unavailable";
+      if (managedReconciliation !== undefined) return managedReconciliation;
+      const targets = [...pendingStartupReconciliation.values()];
+      const retry = provisioner.reconcile(credentialMaintenance, targets).then((report): ManagedReadinessOutcome => {
+        const stillFailed = new Set(report.failed.map((row) => `${row.projectId}/${row.scope}`));
+        for (const target of targets) {
+          const key = `${target.projectId}/${target.scope}`;
+          if (!stillFailed.has(key)) pendingStartupReconciliation.delete(key);
+        }
+        for (const failed of report.failed) {
+          pendingStartupReconciliation.set(`${failed.projectId}/${failed.scope}`, { projectId: failed.projectId, scope: failed.scope });
+        }
+        return "ready";
+      }).catch((error: unknown): ManagedReadinessOutcome => {
+        console.error(`manyforge-appdb: startup reconciliation retry failed (${error instanceof Error ? error.name : "error"})`);
+        return "ready";
+      }).finally(() => {
+        managedReconciliation = undefined;
+      });
+      managedReconciliation = retry;
+      return retry;
     },
     startQuotaWatcher: () => quotaWatcher.start(),
     setCapacityWatch: (watch) => {
       capacityWatch = watch;
     },
-    setCredentialMaintenance: (withMaintenance) => quotaWatcher.setCredentialMaintenance(withMaintenance),
+    setCredentialMaintenance: (withMaintenance) => {
+      credentialMaintenance = withMaintenance;
+      quotaWatcher.setCredentialMaintenance(withMaintenance);
+    },
     close: async () => {
       await quotaWatcher.close();
       await provisioner.close();
@@ -839,7 +892,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   const limits = options.limits ?? DEFAULT_ARTIFACT_LIMITS;
   const storeRoot = await prepareDataRoot(config.dataRoot);
   // Static and disabled modes never reach this: no BoxLite module is loaded, no directory or lock is created.
-  if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined) {
+  if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && options.skipRuntimePreflightForTest !== true) {
     runtimePreflight(config.runtime, { dataRoot: config.dataRoot });
   }
   const storage = openStorage(join(config.dataRoot, "manyforge.db"));
@@ -866,20 +919,34 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
           ? startAppDatabase(config, config.auth, config.appDatabase, config.secretsKey, storage)
           : undefined;
       appDatabaseRuntime = appDatabase;
+      if (appDatabaseRuntime !== undefined) options.appDatabaseRuntimeForTest?.(appDatabaseRuntime);
     }
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage, (projectId) => domainsService?.primaryOrigin(projectId));
     if (authRuntime !== undefined) appDatabaseRuntime?.setCapacityWatch(authRuntime.capacity);
     if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && envBox !== undefined) {
       // Opens the adapter (its lock, the SDK, KVM) before anything is bound: a failure here is a refusal to start.
-      const { startHostingRuntime } = await import("./hosting-runtime");
-      hostingRuntime = await startHostingRuntime({
+      const input: import("./hosting-runtime").HostingRuntimeInput = {
         config,
         runtime: config.runtime,
         storage,
         artifacts,
         envBox,
         ...(appDatabaseRuntime !== undefined ? { managed: appDatabaseRuntime.managed } : {}),
-      });
+        ...(appDatabaseRuntime !== undefined
+          ? {
+              afterCleanupPump: () =>
+                appDatabaseRuntime!.retryStartupReconciliation(
+                  hostingRuntime!.supervisor.withCredentialMaintenance.bind(hostingRuntime!.supervisor),
+                ).then(() => undefined),
+            }
+          : {}),
+      };
+      if (options.startHostingRuntimeForTest !== undefined) {
+        hostingRuntime = await options.startHostingRuntimeForTest(input);
+      } else {
+        const { startHostingRuntime } = await import("./hosting-runtime");
+        hostingRuntime = await startHostingRuntime(input);
+      }
       if (appDatabaseRuntime !== undefined) bindAppDatabaseCredentialMaintenance(appDatabaseRuntime, hostingRuntime.supervisor);
     }
     if (config.auth !== undefined && config.dataEnabled === true && authRuntime !== undefined) {
