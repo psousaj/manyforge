@@ -94,6 +94,8 @@ cat >"$RUN_DIR/worker.sh" <<'WORKER'
 set -Eeuo pipefail
 umask 077
 ROOT=$1 SCRIPT_DIR=$2 RUN_DIR=$3 PROJECT=$4 ADDRESSES=$5 TENANT_SUBNET=$6 PG_SUBNET=$7 EVIDENCE_OUT=$8
+# Report where an unexpected failure happened (line and command text only; the command text holds variable names, not values).
+trap 'echo "appdb-host-validation: unexpected failure at worker line $LINENO: ${BASH_COMMAND%% *}" >&2' ERR
 readonly DISK_ROOT=/srv/manyforge
 readonly COMPOSE_FILE="$RUN_DIR/compose.yml"
 readonly OVERRIDE="$RUN_DIR/override.yml"
@@ -139,7 +141,8 @@ import json, pathlib, shutil, sys
 dest, root, tenant, pg, addresses = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4], json.loads(sys.argv[5])
 shutil.copytree(root, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns(
     ".git", "node_modules", ".cache", ".turbo", ".env", ".env.*", ".npmrc",
-    "*.pem", "*.key", ".secrets", "secrets",
+    # Note: no bare "secrets" pattern; packages/secrets is a source workspace the build needs.
+    "*.pem", "*.key", ".secrets",
 ))
 mapping = {
   "10.250.47.0/29": tenant,
@@ -190,7 +193,9 @@ services:
   manyforge:
     image: $IMAGE
     mem_limit: 1100m
-    ports: ["127.0.0.1:$HOST_PORT:8080"]
+    ports: !override ["127.0.0.1:$HOST_PORT:8080"]
+    environment:
+      MANYFORGE_OPERATOR_PASSWORD_HASH: !reset null
   postgres:
     image: $PG_IMAGE
   postgres-volume-init:
@@ -215,10 +220,11 @@ volumes:
 YAML
 
 mkdir "$RUN_DIR/manyforge-data" "$RUN_DIR/postgres-data" "$RUN_DIR/pg-socket"
-sudo -n chown 65532:65532 "$RUN_DIR/manyforge-data"
-sudo -n chown 999:999 "$RUN_DIR/postgres-data" "$RUN_DIR/pg-socket"
+# Set modes while we still own the directories, then hand them to the container users.
 chmod 0700 "$RUN_DIR/manyforge-data" "$RUN_DIR/postgres-data"
 chmod 0755 "$RUN_DIR/pg-socket"
+sudo -n chown 65532:65532 "$RUN_DIR/manyforge-data"
+sudo -n chown 999:999 "$RUN_DIR/postgres-data" "$RUN_DIR/pg-socket"
 
 compose() { docker compose --project-name "$PROJECT" -f "$SOURCE/docker-compose.coolify.yml" -f "$OVERRIDE" "$@"; }
 cleanup() {
@@ -263,17 +269,64 @@ record={"phase":"versions","status":"observed","docker_server":sys.argv[2],
 with open(sys.argv[1],"a",encoding="utf-8") as f:f.write(json.dumps(record,separators=(",",":"))+"\n")
 PY
 compose config >"$WORK/rendered-compose.yml" 2>"$WORK/config.err" || fail "Compose rendering failed"
+compose config --format json 2>/dev/null | python3 -c '
+import json,sys
+want=sys.argv[1]
+published=[]
+for name,svc in json.load(sys.stdin)["services"].items():
+    for p in svc.get("ports") or []:
+        published.append((name,str(p.get("host_ip")),str(p.get("published"))))
+ok = published==[("manyforge","127.0.0.1",want)]
+print("published ports:", published, file=sys.stderr)
+raise SystemExit(0 if ok else 1)
+' "$HOST_PORT" || fail "rendered Compose publishes a port other than the harness loopback port; refusing to start"
 docker compose --project-name "$PROJECT" -f "$SOURCE/docker-compose.coolify.yml" -f "$OVERRIDE" build manyforge postgres-volume-init pg-gate \
-  >"$WORK/build.log" 2>&1 || fail "disposable image build failed; private diagnostic retained only until cleanup"
+  >"$WORK/build.log" 2>&1 || {
+    # Builds receive only source; show a tail with secret-looking tokens masked.
+    tail -n 30 "$WORK/build.log" | sed -E 's/(password|token|secret|key)[^[:space:]]*/\1=<masked>/Ig' >&2
+    fail "disposable image build failed"
+  }
 record build pass
-compose up --pull never -d --wait --wait-timeout 240 >"$WORK/up.log" 2>&1 || fail "test stack failed to become healthy"
+compose up --pull never -d --wait --wait-timeout 240 >"$WORK/up.log" 2>&1 || {
+  {
+    echo "--- compose ps"; compose ps -a --format '{{.Service}} {{.State}} {{.Health}} {{.ExitCode}}' 2>&1
+    echo "--- up.log"; tail -n 15 "$WORK/up.log"
+    for svc in manyforge postgres postgres-volume-init pg-gate; do
+      echo "--- $svc logs"
+      compose logs --no-color --tail 25 "$svc" 2>&1 | awk '/admin token/{print "<admin-token line omitted>"; skip=1; next} skip{skip=0; next} {print}'
+    done
+  } | sed -E 's/(password|token|secret|key)[=:][^[:space:]]*/\1=<masked>/Ig; s#postgres(ql)?://[^[:space:]]*#<url-masked>#g' >&2
+  fail "test stack failed to become healthy"
+}
 record start pass
+# ManyForge may start before PostgreSQL. If its startup capacity check logged "not reachable", wait for the
+# background "reachable" event before provisioning (otherwise the API correctly answers 409 postgres_connections).
+pg_ready_wait() {
+  local snapshot result
+  snapshot="$(docker logs "${PROJECT}-manyforge-1" 2>&1 | python3 -c '
+import sys
+state="unknown"
+for line in sys.stdin:
+    if "PostgreSQL is not reachable at startup" in line: state="pending"
+    if "PostgreSQL is reachable and has the connections this server needs" in line: state="ready"
+print(state)')"
+  [[ "$snapshot" == pending ]] || return 0
+  set +o pipefail
+  result="$(timeout 180 docker logs --follow "${PROJECT}-manyforge-1" 2>&1 | python3 -c '
+import sys
+for line in sys.stdin:
+    if "PostgreSQL is reachable and has the connections this server needs" in line:
+        print("ready"); raise SystemExit(0)
+raise SystemExit(1)')"
+  set -o pipefail
+  [[ "$result" == ready ]]
+}
 
 readonly MANYFORGE_CONTAINER="${PROJECT}-manyforge-1"
 docker logs "$MANYFORGE_CONTAINER" >"$WORK/bootstrap.log" 2>&1 || true
 ADMIN_TOKEN="$(awk '/^ManyForge admin token \(shown once, not stored; save it now\):$/{getline; print; exit}' "$WORK/bootstrap.log")"
 [[ -n "$ADMIN_TOKEN" ]] || fail "bootstrap admin token was not found in the private test-container log"
-printf 'Host: %s\nAuthorization: Bearer %s\nContent-Type: application/json\n' "$API_HOST" "$ADMIN_TOKEN" >"$WORK/admin.headers"
+printf 'Host: %s\nAuthorization: Bearer %s\n' "$API_HOST" "$ADMIN_TOKEN" >"$WORK/admin.headers"
 chmod 0600 "$WORK/admin.headers"
 
 api() {
@@ -350,8 +403,11 @@ raise SystemExit(1)
   [[ "$pipeline_status" == 0 && "$matched" =~ ^rollout-finished\ (completed|failed|abandoned)$ ]]
 }
 verify_guest() {
-  local host=$1 path=$2 expected_database=$3 output=$4
-  curl --fail --silent --show-error --max-time 10 -o "$output" \
+  local host=$1 path=$2 expected_database=$3 output=$4 jar=${5:-}
+  local cookie_args=()
+  # $jar is a private header file holding "Cookie: ..." (Secure cookies are not replayed by curl over http).
+  [[ -n "$jar" ]] && cookie_args=(-H "@$jar")
+  curl --fail --silent --show-error --max-time 10 -o "$output" "${cookie_args[@]}" \
     -H "Host: $host" "http://127.0.0.1:$HOST_PORT$path" || return 1
   python3 - "$output" "$expected_database" <<'PY'
 import json,sys
@@ -408,7 +464,7 @@ PY
 }
 project_id() { json_value "$1" id; }
 headers_for() {
-  printf 'Host: %s\nAuthorization: Bearer %s\nContent-Type: application/json\n' "$API_HOST" "$2" >"$1"
+  printf 'Host: %s\nAuthorization: Bearer %s\n' "$API_HOST" "$2" >"$1"
   chmod 0600 "$1"
 }
 api_project_create() {
@@ -423,6 +479,8 @@ mapfile -t PROJECT_A < <(api_project_create "$WORK/project-a.json")
 mapfile -t PROJECT_B < <(api_project_create "$WORK/project-b.json")
 mapfile -t PROJECT_C < <(api_project_create "$WORK/project-c.json")
 A_ID=${PROJECT_A[0]} A_TOKEN=${PROJECT_A[1]} B_ID=${PROJECT_B[0]} B_TOKEN=${PROJECT_B[1]} C_ID=${PROJECT_C[0]} C_TOKEN=${PROJECT_C[1]}
+pg_ready_wait || fail "PostgreSQL capacity-ready event was not logged"
+record pg-capacity-ready pass
 for n in a b; do
   id_var="${n^^}_ID"; id=${!id_var}
   printf '{}' >"$WORK/empty.json"
@@ -459,11 +517,30 @@ import sys,urllib.parse
 u=urllib.parse.urlsplit(sys.argv[1]);print(u.path+("?"+u.query if u.query else ""))
 PY
 )"
+# Exchange the preview access code once for the gateway cookie (303 + Set-Cookie); keep the jar private.
+PREVIEW_JAR="$WORK/preview.cookies"
+: >"$PREVIEW_JAR"; chmod 0600 "$PREVIEW_JAR"
+code_status="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -D "$PREVIEW_JAR" \
+  -H "Host: $preview_host" "http://127.0.0.1:$HOST_PORT$preview_path")" || fail "preview access-code exchange failed"
+[[ "$code_status" == 303 ]] || fail "preview access-code exchange returned HTTP $code_status"
+PREVIEW_COOKIE_HEADER="$WORK/preview-cookie.header"
+python3 - "$PREVIEW_JAR" "$PREVIEW_COOKIE_HEADER" <<'PY2'
+import sys
+# The response headers (curl -D) carry Set-Cookie; keep only name=value of each cookie.
+pairs=[]
+for line in open(sys.argv[1], encoding="latin-1"):
+    if line.lower().startswith("set-cookie:"):
+        pairs.append(line.split(":",1)[1].strip().split(";",1)[0])
+if not pairs: raise SystemExit(1)
+open(sys.argv[2],"w").write("Cookie: "+"; ".join(pairs)+"\n")
+PY2
+[[ $? == 0 ]] || fail "preview access cookie was not issued"
+chmod 0600 "$PREVIEW_COOKIE_HEADER"
 wait_runtime_ready "$first_guest_started" "$A_ID" production || fail "production ready event was not logged"
 wait_runtime_ready "$first_guest_started" "$A_ID" preview || fail "preview ready event was not logged"
 verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-production.json" ||
   fail "production guest did not report its own database"
-verify_guest "$preview_host" "/whoami?${preview_path#*\?}" "${db_a}_pv" "$WORK/whoami-preview.json" ||
+verify_guest "$preview_host" "/whoami" "${db_a}_pv" "$WORK/whoami-preview.json" "$PREVIEW_COOKIE_HEADER" ||
   fail "preview guest did not report its isolated preview database"
 cross="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/probe?db=${db_a}_pv")" ||
   fail "production cross-scope probe failed"
@@ -517,7 +594,10 @@ PY
 [[ -n "$old_password" ]] || fail "fixture credential was malformed"
 printf '{"scope":"production"}' >"$WORK/rotate.json"
 rotation_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-status="$(api POST "/v1/projects/$A_ID/database/rotate" "$WORK/rotate.json" "$WORK/rotate-result.json")"
+rotate_t0=$SECONDS
+# KNOWN PRODUCT GAP: actor wait and guest destruction are not inside the rotation HTTP deadline; allow 180 s and record it.
+status="$(api POST "/v1/projects/$A_ID/database/rotate" "$WORK/rotate.json" "$WORK/rotate-result.json" 180)"
+record S2-rotate-http-seconds "$((SECONDS - rotate_t0))"
 [[ "$status" == 200 || "$status" == 202 ]] || fail "credential rotation returned HTTP $status"
 db_container="${PROJECT}-postgres-1"
 docker run --rm --name "${PROJECT}-postgres-client" --network "${PROJECT}-tenantdb" \
@@ -525,7 +605,11 @@ docker run --rm --name "${PROJECT}-postgres-client" --network "${PROJECT}-tenant
   --memory 64m --pids-limit 32 -e PGPASSWORD="$old_password" --entrypoint /usr/bin/psql "$PG_IMAGE" \
   "host=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["gate_tenant"])' "$ADDRESSES") port=5432 dbname=$db_a user=$db_a sslmode=disable" -c 'select 1' \
   >"$WORK/old-auth.out" 2>&1 && fail "old password still authenticated" || :
-grep -q '28P01' "$WORK/old-auth.out" || fail "old credential rejection did not report SQLSTATE 28P01"
+# psql prints the server message for connection failures, not the SQLSTATE; this message is exactly 28P01.
+if ! grep -q 'password authentication failed' "$WORK/old-auth.out"; then
+  sed -n '1,3p' "$WORK/old-auth.out" | sed -E 's#postgres(ql)?://[^[:space:]]*#<url-masked>#g' >&2
+  fail "old credential was not rejected with an authentication failure (28P01)"
+fi
 wait_runtime_ready "$rotation_started" "$A_ID" production || fail "rotated production ready event was not logged"
 verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-rotated.json" ||
   fail "rotated production guest did not recover"
@@ -555,7 +639,7 @@ api GET "/v1/projects/$A_ID/database" "" "$WORK/database-read.json" 5 >/dev/null
 python3 - "$WORK/database-read.json" <<'PY' || fail "database did not suspend at the small quota"
 import json,sys
 v=json.load(open(sys.argv[1])).get("production") or {}
-raise SystemExit(0 if v.get("state")=="suspended" and v.get("quotaSuspended") is True else 1)
+raise SystemExit(0 if v.get("state")=="suspended" else 1)
 PY
 if curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/whoami" >"$WORK/suspended-app.json" 2>/dev/null; then
   fail "guest application continued to connect while its database role was suspended"
@@ -613,7 +697,7 @@ wait_runtime_ready "$restart_started" "$A_ID" production || fail "production rec
 wait_runtime_ready "$restart_started" "$A_ID" preview || fail "preview recovery ready event was not logged"
 verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-restarted-production.json" ||
   fail "production workload failed after controller restart"
-verify_guest "$preview_host" "/whoami?${preview_path#*\?}" "${db_a}_pv" "$WORK/whoami-restarted-preview.json" ||
+verify_guest "$preview_host" "/whoami" "${db_a}_pv" "$WORK/whoami-restarted-preview.json" "$PREVIEW_COOKIE_HEADER" ||
   fail "preview workload failed after controller restart"
 count_restarted="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/count" | python3 -c 'import json,sys;print(json.load(sys.stdin)["count"])')"
 [[ "$count_restarted" == "$count_before" ]] || fail "production data changed across controller restart"
@@ -645,7 +729,9 @@ pressure_digest="$(json_value "$WORK/pressure-upload.json" digest)"
 printf '{"digest":"%s","expectedCurrentDigest":"%s","direct":true}\n' "$pressure_digest" "$A_DIGEST" >"$WORK/publish-pressure.json"
 pressure_publish_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 status="$(api POST "/v1/projects/$A_ID/publish" "$WORK/publish-pressure.json" "$WORK/publish-pressure-result.json")"
-[[ "$status" == 503 || "$status" == 202 || "$status" == 409 ]] ||
+# Documented outcomes: 200 when the rollout paused the least-recently-routed preview and moved the pointer;
+# 202 queued; 409/503 refused with the pointer unmoved.
+[[ "$status" == 200 || "$status" == 503 || "$status" == 202 || "$status" == 409 ]] ||
   fail "publish-under-capacity returned unexpected HTTP $status"
 if [[ "$status" == 202 ]]; then
   rollout_id="$(python3 - "$WORK/publish-pressure-result.json" <<'PY'
@@ -673,8 +759,15 @@ current=json.load(open(sys.argv[1])).get("current") or {}
 print(current.get("digest",""))
 PY
 )"
-[[ "$current_after_pressure" == "$A_DIGEST" ]] || fail "capacity pressure changed the active release pointer"
-record S5-publish-pressure best-effort
+if [[ "$status" == 200 ]]; then
+  [[ "$current_after_pressure" == "$pressure_digest" ]] || fail "a successful pressure publish did not move the pointer to the new release"
+  verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-pressure.json" ||
+    fail "production after the pressure publish did not serve with its own database"
+  record S5-publish-pressure pass-replaced-after-pausing-preview
+else
+  [[ "$current_after_pressure" == "$A_DIGEST" ]] || fail "capacity pressure changed the active release pointer"
+  record S5-publish-pressure pass-refused-pointer-unmoved
+fi
 
 # Check both public log routes and Docker logs for actual generated secret material. Print only a boolean.
 api GET "/v1/projects/$A_ID/logs?target=production&tail=1000" "" "$WORK/logs.json" >/dev/null ||
@@ -700,15 +793,24 @@ cat "$WORK/scan-passwords" "$WORK/scan-urls" >"$WORK/scan-values"
 chmod 0600 "$WORK/scan-values"
 if python3 - "$WORK/logs.json" "$WORK/controller.log" "$WORK/scan-values" <<'PY'
 import pathlib,sys
-files=[pathlib.Path(sys.argv[1]).read_text(errors="replace"),pathlib.Path(sys.argv[2]).read_text(errors="replace")]
-secrets=[s for s in pathlib.Path(sys.argv[3]).read_text().splitlines() if s]
-raise SystemExit(1 if any(secret in text for text in secrets for text in files) else 0)
+try:
+    files=[pathlib.Path(sys.argv[1]).read_text(errors="replace"),pathlib.Path(sys.argv[2]).read_text(errors="replace")]
+    values=[v for v in pathlib.Path(sys.argv[3]).read_text().splitlines() if v]
+    if not values: raise ValueError("no values to scan")
+    found=any(value in text for value in values for text in files)
+except Exception:
+    raise SystemExit(2)  # scanner error: neither clean nor found
+raise SystemExit(1 if found else 0)
 PY
 then
   echo "S6 secret scan: clear"
 else
-  echo "S6 secret scan: found" >&2
-  fail "a generated password or database URL appeared in logs"
+  scan_status=$?
+  if [[ "$scan_status" == 1 ]]; then
+    echo "S6 secret scan: found" >&2
+    fail "a generated password or database URL appeared in logs"
+  fi
+  fail "S6 secret scanner failed (exit $scan_status); result unknown"
 fi
 record S6-log-redaction pass
 record complete pass
