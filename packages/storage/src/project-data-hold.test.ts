@@ -117,6 +117,7 @@ describe("migration order", () => {
       "0023_preview_slug_reservations_no_replace",
       "0024_app_database_single_scope",
       "0025_project_deletion",
+      "0026_artifact_runtime_memory",
     ]);
   });
 

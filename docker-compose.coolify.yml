@@ -69,7 +69,10 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=16m
-    mem_limit: "${CONTAINER_MEMORY_LIMIT:-1400m}"
+    # Optional: unset or empty = no memory limit on this container (`0` is Docker's "unlimited"); set it (for example 1400m) to
+    # cap the container's cgroup. Without a limit the runtime relies on MANYFORGE_RUNTIME_MAX_MEMORY_MIB and the host's
+    # MemAvailable floor, so balance them against the host's other services (docs/deploy-docker.md, "Sizing the memory").
+    mem_limit: "${CONTAINER_MEMORY_LIMIT:-0}"
     # Closing the supervisor and the VMs takes a few seconds; do not SIGKILL before they are done.
     stop_grace_period: 40s
     environment:
@@ -104,6 +107,9 @@ services:
       MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES: "${MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES:-}"
       MANYFORGE_RUNTIME_MAX_INSTANCES: "${MANYFORGE_RUNTIME_MAX_INSTANCES:-}"
       MANYFORGE_RUNTIME_MAX_MEMORY_MIB: "${MANYFORGE_RUNTIME_MAX_MEMORY_MIB:-}"
+      MANYFORGE_RUNTIME_INSTANCE_MEMORY_MIB: "${MANYFORGE_RUNTIME_INSTANCE_MEMORY_MIB:-}"
+      MANYFORGE_RUNTIME_INSTANCE_MIN_MEMORY_MIB: "${MANYFORGE_RUNTIME_INSTANCE_MIN_MEMORY_MIB:-}"
+      MANYFORGE_RUNTIME_INSTANCE_MAX_MEMORY_MIB: "${MANYFORGE_RUNTIME_INSTANCE_MAX_MEMORY_MIB:-}"
       MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB: "${MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB:-}"
       MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB: "${MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB:-}"
       MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "${MANYFORGE_RUNTIME_MAX_REQUEST_BYTES:-}"

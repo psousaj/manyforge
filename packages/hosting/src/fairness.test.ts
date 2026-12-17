@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { Mutex } from "./clock";
 import { PREVIEW_START_WINDOW_MS, PREVIEW_STARTS_PER_WINDOW } from "./supervisor";
 import { harness, type Harness } from "./testing/harness";
-import { liveProduction, published, settle, startPreview } from "./test-helpers";
+import { liveProduction, published, route, settle, startPreview } from "./test-helpers";
 
 let h: Harness;
 afterEach(async () => {
@@ -181,11 +181,72 @@ describe("eviction only where it can fix the refusal (audit L3)", () => {
       const digest = await h.dynamicArtifact(other, `p${i}`);
       ids.push((await startPreview(h, other, digest)).previewId);
     }
-    h.world.hostMemAvailableMiB = 300; // 300 + 384 >= 600: one VM's memory is enough
+    // The candidate (256 + 128 of VMM) must leave 600 MiB: 900 - 384 = 516 is short, and one preview's VM (384) given back is enough.
+    h.world.hostMemAvailableMiB = 900;
     const v2 = await published(h, projectId, "v2");
     await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
     const paused = ids.filter((id) => !previewRoute(h, id).ok);
     expect(paused).toHaveLength(1);
+  });
+});
+
+describe("room is made by memory, not by slots (previews of different sizes)", () => {
+  const previewRoute = (h2: Harness, previewId: string) => {
+    const r = h2.supervisor.routeFor({ kind: "preview", previewId });
+    if (r.ok) r.release();
+    return r;
+  };
+  async function runtimeWith(previewSizes: readonly number[], productionMemoryMiB: number) {
+    h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 512 } });
+    const { projectId, digest: v1 } = await liveProduction(h, "v1", { memoryMiB: productionMemoryMiB });
+    const ids: string[] = [];
+    for (const [index, memoryMiB] of previewSizes.entries()) {
+      const other = h.project();
+      const digest = await h.dynamicArtifact(other, `p${index}`, { memoryMiB });
+      ids.push((await startPreview(h, other, digest)).previewId);
+      await h.clock.advance(1000); // an order of use: the first preview is the least recently used
+    }
+    return { projectId, v1, ids };
+  }
+
+  test("a 256 MiB candidate pauses just enough previews, least recently used first, to fit by memory", async () => {
+    // 96 (production) + 96 + 96 + 128 = 416 of 512; the 256 MiB candidate needs 160 MiB freed: two previews (192), not all three
+    const { projectId, v1, ids } = await runtimeWith([96, 96, 128], 96);
+    const v2 = await published(h, projectId, "v2", { memoryMiB: 256 });
+    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
+    expect(outcome).toMatchObject({ ok: true, changed: true });
+    expect(ids.map((id) => previewRoute(h, id).ok)).toEqual([false, false, true]);
+    expect(h.world.created.at(-1)?.resources.memoryMiB).toBe(256); // the candidate is created with its release's memory
+  });
+
+  test("a preview too large to be worth pausing is the only one paused when it alone makes room", async () => {
+    const { projectId, v1, ids } = await runtimeWith([96, 256], 96); // 448 used; a 128 MiB candidate needs 64 freed
+    const v2 = await published(h, projectId, "v2", { memoryMiB: 128 });
+    await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
+    expect(ids.map((id) => previewRoute(h, id).ok)).toEqual([false, true]); // the oldest (96) is enough
+  });
+
+  test("if even pausing every preview would not fit it, nothing is paused and nothing is started", async () => {
+    // production 96 stays; a 512 MiB candidate needs 96 + 512 <= 512, which no eviction can fix
+    const { projectId, v1, ids } = await runtimeWith([96, 96], 96);
+    const createdBefore = h.world.created.length;
+    const rowsBefore = h.storage.sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM runtime_instances").get()?.n;
+    const v2 = await published(h, projectId, "v2", { memoryMiB: 512 });
+    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 }));
+    expect(outcome).toEqual({ ok: false, reason: "runtime_capacity", refusal: "memory" });
+    expect(ids.every((id) => previewRoute(h, id).ok)).toBe(true);
+    expect(h.world.created).toHaveLength(createdBefore);
+    expect(h.storage.sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM runtime_instances").get()?.n).toBe(rowsBefore);
+    expect(route(h, projectId)).toMatchObject({ ok: true, liveDigest: v1 });
+  });
+
+  test("a restart's reconciliation recreates production with the release's declared memory", async () => {
+    const { projectId } = await runtimeWith([], 128);
+    expect(route(h, projectId)).toMatchObject({ ok: true });
+    h.instances.markUnfinishedLost();
+    h.restart();
+    await h.clock.until(h.supervisor.reconcile());
+    expect(h.world.created.map((spec) => spec.resources.memoryMiB)).toEqual([128, 128]);
   });
 });
 

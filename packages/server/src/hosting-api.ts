@@ -8,6 +8,7 @@
  *   tenant output (already redacted of the project's env values) and are labelled as untrusted in the response.
  * - The supervisor is the only thing that starts, stops or routes an instance. This module never touches a sandbox.
  */
+import type { RuntimeDescriptorLimits } from "@manyforge/artifacts";
 import type { AdmissionRefusal, HostProbe, LogLine, RolloutFailure, Supervisor } from "@manyforge/hosting";
 import { isPreviewId, type ProjectRuntimeStore, type RolloutRecord, type RolloutStore } from "@manyforge/storage";
 import { ApiError } from "./errors";
@@ -29,6 +30,11 @@ export type HostingBackend = {
   readonly projectRuntime: Pick<ProjectRuntimeStore, "egress">;
   /** Host headroom for the admin runtime view. */
   readonly host: HostProbe;
+  /**
+   * The operator's per-instance memory bounds a descriptor's `memoryMiB` is validated against at upload
+   * (`MANYFORGE_RUNTIME_INSTANCE_MIN_MEMORY_MIB` and `..._MAX_MEMORY_MIB`). Absent: only the structural bounds apply.
+   */
+  readonly descriptorLimits?: RuntimeDescriptorLimits;
   /** Overrides {@link DEFAULT_ROLLOUT_WAIT_MS}; for tests. */
   readonly rolloutWaitMs?: number;
   /** The gateway's request body cap in bytes (`MANYFORGE_RUNTIME_MAX_REQUEST_BYTES`); the composition root passes it on. */

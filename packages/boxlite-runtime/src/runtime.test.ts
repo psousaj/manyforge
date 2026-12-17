@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { RUNTIME_MIN_MEMORY_MIB } from "@manyforge/artifacts";
 import { SandboxError, type SandboxCreateSpec } from "@manyforge/sandbox";
 import { allowlistContains } from "./network";
 import { FakeBoxliteError } from "./testing/fake-sdk";
@@ -68,6 +69,7 @@ describe("capabilities and spec policy", () => {
     const cases: Array<[Partial<typeof base>, string]> = [
       [{ cpuCount: 3 }, "resources.cpuCount"],
       [{ memoryMiB: 64 }, "resources.memoryMiB"],
+      [{ memoryMiB: RUNTIME_MIN_MEMORY_MIB - 1 }, "resources.memoryMiB"],
       [{ memoryMiB: 1024 }, "resources.memoryMiB"],
       [{ diskMiB: 1500 }, "resources.diskMiB"],
       [{ diskMiB: 4096 }, "resources.diskMiB"],
@@ -105,6 +107,13 @@ describe("capabilities and spec policy", () => {
 });
 
 describe("BoxLite options", () => {
+  test("the smallest guest is the documented floor, created with exactly that memory", async () => {
+    const h = make();
+    const runtime = await h.open();
+    await runtime.create(spec({ resources: { cpuCount: 1, memoryMiB: RUNTIME_MIN_MEMORY_MIB, diskMiB: 1024, maxLifetimeSeconds: 600 } }));
+    expect(h.fake.createCalls[0]).toMatchObject({ memoryMib: 96 });
+  });
+
   test("every box gets explicit limits, no detach, no implicit removal and the configured jailer mode", async () => {
     const h = make();
     const runtime = await h.open({ jailerEnabled: true });

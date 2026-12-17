@@ -7,8 +7,12 @@
  *
  * Everything here is pure (no filesystem, process or network) and every input is untrusted tenant
  * data. Errors carry a field path and a fixed reason code and never echo a tenant-supplied value.
- * Resources (CPU, memory, disk, lifetime) are deliberately not part of the descriptor: the tenant
- * declares what the program needs to run, the operator decides what it may consume.
+ * CPU, disk and lifetime are deliberately not part of the descriptor. Guest memory is the one resource
+ * an app may declare (`memoryMiB`, optional), because a small app needs far less than the operator's
+ * default and the host fits more apps that way. That is safe because the operator's bounds still cap it:
+ * a declared value outside `[RUNTIME_MIN_MEMORY_MIB, operator maximum]` is refused at upload, the
+ * hosting supervisor clamps to the operator maximum again when it starts the VM, and admission counts
+ * the instance's real size. The tenant can only choose within limits the operator set.
  *
  * Why this module lives in `@manyforge/artifacts`: the descriptor is a property of the artifact format,
  * and both consumers (the server validating an upload, the future hosting package starting the workload)
@@ -46,6 +50,19 @@ export const RUNTIME_CATALOG: Readonly<Record<string, RuntimeCatalogEntry>> = Ob
     image: "oven/bun@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b",
   }),
 });
+
+/**
+ * Smallest guest memory (MiB) a descriptor may declare and the hosting runtime may create: what the guest kernel and the
+ * guest agent need plus about 40 MiB for the app. The repository evidence does not pin the kernel-plus-agent figure
+ * directly: a 128 MiB guest shows `MemTotal` 108,036 kB (about 22 MiB is reserved before userspace) and a 256 MiB guest
+ * with an Elysia server (37 MiB RSS) had 159 to 178 MiB of `MemAvailable` out of 231 MiB (`docs/validation/m0-ovh-nested-kvm.md`),
+ * which puts kernel plus agent plus page cache near 50 MiB. 96 MiB is that figure with a margin, the owner's stated fallback.
+ * No guest below 128 MiB has been booted in the repository's evidence, so this is a documented floor, not a measured one.
+ * The BoxLite adapter takes its minimum from this constant (one source of truth).
+ */
+export const RUNTIME_MIN_MEMORY_MIB = 96;
+/** Largest guest memory any configuration may allow (the operator's per-instance ceiling is bounded by it). */
+export const RUNTIME_MEMORY_CEILING_MIB = 4096;
 
 export const DEFAULT_RUNTIME_PORT = 3000;
 export const DEFAULT_HEALTH_TIMEOUT_SECONDS = 30;
@@ -119,6 +136,16 @@ export interface RuntimeDescriptor {
   readonly port: number;
   readonly health: { readonly path: string; readonly timeoutSeconds: number };
   readonly env: { readonly required: readonly string[]; readonly optional: readonly string[] };
+  /** Guest memory the app declared (MiB), or `undefined` when it did not and the operator's default applies. */
+  readonly memoryMiB?: number | undefined;
+}
+
+/** The operator's bounds a descriptor is validated against. Absent means only the structural bounds apply. */
+export interface RuntimeDescriptorLimits {
+  /** Smallest guest memory (MiB) an app may declare: the operator's `MANYFORGE_RUNTIME_INSTANCE_MIN_MEMORY_MIB` (never below {@link RUNTIME_MIN_MEMORY_MIB}). */
+  readonly minMemoryMiB: number;
+  /** Largest guest memory (MiB) an app may declare: the operator's `MANYFORGE_RUNTIME_INSTANCE_MAX_MEMORY_MIB`. */
+  readonly maxMemoryMiB: number;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -180,9 +207,15 @@ export function hasRuntimeDescriptor(manifest: Pick<ArtifactManifest, "entries">
 
 /**
  * Parses and validates the bytes of `.manyforge/runtime.json` against `manifest` (the entry must be one
- * of its files). Throws {@link RuntimeDescriptorError}; nothing else.
+ * of its files). `limits` are the operator's bounds (the upload path passes them; re-reading a stored artifact does not, so
+ * an artifact accepted under a larger maximum stays readable and the supervisor clamps it when it starts the VM).
+ * Throws {@link RuntimeDescriptorError}; nothing else.
  */
-export function parseRuntimeDescriptor(bytes: Uint8Array, manifest: Pick<ArtifactManifest, "entries">): RuntimeDescriptor {
+export function parseRuntimeDescriptor(
+  bytes: Uint8Array,
+  manifest: Pick<ArtifactManifest, "entries">,
+  limits?: RuntimeDescriptorLimits,
+): RuntimeDescriptor {
   if (bytes.byteLength > RUNTIME_DESCRIPTOR_MAX_BYTES) fail("$", "too-large");
   let text: string;
   try {
@@ -198,7 +231,7 @@ export function parseRuntimeDescriptor(bytes: Uint8Array, manifest: Pick<Artifac
   }
   const root = plainObject(parsed);
   if (root === undefined) return fail("$", "not-an-object");
-  onlyKeys(root, ["schema", "kind", "runtime", "entry", "port", "health", "env"], "$");
+  onlyKeys(root, ["schema", "kind", "runtime", "entry", "port", "health", "env", "memoryMiB"], "$");
 
   const own = (record: JsonRecord, key: string): unknown => (Object.hasOwn(record, key) ? record[key] : undefined);
 
@@ -253,6 +286,18 @@ export function parseRuntimeDescriptor(bytes: Uint8Array, manifest: Pick<Artifac
     optional = envNames(own(env, "optional"), "env.optional", seen);
   }
 
+  // The operator's bounds when known; never outside the structural ones (the guest floor and the ceiling).
+  const rawMemory = own(root, "memoryMiB");
+  const memoryMiB =
+    rawMemory === undefined
+      ? undefined
+      : integer(
+          rawMemory,
+          "memoryMiB",
+          Math.max(limits?.minMemoryMiB ?? RUNTIME_MIN_MEMORY_MIB, RUNTIME_MIN_MEMORY_MIB),
+          Math.min(limits?.maxMemoryMiB ?? RUNTIME_MEMORY_CEILING_MIB, RUNTIME_MEMORY_CEILING_MIB),
+        );
+
   return Object.freeze({
     kind: kind as RuntimeKind,
     runtime: alias,
@@ -261,6 +306,7 @@ export function parseRuntimeDescriptor(bytes: Uint8Array, manifest: Pick<Artifac
     port,
     health: Object.freeze({ path, timeoutSeconds }),
     env: Object.freeze({ required: Object.freeze([...required]), optional: Object.freeze([...optional]) }),
+    ...(memoryMiB === undefined ? {} : { memoryMiB }),
   });
 }
 
@@ -280,6 +326,7 @@ export interface RuntimeDescriptorGuard {
 export function guardRuntimeDescriptor(
   manifest: ArtifactManifest,
   files: Iterable<ArtifactFileInput> | AsyncIterable<ArtifactFileInput>,
+  limits?: RuntimeDescriptorLimits,
 ): RuntimeDescriptorGuard {
   const entry: ArtifactEntry | undefined = manifest.entries.find((candidate) => candidate.path === RUNTIME_DESCRIPTOR_PATH);
   let validated: RuntimeDescriptor | undefined;
@@ -313,7 +360,7 @@ export function guardRuntimeDescriptor(
         }
         // Throwing here, at the end of this file's chunks, aborts the commit while later files are
         // still unread. Content the store later finds differs from the manifest is its error to report.
-        validated = parseRuntimeDescriptor(bytes, manifest);
+        validated = parseRuntimeDescriptor(bytes, manifest, limits);
       }
       yield { path: file.path, chunks: inspect() };
     }

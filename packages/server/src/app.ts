@@ -1054,7 +1054,8 @@ export function createManagementApp(deps: ManagementDeps) {
           "dynamic artifacts are not accepted in this mode; upload a compiled static artifact",
         );
       }
-      const guard = guardRuntimeDescriptor(manifest, framedFiles(body, manifest.entries));
+      // The operator's per-instance memory bounds apply to a declared `memoryMiB` (`out-of-range` below the minimum or above the maximum).
+      const guard = guardRuntimeDescriptor(manifest, framedFiles(body, manifest.entries), deps.hosting?.descriptorLimits);
       const result = await artifacts.commit({ projectId, manifest: raw, files: guard.files, signal });
       // Recorded after the commit, also for an artifact that already existed: the row is derived data and
       // this repairs a missing one. The row is immutable, so repeating it is harmless.
@@ -1486,6 +1487,7 @@ export function createManagementApp(deps: ManagementDeps) {
         return json(200, {
           reconciled: status.reconciled,
           capacity: {
+            // `max` is null when the operator set no instance cap: guest memory is then the only bound.
             instances: { used: status.capacity.used, max: status.capacity.max },
             memoryMiB: { used: status.capacity.memoryMiB, max: status.capacity.maxMemoryMiB },
           },

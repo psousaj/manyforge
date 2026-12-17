@@ -186,7 +186,8 @@ export type RuntimeLogs = {
 };
 export type ServerRuntime = {
   reconciled: boolean;
-  capacity: { instances: { used: number; max: number }; memoryMiB: { used: number; max: number } };
+  /** `instances.max` is `null` when the operator set no instance cap (memory is then the only bound). */
+  capacity: { instances: { used: number; max: number | null }; memoryMiB: { used: number; max: number } };
   host: { memAvailableMiB: number; cgroupHeadroomMiB: number | null; freeDiskBytes: number };
   instances: (RuntimeInstanceInfo & { projectId: string })[];
   unfinishedRollouts: { rolloutId: string; projectId: string; kind: string; state: string }[];
@@ -562,7 +563,7 @@ function serverRuntime(value: unknown): ServerRuntime {
   if (!Array.isArray(o.instances) || !Array.isArray(o.unfinishedRollouts)) return invalidResponse("instances");
   return {
     reconciled: bool(o, "reconciled"),
-    capacity: { instances: { used: int(instances, "used"), max: int(instances, "max") }, memoryMiB: { used: int(memory, "used"), max: int(memory, "max") } },
+    capacity: { instances: { used: int(instances, "used"), max: instances.max === null ? null : int(instances, "max") }, memoryMiB: { used: int(memory, "used"), max: int(memory, "max") } },
     host: {
       memAvailableMiB: int(host, "memAvailableMiB"),
       cgroupHeadroomMiB: host.cgroupHeadroomMiB === null ? null : int(host, "cgroupHeadroomMiB"),

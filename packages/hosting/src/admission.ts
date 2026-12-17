@@ -41,11 +41,10 @@ export function createHostProbe(options: { readonly dataDir: string; readonly pr
 }
 
 export type AdmissionLimits = {
-  readonly maxInstances: number;
+  /** `undefined`: no cap on the instance count. */
+  readonly maxInstances: number | undefined;
   /** Total guest memory across live instances, MiB. */
   readonly maxMemoryMiB: number;
-  /** Guest memory of one instance, MiB. */
-  readonly instanceMemoryMiB: number;
   /** The host must have at least this much `MemAvailable` (MiB) before another VM starts. */
   readonly minAvailableMemoryMiB: number;
   readonly minFreeDiskBytes: number;
@@ -55,11 +54,20 @@ export type AdmissionLimits = {
 
 export type AdmissionRefusal = "instances" | "memory" | "memory_floor" | "cgroup_headroom" | "disk_floor";
 
-/** The host-level floors: memory, cgroup headroom and disk. (Instance counts are the supervisor's own bookkeeping.) */
-export function checkFloors(probe: HostProbe, limits: AdmissionLimits): AdmissionRefusal | undefined {
-  if (probe.memAvailableMiB() < limits.minAvailableMemoryMiB) return "memory_floor";
+/**
+ * The host-level floors, all-or-nothing and checked before anything is created for the instance. `guestMemoryMiB` is the memory
+ * of the instance about to start (its own size, not a fixed one); with the VMM's overhead it is what the VM will cost the host:
+ * - `memory_floor`: after the VM, the host's `MemAvailable` must still be at least the floor;
+ * - `cgroup_headroom`: the container's cgroup (when it has a limit; none means unbounded) must have room for it;
+ * - `disk_floor`: the data volume must have its free-space floor.
+ * `freedMiB` is memory (guests plus VMM overhead) that pausing other instances would give back, used only to plan evictions.
+ * Instance counts and the guest-memory total are the supervisor's own bookkeeping.
+ */
+export function checkFloors(probe: HostProbe, limits: AdmissionLimits, guestMemoryMiB: number, freedMiB = 0): AdmissionRefusal | undefined {
+  const cost = guestMemoryMiB + limits.vmmOverheadMiB;
+  if (probe.memAvailableMiB() + freedMiB - cost < limits.minAvailableMemoryMiB) return "memory_floor";
   const headroom = probe.cgroupHeadroomMiB();
-  if (headroom !== undefined && headroom < limits.instanceMemoryMiB + limits.vmmOverheadMiB) return "cgroup_headroom";
+  if (headroom !== undefined && headroom + freedMiB < cost) return "cgroup_headroom";
   if (probe.freeDiskBytes() < limits.minFreeDiskBytes) return "disk_floor";
   return undefined;
 }

@@ -658,6 +658,24 @@ describe("auth", () => {
     expect(fetcher.requests.length).toBe(before);
   });
 
+  test("the server runtime view reads a null instance cap (none set) and a numeric one", async () => {
+    const reply = (max: number | null) =>
+      new Response(
+        JSON.stringify({
+          reconciled: true,
+          capacity: { instances: { used: 3, max }, memoryMiB: { used: 480, max: 512 } },
+          host: { memAvailableMiB: 2000, cgroupHeadroomMiB: null, freeDiskBytes: 1 },
+          instances: [],
+          unfinishedRollouts: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    for (const max of [null, 7]) {
+      const forge = createClient({ baseUrl: BASE_URL, token: "mfk_x", fetch: async () => reply(max) });
+      expect((await forge.getServerRuntime()).capacity).toEqual({ instances: { used: 3, max }, memoryMiB: { used: 480, max: 512 } });
+    }
+  });
+
   test("a malformed server reply is invalid_response", async () => {
     const forge = createClient({
       baseUrl: BASE_URL,

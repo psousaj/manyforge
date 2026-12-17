@@ -156,7 +156,8 @@ export type SupervisorStatus = {
   readonly instances: readonly InstanceStatusView[];
   readonly capacity: {
     readonly used: number;
-    readonly max: number;
+    /** The operator's instance cap, or `null` when none is set (memory is then the only bound). */
+    readonly max: number | null;
     readonly memoryMiB: number;
     readonly maxMemoryMiB: number;
   };

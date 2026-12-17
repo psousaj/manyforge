@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
+import { RUNTIME_MIN_MEMORY_MIB } from "@manyforge/artifacts";
 import {
   SandboxError,
   assertSupportedSpec,
@@ -190,7 +191,8 @@ const CAPABILITIES: SandboxCapabilities = {
 };
 
 const DEFAULT_KEEP_ALIVE: readonly [string, ...string[]] = ["sleep", "infinity"];
-const MIN_MEMORY_MIB = 128;
+/** The smallest guest ManyForge will create (see `RUNTIME_MIN_MEMORY_MIB`: kernel and guest agent plus headroom; not measured below 128). */
+const MIN_MEMORY_MIB = RUNTIME_MIN_MEMORY_MIB;
 const MAX_CPU = 255;
 const MIB_PER_GIB = 1024;
 const MAX_ARGV = 256;

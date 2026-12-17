@@ -581,7 +581,10 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
         instances: z.array(INSTANCE_INFO.extend({ projectId: z.string().optional() })),
         reconciled: z.boolean().optional().describe("Server-wide view: the supervisor finished its startup reconciliation"),
         capacity: z
-          .object({ instances: z.object({ used: z.number().int(), max: z.number().int() }), memoryMiB: z.object({ used: z.number().int(), max: z.number().int() }) })
+          .object({
+            instances: z.object({ used: z.number().int(), max: z.number().int().nullable().describe("The operator's instance cap; null when none is set (memory is then the only bound)") }),
+            memoryMiB: z.object({ used: z.number().int(), max: z.number().int() }),
+          })
           .optional(),
         host: z.object({ memAvailableMiB: z.number().int(), cgroupHeadroomMiB: z.number().int().nullable(), freeDiskBytes: z.number().int() }).optional(),
         unfinishedRollouts: z.array(z.object({ rolloutId: z.string(), projectId: z.string(), kind: z.string(), state: z.string() })).optional(),

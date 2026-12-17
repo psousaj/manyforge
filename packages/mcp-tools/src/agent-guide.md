@@ -33,7 +33,7 @@ Preview, then the owner's approval, then `publish` is the default and what you d
 
 ## Dynamic apps
 
-An artifact is a **dynamic app** when it contains `.manyforge/runtime.json` (the upload answer then has a non-null `runtime`). The server runs it with `bun --no-install <entry>` in a 256 MiB microVM, passing `PORT`, `HOST=0.0.0.0` and `NODE_ENV=production` plus the project's environment variables. `--no-install` means nothing is installed at start: **everything the app needs must be inside the artifact**. The microVM has **no network access** (egress `none`) unless the operator granted the project `public_internet`, so an app cannot call an external API or database by default.
+An artifact is a **dynamic app** when it contains `.manyforge/runtime.json` (the upload answer then has a non-null `runtime`). The server runs it with `bun --no-install <entry>` in a microVM (256 MiB unless the descriptor declares `memoryMiB`), passing `PORT`, `HOST=0.0.0.0` and `NODE_ENV=production` plus the project's environment variables. `--no-install` means nothing is installed at start: **everything the app needs must be inside the artifact**. The microVM has **no network access** (egress `none`) unless the operator granted the project `public_internet`, so an app cannot call an external API or database by default.
 
 The descriptor (exactly these keys, at most 16 KiB; `env` and `port` are optional):
 
@@ -45,11 +45,12 @@ The descriptor (exactly these keys, at most 16 KiB; `env` and `port` are optiona
   "entry": "server/entry.mjs",
   "port": 3000,
   "health": { "path": "/healthz", "timeoutSeconds": 30 },
+  "memoryMiB": 128,
   "env": { "required": ["DATABASE_URL"], "optional": ["SENTRY_DSN"] }
 }
 ```
 
-`kind` is `elysia` or `astro-ssr`; `runtime` is `bun-1.4.5` (the only alias); `entry` is a `.js`, `.mjs` or `.cjs` file inside the artifact; `health.path` must answer a 2xx on `GET` (twice in a row, within `timeoutSeconds`, 5 to 120) before the app takes traffic. `env.required` lists names the project must have set in the scope being started, `env.optional` the ones the app may read. The descriptor holds names only, never values.
+`kind` is `elysia` or `astro-ssr`; `runtime` is `bun-1.4.5` (the only alias); `entry` is a `.js`, `.mjs` or `.cjs` file inside the artifact; `health.path` must answer a 2xx on `GET` (twice in a row, within `timeoutSeconds`, 5 to 120) before the app takes traffic. `env.required` lists names the project must have set in the scope being started, `env.optional` the ones the app may read. The descriptor holds names only, never values. `memoryMiB` (optional) sets the microVM's memory: a whole number from 96 up to the operator's maximum (512 by default); a smaller guest lets more apps share the host, so declare what the app needs (a Bun server idles near 40 MiB; the guest itself uses about 50 MiB). Outside the operator's range the upload fails with `422 runtime_descriptor_invalid`, `field: memoryMiB`, `reason: out-of-range`. Without it the operator's default (256 MiB) applies. When the host has no room the platform answers `503 runtime_capacity` and starts nothing.
 
 Recipes that were run on real microVMs:
 

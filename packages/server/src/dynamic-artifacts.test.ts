@@ -143,9 +143,54 @@ describe("artifact-hosting mode: a valid dynamic artifact", () => {
   });
 });
 
+describe("a declared guest memory (memoryMiB) and the operator's bounds", () => {
+  const withMemory = (memoryMiB: unknown) => dynamicSite({ ...DESCRIPTOR, memoryMiB }, { "zzz-after.txt": "after the descriptor in manifest order" });
+
+  test("within the operator's minimum and maximum it is stored with the descriptor and echoed to nothing", async () => {
+    env = await setup({ mode: "artifact-hosting", hosting: { config: { instanceMinMemoryMiB: 128, instanceMaxMemoryMiB: 384 } } });
+    const { id, token } = await createProject(env);
+    for (const memoryMiB of [128, 256, 384]) {
+      const { reply, digest } = await upload(env, id, token, withMemory(memoryMiB));
+      expect(reply.status).toBe(201);
+      expect(new ArtifactRuntimeStore(env.storage.db).get(id, digest)?.memoryMiB).toBe(memoryMiB);
+    }
+    const { reply: plain, digest } = await upload(env, id, token, dynamicSite());
+    expect(plain.status).toBe(201);
+    expect(new ArtifactRuntimeStore(env.storage.db).get(id, digest)?.memoryMiB).toBeUndefined();
+  });
+
+  test.each([
+    ["below the operator's minimum", 127],
+    ["above the operator's maximum", 385],
+    ["below the guest floor", 95],
+    ["above the ceiling", 4097],
+    ["zero", 0],
+    ["negative", -1],
+  ])("%s is 422 runtime_descriptor_invalid memoryMiB out-of-range, and nothing is committed", async (_name, memoryMiB) => {
+    env = await setup({ mode: "artifact-hosting", hosting: { config: { instanceMinMemoryMiB: 128, instanceMaxMemoryMiB: 384 } } });
+    const { id, token } = await createProject(env);
+    const { reply, digest } = await upload(env, id, token, withMemory(memoryMiB));
+    expect(reply.status).toBe(422);
+    expect(reply.json.error).toMatchObject({ code: "runtime_descriptor_invalid", details: { field: "memoryMiB", reason: "out-of-range" } });
+    expect(reply.text).not.toContain(String(memoryMiB) + ",");
+    expect(await env.artifacts.lookup(id, digest)).toBeUndefined();
+    expect(rows(env)).toBe(0);
+    expect(await stagingEntries(env)).toEqual([]);
+  });
+
+  test.each([["a string", "256"], ["a fraction", 192.5], ["null", null], ["an object", { mib: 256 }]])("%s is 422 memoryMiB invalid", async (_name, memoryMiB) => {
+    env = await setup({ mode: "artifact-hosting", hosting: {} });
+    const { id, token } = await createProject(env);
+    const { reply } = await upload(env, id, token, withMemory(memoryMiB));
+    expect(reply.status).toBe(422);
+    expect(reply.json.error.details).toEqual({ field: "memoryMiB", reason: "invalid" });
+  });
+});
+
 describe("an invalid descriptor", () => {
   const cases: Array<[string, unknown, string, string?]> = [
     ["has an unknown key", { ...DESCRIPTOR, resources: { memoryMiB: 4096 } }, "$"],
+    ["has a CPU key", { ...DESCRIPTOR, cpuCount: 64 }, "$"],
     ["names a missing entry", { ...DESCRIPTOR, entry: "server/nope.mjs" }, "entry"],
     ["uses traversal in the entry", { ...DESCRIPTOR, entry: "../../etc/passwd.js" }, "entry"],
     ["has a bad port", { ...DESCRIPTOR, port: 70000 }, "port"],

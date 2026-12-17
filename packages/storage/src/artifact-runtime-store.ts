@@ -22,6 +22,8 @@ export type ArtifactRuntimeInput = {
   readonly port: number;
   readonly health: { readonly path: string; readonly timeoutSeconds: number };
   readonly env: { readonly required: readonly string[]; readonly optional: readonly string[] };
+  /** Guest memory the app declared (MiB); absent or `undefined` means the operator's default applies. */
+  readonly memoryMiB?: number | undefined;
 };
 
 export type ArtifactRuntimeRecord = ArtifactRuntimeInput & {
@@ -97,6 +99,7 @@ export class ArtifactRuntimeStore {
             healthTimeoutS: descriptor.health.timeoutSeconds,
             envRequired: JSON.stringify(descriptor.env.required),
             envOptional: JSON.stringify(descriptor.env.optional),
+            memoryMiB: descriptor.memoryMiB ?? null,
             createdAt: now,
           })
           .run();
@@ -127,6 +130,7 @@ function toRecord(row: typeof artifactRuntimes.$inferSelect): ArtifactRuntimeRec
       required: Object.freeze(JSON.parse(row.envRequired) as string[]),
       optional: Object.freeze(JSON.parse(row.envOptional) as string[]),
     }),
+    ...(row.memoryMiB === null ? {} : { memoryMiB: row.memoryMiB }),
     createdAt: row.createdAt,
   });
 }

@@ -79,7 +79,7 @@ async function scenario(seed: number): Promise<string[]> {
       if (supervisor.status().unfinishedRollouts.some((r) => r.projectId === projectId)) throw new Error(`(d) unfinished rollout after ${op}`);
       if (h!.rollouts.unfinishedFor(projectId) !== undefined) throw new Error(`(d) unfinished rollout row after ${op}`);
     }
-    if (h!.world.sandboxes.size > h!.config.maxInstances) throw new Error(`(c) ${h!.world.sandboxes.size} VMs after ${op}`);
+    if (h!.world.sandboxes.size > (h!.config.maxInstances ?? Number.POSITIVE_INFINITY)) throw new Error(`(c) ${h!.world.sandboxes.size} VMs after ${op}`);
     for (const sandbox of h!.world.sandboxes.values()) {
       const instance = h!.instances.get(sandbox.spec.owner.deploymentId);
       if (instance === undefined || TERMINAL.includes(instance.status)) throw new Error(`(c) a VM of a terminal instance leaked after ${op}`);

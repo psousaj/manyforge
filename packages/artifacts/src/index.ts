@@ -43,6 +43,8 @@ export {
   RUNTIME_DESCRIPTOR_PATH,
   RUNTIME_DIRECTORY,
   RUNTIME_KINDS,
+  RUNTIME_MEMORY_CEILING_MIB,
+  RUNTIME_MIN_MEMORY_MIB,
   RuntimeDescriptorError,
   ensureArtifactRuntime,
   envNameProblem,
@@ -53,6 +55,7 @@ export {
   type RuntimeCatalogEntry,
   type RuntimeDescriptor,
   type RuntimeDescriptorGuard,
+  type RuntimeDescriptorLimits,
   type RuntimeDescriptorReason,
   type RuntimeKind,
 } from "./runtime-descriptor";

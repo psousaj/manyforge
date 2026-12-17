@@ -543,13 +543,13 @@ describe("admission", () => {
     expect((await startPreview(h, project, digest)).outcome).toEqual({ ok: false, reason: "runtime_capacity", refusal: "memory" });
   });
 
-  test("host floors: 600 MiB of available memory, 3 GiB of free disk and cgroup headroom", async () => {
+  test("host floors: the VM (guest plus 128 MiB of VMM) must leave 600 MiB of available memory, 3 GiB of free disk, and fit the cgroup", async () => {
     h = await harness();
     const project = h.project();
     const digest = await h.dynamicArtifact(project, "v1");
-    h.world.hostMemAvailableMiB = 599;
+    h.world.hostMemAvailableMiB = 600 + 256 + 128 - 1;
     expect((await startPreview(h, project, digest)).outcome).toMatchObject({ ok: false, refusal: "memory_floor" });
-    h.world.hostMemAvailableMiB = 600;
+    h.world.hostMemAvailableMiB = 600 + 256 + 128;
     h.world.hostFreeDiskBytes = 3 * 1024 ** 3 - 1;
     expect((await startPreview(h, project, digest)).outcome).toMatchObject({ ok: false, refusal: "disk_floor" });
     h.world.hostFreeDiskBytes = 3 * 1024 ** 3;
@@ -558,6 +558,98 @@ describe("admission", () => {
     h.world.cgroupHeadroomMiB = 256 + 128;
     expect((await startPreview(h, project, digest)).outcome).toMatchObject({ ok: true, state: "starting" });
     expect(h.world.created).toHaveLength(1);
+  });
+
+  test("a cgroup with no memory limit is unbounded: only the host floor and the guest total decide", async () => {
+    h = await harness();
+    const project = h.project();
+    const digest = await h.dynamicArtifact(project, "v1");
+    h.world.cgroupHeadroomMiB = undefined;
+    expect((await startPreview(h, project, digest)).outcome).toMatchObject({ ok: true, state: "starting" });
+    h.world.hostMemAvailableMiB = 600 + 256 + 128 - 1; // the host floor still applies
+    expect((await startPreview(h, project, digest)).outcome).toMatchObject({ ok: false, refusal: "memory_floor" });
+  });
+
+  describe("each instance counts at its own size", () => {
+    const sizes = () => h.world.created.map((spec) => spec.resources.memoryMiB);
+    const preview = async (memoryMiB: number | undefined, marker: string) => {
+      const project = h.project();
+      const digest = await h.dynamicArtifact(project, marker, memoryMiB === undefined ? {} : { memoryMiB });
+      return startPreview(h, project, digest);
+    };
+
+    test("a mix fits the total exactly: four 96 MiB apps and a 128 MiB one in 512, and nothing else does", async () => {
+      h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 512 } });
+      for (let i = 0; i < 4; i++) expect((await preview(96, `s${i}`)).outcome).toMatchObject({ ok: true });
+      expect(h.supervisor.status().capacity).toEqual({ used: 4, max: null, memoryMiB: 384, maxMemoryMiB: 512 });
+      expect((await preview(256, "big")).outcome).toEqual({ ok: false, reason: "runtime_capacity", refusal: "memory" }); // 384 + 256 > 512
+      expect((await preview(128, "mid")).outcome).toMatchObject({ ok: true }); // 384 + 128 = 512
+      expect(h.supervisor.status().capacity).toEqual({ used: 5, max: null, memoryMiB: 512, maxMemoryMiB: 512 });
+      expect((await preview(96, "one-more")).outcome).toEqual({ ok: false, reason: "runtime_capacity", refusal: "memory" });
+      expect(sizes()).toEqual([96, 96, 96, 96, 128]);
+    });
+
+    test("an app that declares nothing gets the operator's default; a declared value is what the VM is created with", async () => {
+      h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 2048, instanceMemoryMiB: 192 } });
+      await preview(undefined, "plain");
+      await preview(128, "declared-small");
+      await preview(512, "declared-max");
+      expect(sizes()).toEqual([192, 128, 512]);
+      expect(h.supervisor.status().capacity.memoryMiB).toBe(192 + 128 + 512);
+    });
+
+    test("a declared value outside the operator's bounds at start (the bounds changed later) is clamped, never created beyond them", async () => {
+      h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 2048, instanceMaxMemoryMiB: 192, instanceMinMemoryMiB: 112 } });
+      await preview(512, "too-big"); // accepted earlier under a larger maximum
+      await preview(96, "too-small");
+      expect(sizes()).toEqual([192, 112]);
+    });
+
+    test("the instance cap is optional: with none, memory alone bounds the count; with one, it bounds it too", async () => {
+      h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 4096, instanceMemoryMiB: 96 } });
+      for (let i = 0; i < 20; i++) expect((await preview(undefined, `u${i}`)).outcome).toMatchObject({ ok: true }); // far more than the old 16
+      expect(h.supervisor.status().capacity).toMatchObject({ used: 20, max: null, memoryMiB: 20 * 96 });
+      await h.cleanup();
+      h = await harness({ config: { maxInstances: 3, maxMemoryMiB: 4096, instanceMemoryMiB: 96 } });
+      for (let i = 0; i < 3; i++) await preview(undefined, `c${i}`);
+      expect((await preview(undefined, "c4")).outcome).toEqual({ ok: false, reason: "runtime_capacity", refusal: "instances" });
+      expect(h.supervisor.status().capacity).toMatchObject({ used: 3, max: 3 });
+    });
+
+    test("the cgroup check uses the instance's own memory plus the VMM overhead", async () => {
+      h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 2048 } });
+      h.world.cgroupHeadroomMiB = 96 + 128;
+      expect((await preview(256, "needs-more")).outcome).toMatchObject({ ok: false, refusal: "cgroup_headroom" });
+      expect((await preview(96, "small")).outcome).toMatchObject({ ok: true });
+    });
+
+    test("the host memory floor uses the instance's own size too", async () => {
+      h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 2048 } });
+      h.world.hostMemAvailableMiB = 600 + 96 + 128;
+      expect((await preview(128, "mid")).outcome).toMatchObject({ ok: false, refusal: "memory_floor" });
+      expect((await preview(96, "small")).outcome).toMatchObject({ ok: true });
+    });
+
+    test("a refusal provisions nothing: no instance row, no VM, no delivery", async () => {
+      h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 256, instanceMemoryMiB: 256 } });
+      await preview(undefined, "first");
+      const before = h.storage.sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM runtime_instances").get()?.n;
+      const refused = await preview(96, "refused");
+      expect(refused.outcome).toEqual({ ok: false, reason: "runtime_capacity", refusal: "memory" });
+      expect(h.storage.sqlite.query<{ n: number }, []>("SELECT count(*) AS n FROM runtime_instances").get()?.n).toBe(before);
+      expect(h.world.created).toHaveLength(1);
+      expect(h.world.sandboxes.size).toBe(1);
+      expect(h.world.deliveries).toHaveLength(1);
+    });
+
+    test("a guest whose destroy is not confirmed keeps holding its own size", async () => {
+      h = await harness({ config: { maxInstances: undefined, maxMemoryMiB: 512 } });
+      const { previewId } = await preview(128, "held");
+      await preview(96, "other");
+      h.world.failDestroy = true;
+      await h.supervisor.previewDeleted(previewId);
+      expect(h.supervisor.status().capacity).toMatchObject({ used: 2, memoryMiB: 128 + 96 });
+    });
   });
 
   test("a preview never evicts: production routes are untouched by a full runtime", async () => {

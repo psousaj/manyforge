@@ -363,6 +363,8 @@ export function fakeHosting(parts: {
   world.now = () => fake.now();
   const rollouts = new RolloutStore(storage.db, { clock: () => fake.now() });
   const projectRuntime = new ProjectRuntimeStore(storage.db, { clock: () => fake.now() });
+  // Tests keep the old 2-instance cap unless a test says otherwise; the product default is no cap.
+  const config = hostingConfig({ logDir: join(workDir, "runtime", "logs"), maxInstances: 2, ...parts.options?.config });
   const supervisor = createSupervisor({
     runtime: world.runtime,
     hooks: world.hooks,
@@ -374,7 +376,7 @@ export function fakeHosting(parts: {
     previews: new PreviewStore(storage.db, { clock: parts.clock }),
     env: new ProjectEnvStore(storage.db, parts.envBox, { clock: parts.clock }),
     projectRuntime,
-    config: hostingConfig({ logDir: join(workDir, "runtime", "logs"), ...parts.options?.config }),
+    config,
     clock: fake,
     probe: world.probe,
     host: world.host,
@@ -385,7 +387,14 @@ export function fakeHosting(parts: {
     world,
     clock: fake,
     settle: (promise) => fake.until(promise, { maxMs: 10 * 60 * 1000 }),
-    backend: { supervisor, rollouts, projectRuntime, host: world.host, rolloutWaitMs: parts.options?.rolloutWaitMs ?? 5_000 },
+    backend: {
+      supervisor,
+      rollouts,
+      projectRuntime,
+      host: world.host,
+      descriptorLimits: { minMemoryMiB: config.instanceMinMemoryMiB, maxMemoryMiB: config.instanceMaxMemoryMiB },
+      rolloutWaitMs: parts.options?.rolloutWaitMs ?? 5_000,
+    },
   };
 }
 

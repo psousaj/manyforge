@@ -1934,6 +1934,16 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0026_artifact_runtime_memory",
+    // The guest memory an app declared in its runtime descriptor (`memoryMiB`, ADR 0012 amendment), in MiB. NULL means the
+    // descriptor did not declare one and the operator's default applies, so rows written before this migration keep their meaning.
+    // Like every other column of the row it is immutable (the artifact_runtimes triggers cover UPDATE). The bounds repeat the
+    // descriptor's structural bounds (RUNTIME_MIN_MEMORY_MIB, RUNTIME_MEMORY_CEILING_MIB) as a backstop; a test keeps them equal.
+    sql: `
+ALTER TABLE artifact_runtimes ADD COLUMN memory_mib INTEGER CHECK (memory_mib IS NULL OR memory_mib BETWEEN 96 AND 4096);
+`,
+  },
 ];
 
 export class MigrationError extends Error {

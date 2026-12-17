@@ -38,6 +38,8 @@ export type TestDescriptor = {
   readonly health?: { readonly path: string; readonly timeoutSeconds?: number };
   readonly env?: { readonly required?: readonly string[]; readonly optional?: readonly string[] };
   readonly port?: number;
+  /** The guest memory the app declares (MiB). Validated against the structural bounds only: the operator's are the supervisor's to apply. */
+  readonly memoryMiB?: number;
 };
 
 export type Harness = {
@@ -103,7 +105,8 @@ export async function harness(
   const projectRuntime = new ProjectRuntimeStore(storage.db, { clock: clockFn });
   world.now = clockFn;
   world.timer = (ms, fn) => clock.timer(ms, fn);
-  let config = hostingConfig({ logDir: join(dir, "runtime", "logs"), ...options.config });
+  // The tests keep the old two-instance cap unless a test sets another (or `undefined`); the product default is no cap.
+  let config = hostingConfig({ logDir: join(dir, "runtime", "logs"), maxInstances: 2, ...options.config });
   const events: Harness["events"] = [];
   let projectCounter = 0;
   let idCounter = 0;
@@ -167,6 +170,7 @@ export async function harness(
         ...(descriptor.port !== undefined ? { port: descriptor.port } : {}),
         health: { path: descriptor.health?.path ?? "/healthz", ...(descriptor.health?.timeoutSeconds !== undefined ? { timeoutSeconds: descriptor.health.timeoutSeconds } : {}) },
         env: { required: descriptor.env?.required ?? [], optional: descriptor.env?.optional ?? [] },
+        ...(descriptor.memoryMiB !== undefined ? { memoryMiB: descriptor.memoryMiB } : {}),
       };
       return commit(projectId, {
         [descriptor.entry ?? "server/entry.mjs"]: `export default "${marker}";`,

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { RUNTIME_MEMORY_CEILING_MIB, RUNTIME_MIN_MEMORY_MIB } from "@manyforge/artifacts";
 import { ArtifactRuntimeStore, type ArtifactRuntimeInput } from "./artifact-runtime-store";
 import { MIGRATIONS, migrate } from "./migrations";
 import { openStorage } from "./database";
@@ -47,6 +48,7 @@ describe("migration 0010_artifact_runtimes", () => {
       "env_required",
       "env_optional",
       "created_at",
+      "memory_mib", // added by migration 0026
     ]);
     const pk = storage.sqlite
       .query<{ name: string }, []>("SELECT name FROM pragma_table_info('artifact_runtimes') WHERE pk > 0 ORDER BY pk")
@@ -93,6 +95,47 @@ describe("ArtifactRuntimeStore", () => {
     });
     expect(store.get("p1", DIGEST)).toEqual(recorded);
     expect(store.get("p2", DIGEST)).toBeUndefined(); // another project's identical digest is a different key
+    storage.close();
+  });
+
+  test("stores a declared memory and returns it; a descriptor without one reads back with no memoryMiB", () => {
+    const storage = open();
+    const store = new ArtifactRuntimeStore(storage.db);
+    expect(store.record("p1", DIGEST, input({ memoryMiB: 128 })).memoryMiB).toBe(128);
+    expect(store.get("p1", DIGEST)?.memoryMiB).toBe(128);
+    const plain = store.record("p2", DIGEST, input());
+    expect("memoryMiB" in plain).toBe(false);
+    expect(storage.sqlite.query<{ memory_mib: number | null }, []>("SELECT memory_mib FROM artifact_runtimes WHERE project_id = 'p2'").get()?.memory_mib).toBeNull();
+    storage.close();
+  });
+
+  test("0026 leaves a row written before it with no declared memory", () => {
+    const sqlite = new Database(":memory:", { strict: true });
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    migrate(sqlite, MIGRATIONS.slice(0, MIGRATIONS.findIndex((m) => m.id === "0026_artifact_runtime_memory")));
+    sqlite.exec("INSERT INTO projects (id, created_at) VALUES ('p1', 'x')");
+    sqlite.exec(
+      `INSERT INTO artifact_runtimes (project_id, digest, kind, runtime_alias, image_ref, entry, port, health_path, health_timeout_s, env_required, env_optional, created_at)
+       VALUES ('p1', '${DIGEST}', 'elysia', 'bun-1.4.5', 'i', 'e.js', 3000, '/', 30, '[]', '[]', 1)`,
+    );
+    migrate(sqlite);
+    expect(sqlite.query<{ memory_mib: number | null }, []>("SELECT memory_mib FROM artifact_runtimes").get()?.memory_mib).toBeNull();
+    expect(() => sqlite.exec("UPDATE artifact_runtimes SET memory_mib = 128")).toThrow(/immutable/);
+    sqlite.close();
+  });
+
+  test("the database bounds of memory_mib are the descriptor's structural bounds", () => {
+    const storage = open();
+    const insert = (value: string) =>
+      storage.sqlite.exec(
+        `INSERT INTO artifact_runtimes (project_id, digest, kind, runtime_alias, image_ref, entry, port, health_path, health_timeout_s, env_required, env_optional, created_at, memory_mib)
+         VALUES ('p1', '${DIGEST}', 'elysia', 'bun-1.4.5', 'i', 'e.js', 3000, '/', 30, '[]', '[]', 1, ${value})`,
+      );
+    expect(RUNTIME_MIN_MEMORY_MIB).toBe(96);
+    expect(RUNTIME_MEMORY_CEILING_MIB).toBe(4096);
+    expect(() => insert(String(RUNTIME_MIN_MEMORY_MIB - 1))).toThrow();
+    expect(() => insert(String(RUNTIME_MEMORY_CEILING_MIB + 1))).toThrow();
+    expect(() => insert(String(RUNTIME_MIN_MEMORY_MIB))).not.toThrow();
     storage.close();
   });
 

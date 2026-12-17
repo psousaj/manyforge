@@ -10,6 +10,8 @@ import {
   RUNTIME_CATALOG,
   RUNTIME_DESCRIPTOR_MAX_BYTES,
   RUNTIME_DESCRIPTOR_PATH,
+  RUNTIME_MEMORY_CEILING_MIB,
+  RUNTIME_MIN_MEMORY_MIB,
   RuntimeDescriptorError,
   ensureArtifactRuntime,
   guardRuntimeDescriptor,
@@ -139,6 +141,35 @@ describe("parseRuntimeDescriptor", () => {
     });
   });
 
+  test("memoryMiB is optional: absent means none declared (the operator's default applies), and a valid value is kept", () => {
+    expect("memoryMiB" in parse(VALID)).toBe(false);
+    expect(parse({ ...VALID, memoryMiB: 128 }).memoryMiB).toBe(128);
+    expect(parse({ ...VALID, memoryMiB: RUNTIME_MIN_MEMORY_MIB }).memoryMiB).toBe(96);
+    expect(parse({ ...VALID, memoryMiB: RUNTIME_MEMORY_CEILING_MIB }).memoryMiB).toBe(4096);
+    expect(RUNTIME_MIN_MEMORY_MIB).toBe(96);
+  });
+
+  test("the operator's bounds apply to memoryMiB: below the minimum or above the maximum is out-of-range, inside is kept", () => {
+    const limits = { minMemoryMiB: 128, maxMemoryMiB: 512 };
+    const check = (memoryMiB: number) => {
+      const descriptor = { ...VALID, memoryMiB };
+      return parseRuntimeDescriptor(bytesOf(descriptor), manifestOf(descriptorFiles(descriptor)), limits).memoryMiB;
+    };
+    expect(check(128)).toBe(128);
+    expect(check(512)).toBe(512);
+    for (const outside of [96, 127, 513, 1024, 4096]) {
+      const descriptor = { ...VALID, memoryMiB: outside };
+      expect(reasonOf(() => parseRuntimeDescriptor(bytesOf(descriptor), manifestOf(descriptorFiles(descriptor)), limits))).toEqual({ field: "memoryMiB", reason: "out-of-range" });
+    }
+    // a descriptor without a declared value is unaffected by the limits, and the limits never loosen the structural bounds
+    expect("memoryMiB" in parseRuntimeDescriptor(bytesOf(VALID), manifestOf(descriptorFiles(VALID)), limits)).toBe(false);
+    const wide = { minMemoryMiB: 1, maxMemoryMiB: 1_000_000 };
+    for (const outside of [RUNTIME_MIN_MEMORY_MIB - 1, RUNTIME_MEMORY_CEILING_MIB + 1]) {
+      const descriptor = { ...VALID, memoryMiB: outside };
+      expect(reasonOf(() => parseRuntimeDescriptor(bytesOf(descriptor), manifestOf(descriptorFiles(descriptor)), wide)).reason).toBe("out-of-range");
+    }
+  });
+
   test("accepts the boundaries", () => {
     expect(parse({ ...VALID, port: 1024 }).port).toBe(1024);
     expect(parse({ ...VALID, port: 65535 }).port).toBe(65535);
@@ -153,7 +184,16 @@ describe("parseRuntimeDescriptor", () => {
     ["unknown top-level key", { ...VALID, extra: 1 }, "$", "unknown-key"],
     ["unknown health key", { ...VALID, health: { path: "/", extra: 1 } }, "health", "unknown-key"],
     ["unknown env key", { ...VALID, env: { required: [], extra: [] } }, "env", "unknown-key"],
-    ["a resources key", { ...VALID, memoryMiB: 256 }, "$", "unknown-key"],
+    ["a resources object", { ...VALID, resources: { memoryMiB: 256 } }, "$", "unknown-key"],
+    ["a CPU key", { ...VALID, cpuCount: 2 }, "$", "unknown-key"],
+    ["a disk key", { ...VALID, diskMiB: 2048 }, "$", "unknown-key"],
+    ["memory below the guest floor", { ...VALID, memoryMiB: RUNTIME_MIN_MEMORY_MIB - 1 }, "memoryMiB", "out-of-range"],
+    ["memory above the ceiling", { ...VALID, memoryMiB: RUNTIME_MEMORY_CEILING_MIB + 1 }, "memoryMiB", "out-of-range"],
+    ["memory zero", { ...VALID, memoryMiB: 0 }, "memoryMiB", "out-of-range"],
+    ["negative memory", { ...VALID, memoryMiB: -256 }, "memoryMiB", "out-of-range"],
+    ["fractional memory", { ...VALID, memoryMiB: 128.5 }, "memoryMiB", "invalid"],
+    ["string memory", { ...VALID, memoryMiB: "256" }, "memoryMiB", "invalid"],
+    ["null memory", { ...VALID, memoryMiB: null }, "memoryMiB", "invalid"],
     ["missing schema", { ...VALID, schema: undefined }, "schema", "missing"],
     ["wrong schema", { ...VALID, schema: 2 }, "schema", "unsupported"],
     ["string schema", { ...VALID, schema: "1" }, "schema", "unsupported"],
@@ -294,6 +334,25 @@ describe("guardRuntimeDescriptor (validation while the upload streams)", () => {
     const guard = guardRuntimeDescriptor(manifest, inputs(files, 3));
     expect(await drain(guard.files)).toEqual(manifest.entries.map((entry) => entry.path));
     expect(guard.descriptor()).toMatchObject({ kind: "astro-ssr", env: { required: ["A"] } });
+  });
+
+  test("the upload guard applies the operator's memory bounds while the stream runs, so nothing is committed", async () => {
+    const limits = { minMemoryMiB: 96, maxMemoryMiB: 512 };
+    const ok = descriptorFiles({ ...VALID, memoryMiB: 512 });
+    const okGuard = guardRuntimeDescriptor(manifestOf(ok), inputs(ok), limits);
+    await drain(okGuard.files);
+    expect(okGuard.descriptor()?.memoryMiB).toBe(512);
+    const files = descriptorFiles({ ...VALID, memoryMiB: 513 }, { "zzz-last.txt": "z" });
+    const delivered: string[] = [];
+    const guard = guardRuntimeDescriptor(manifestOf(files), inputs(files), limits);
+    const run = async () => {
+      for await (const file of guard.files) {
+        for await (const _ of file.chunks) void _;
+        delivered.push(file.path);
+      }
+    };
+    await expect(run()).rejects.toMatchObject({ name: "RuntimeDescriptorError", field: "memoryMiB", reason: "out-of-range" });
+    expect(delivered).not.toContain("zzz-last.txt");
   });
 
   test("an invalid descriptor throws before the stream ends", async () => {

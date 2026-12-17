@@ -43,7 +43,7 @@ import {
 } from "@manyforge/storage";
 import { checkFloors, type AdmissionRefusal, type HostProbe } from "./admission";
 import { Mutex, type Clock, type Lane } from "./clock";
-import type { HostingConfig } from "./config";
+import { instanceMemoryFor, type HostingConfig } from "./config";
 import type { HealthProbe } from "./health";
 import { LogRing, OutputBudget, PERSISTED_LOG_BYTES, PersistentLogs, Redactor, RetiredRings, compileRedaction, type CompiledRedaction, type LogLine } from "./logs";
 import type { ManagedEnv, ManagedEnvSource } from "./managed-env";
@@ -150,6 +150,8 @@ type Live = {
   readonly digest: string;
   readonly envRevision: number;
   readonly desc: ArtifactRuntimeRecord;
+  /** Guest memory of this instance's VM, MiB: the release's declared value or the operator's default, fixed for the instance. */
+  readonly memoryMiB: number;
   /** When the adapter halts the VM. A VM created fresh (crash loop, in-place replacement) gets a fresh one. */
   expiresAt: number;
   createdAt: number;
@@ -199,7 +201,7 @@ export function createSupervisor(deps: SupervisorDeps) {
    */
   const pendingDestroys = new Map<
     SandboxId,
-    { readonly sandboxId: SandboxId; readonly projectId: string; readonly instanceId: string; attempts: number; cancel: (() => void) | undefined; readonly onGone: Array<() => void>; inFlight?: Promise<boolean> | undefined }
+    { readonly sandboxId: SandboxId; readonly projectId: string; readonly instanceId: string; readonly memoryMiB: number; attempts: number; cancel: (() => void) | undefined; readonly onGone: Array<() => void>; inFlight?: Promise<boolean> | undefined }
   >();
   /** preview id hash -> latest instance id (live or not), for routing and status. */
   const previewInstances = new Map<string, string>();
@@ -243,17 +245,34 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   /** Running instances plus guests whose destruction is not confirmed yet: both occupy a slot. */
   const slotsInUse = () => lives.size + pendingDestroys.size;
-  const memoryInUse = () => slotsInUse() * config.instanceMemoryMiB;
+  /** Guest memory held by running instances and by guests whose destruction is not confirmed: each at its own size. */
+  const memoryInUse = () => {
+    let total = 0;
+    for (const live of lives.values()) total += live.memoryMiB;
+    for (const pending of pendingDestroys.values()) total += pending.memoryMiB;
+    return total;
+  };
+  /** The guest memory an instance of this release gets (declared, else the operator's default, clamped to the operator's bounds). */
+  const memoryOf = (desc: ArtifactRuntimeRecord): number => instanceMemoryFor(config, desc.memoryMiB);
 
   /**
-   * Pure bookkeeping plus the host floors; a refusal is the first thing that does not fit. `replacing` is an instance
-   * whose VM is about to be replaced by another: it does not count against the budget twice.
+   * All-or-nothing admission of ONE instance of `memoryMiB`, decided from bookkeeping and the host before anything (record, VM, disk)
+   * exists for it; a refusal is the first thing that does not fit, in this order: the instance count (only when the operator set a cap),
+   * the guest-memory total (running guests at their own sizes plus this one), then the host floors (`MemAvailable` after the VM, the
+   * cgroup's headroom, disk). `replacing` is an instance whose VM is about to be replaced by another: it does not count twice.
+   * `pausing` are previews assumed paused (an eviction plan): their slots, guest memory and host memory are given back.
    */
-  function admissionRefusal(replacing?: Live): AdmissionRefusal | undefined {
-    const others = slotsInUse() - (replacing !== undefined && lives.has(replacing.id) ? 1 : 0);
-    if (others >= config.maxInstances) return "instances";
-    if (others * config.instanceMemoryMiB + config.instanceMemoryMiB > config.maxMemoryMiB) return "memory";
-    return checkFloors(deps.host, config);
+  function admissionRefusal(memoryMiB: number, replacing?: Live, pausing: readonly Live[] = []): AdmissionRefusal | undefined {
+    const replaced = replacing !== undefined && lives.has(replacing.id) && !pausing.includes(replacing) ? [replacing] : [];
+    const gone = [...pausing, ...replaced];
+    const othersCount = slotsInUse() - gone.length;
+    const othersMemory = memoryInUse() - gone.reduce((sum, live) => sum + live.memoryMiB, 0);
+    if (config.maxInstances !== undefined && othersCount >= config.maxInstances) return "instances";
+    if (othersMemory + memoryMiB > config.maxMemoryMiB) return "memory";
+    // What the host gets back: a paused preview's guest and VMM; a replaced instance only while its VM still exists.
+    const freedByHost = [...pausing, ...replaced.filter((live) => live.sandboxId !== undefined)];
+    const freedMiB = freedByHost.reduce((sum, live) => sum + live.memoryMiB + config.vmmOverheadMiB, 0);
+    return checkFloors(deps.host, config, memoryMiB, freedMiB);
   }
 
   /**
@@ -271,52 +290,39 @@ export function createSupervisor(deps: SupervisorDeps) {
     return live.expiresAt > now;
   }
 
-  /** The preview that was routed to longest ago (any project); a production instance is never a candidate. */
-  function lruPreview(): Live | undefined {
-    let oldest: Live | undefined;
-    for (const live of lives.values()) {
-      if (live.kind !== "preview" || isClosed(live)) continue;
-      if (oldest === undefined || live.lastUsed < oldest.lastUsed) oldest = live;
-    }
-    return oldest;
+  /** The previews that are running, routed-to longest ago first; a production instance is never a candidate. */
+  function previewsLeastRecentlyUsedFirst(): Live[] {
+    return [...lives.values()].filter((live) => live.kind === "preview" && !isClosed(live)).sort((a, b) => a.lastUsed - b.lastUsed);
   }
 
   /**
-   * Makes room for one more instance. With `evict`, previews are paused least-recently-used first (a production
-   * rollout needs its candidate to run beside the old instance); without it a full runtime is a refusal.
+   * Makes room for one more instance of `memoryMiB`, all or nothing. Without `evict`, a runtime that cannot hold it is a refusal.
+   * With it (a production rollout needs its candidate to run beside the old instance), previews are paused least-recently-used
+   * first, but only after a plan shows that pausing some of them leaves room BY MEMORY (and the instance cap, when set): the plan
+   * takes the fewest previews, in that order, whose slots, guest memory and host memory make the instance fit. If even every preview
+   * would not be enough (a total that is too small, the disk floor which a paused VM does not free, a host short of memory), nothing
+   * is paused and the original refusal comes back: a preview is never lost for nothing and nothing is started.
    */
-  async function admit(evict: boolean): Promise<AdmissionRefusal | undefined> {
-    let evicted = 0;
-    for (;;) {
-      const refusal = admissionRefusal();
-      if (refusal === undefined) return undefined;
-      if (!evict) return refusal;
-      const victim = lruPreview();
-      if (victim === undefined) return refusal;
-      // Pausing a preview must be able to fix what was refused, or it is a preview lost for nothing.
-      const allowed = evictionsThatFix(refusal);
-      if (allowed === 0 || evicted >= allowed) return refusal;
+  async function admit(evict: boolean, memoryMiB: number): Promise<AdmissionRefusal | undefined> {
+    const refusal = admissionRefusal(memoryMiB);
+    if (refusal === undefined) return undefined;
+    if (!evict) return refusal;
+    const plan: Live[] = [];
+    let fixed = false;
+    for (const candidate of previewsLeastRecentlyUsedFirst()) {
+      plan.push(candidate);
+      if (admissionRefusal(memoryMiB, undefined, plan) === undefined) {
+        fixed = true;
+        break;
+      }
+    }
+    if (!fixed) return refusal;
+    for (const victim of plan) {
       await retire(victim, { status: "destroyed", event: "evicted", note: "paused to make room for a production rollout" });
-      evicted += 1;
+      // The real host decides: if the first pauses already made room, the rest keep running.
+      if (admissionRefusal(memoryMiB) === undefined) return undefined;
     }
-  }
-
-  /**
-   * How many previews may be paused to fix `refusal`: unlimited for the budget (an instance slot or guest memory is exactly
-   * what a preview holds); for a host floor, as many as it takes if the previews' VMs hold enough memory to satisfy it, and
-   * none if even all of them would not; never for the disk, which a paused VM does not free.
-   */
-  function evictionsThatFix(refusal: AdmissionRefusal): number {
-    if (refusal === "instances" || refusal === "memory") return Number.POSITIVE_INFINITY;
-    if (refusal === "disk_floor") return 0;
-    const previews = [...lives.values()].filter((live) => live.kind === "preview" && !isClosed(live)).length;
-    const perVm = config.instanceMemoryMiB + config.vmmOverheadMiB;
-    const shortfall =
-      refusal === "memory_floor"
-        ? config.minAvailableMemoryMiB - deps.host.memAvailableMiB()
-        : config.instanceMemoryMiB + config.vmmOverheadMiB - (deps.host.cgroupHeadroomMiB() ?? Number.POSITIVE_INFINITY);
-    const needed = Math.ceil(shortfall / perVm);
-    return needed <= previews ? Math.max(1, needed) : 0;
+    return admissionRefusal(memoryMiB);
   }
 
   // ---------------------------------------------------------------------------------------------- live instances
@@ -379,6 +385,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       digest: args.record.digest,
       envRevision: args.record.envRevision,
       desc: args.desc,
+      memoryMiB: instanceMemoryFor(config, args.desc.memoryMiB),
       expiresAt: args.record.expiresAt,
       createdAt: args.record.createdAt,
       // Managed variables come last: an agent-set value of the same name never wins (the API refuses it anyway).
@@ -463,7 +470,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       source: { kind: "image", reference: live.desc.imageRef },
       resources: {
         cpuCount: config.instanceCpuCount,
-        memoryMiB: config.instanceMemoryMiB,
+        memoryMiB: live.memoryMiB,
         diskMiB: config.instanceDiskMiB,
         maxLifetimeSeconds: remaining,
       },
@@ -496,7 +503,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   }
 
   function holdUntilDestroyed(live: Live, sandboxId: SandboxId, onGone: (() => void) | undefined): void {
-    const entry = { sandboxId, projectId: live.projectId, instanceId: live.id, attempts: 0, cancel: undefined as (() => void) | undefined, onGone: onGone === undefined ? [] : [onGone] };
+    const entry = { sandboxId, projectId: live.projectId, instanceId: live.id, memoryMiB: live.memoryMiB, attempts: 0, cancel: undefined as (() => void) | undefined, onGone: onGone === undefined ? [] : [onGone] };
     pendingDestroys.set(sandboxId, entry);
     emit({ event: "cleanup_pending", instanceId: live.id, projectId: live.projectId });
     scheduleDestroyRetry(entry);
@@ -694,7 +701,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         return;
       }
       // The fresh VM goes through the same admission as any other: the host floors may have dropped since.
-      const refusal = admissionRefusal(live);
+      const refusal = admissionRefusal(live.memoryMiB, live);
       if (refusal !== undefined) {
         system(live, `no room for a fresh VM (${refusal})`);
         await fail(live, "crashloop");
@@ -931,7 +938,8 @@ export function createSupervisor(deps: SupervisorDeps) {
     if (!aliasKnown(desc)) return { ok: false, reason: "unknown_runtime" };
     const { revision, missing } = envCheck(args.projectId, "preview", desc);
     if (missing.length > 0) return { ok: false, reason: "env_incomplete", missing };
-    const refusal = await admit(false); // a preview never evicts another
+    // A preview never evicts another. Checked synchronously (no await between the decision and the instance taking its slot below).
+    const refusal = admissionRefusal(memoryOf(desc));
     if (refusal !== undefined) return { ok: false, reason: "runtime_capacity", refusal };
     if (!isCurrentGeneration()) return { ok: false, reason: "unknown" };
     // Re-check: `admit` may have awaited, and a concurrent call may have started this preview meanwhile.
@@ -1100,7 +1108,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     }
     const old = liveProduction(projectId);
     if (desc !== undefined) {
-      const refusal = await admit(true);
+      const refusal = await admit(true, memoryOf(desc));
       if (refusal !== undefined) return { ok: false, reason: "runtime_capacity", refusal };
     }
 
@@ -1255,7 +1263,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     return rolloutExclusive(live.projectId, async () => {
       if (isClosed(live) || closed || live.state !== "ready" || routes.get(live.projectId)?.instanceId !== live.id) return false;
       // The floors are checked while the old VM still serves: a refusal leaves it running and is tried again soon.
-      const refusal = admissionRefusal(live);
+      const refusal = admissionRefusal(live.memoryMiB, live);
       if (refusal !== undefined) {
         system(live, `cannot replace the VM yet (${refusal})`);
         setTimer(live, 60_000, () => background(replaceInPlace(live)));
@@ -1444,7 +1452,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   }
 
   async function recreateProduction(projectId: string, digest: string, desc: ArtifactRuntimeRecord, envRevision: number): Promise<"ready" | "failed"> {
-    if ((await admit(false)) !== undefined) return "failed";
+    if (admissionRefusal(memoryOf(desc)) !== undefined) return "failed";
     const id = newId("rin");
     const record = deps.instances.create({ id, projectId, kind: "production", digest, envRevision, expiresAt: clock.now() + PRODUCTION_LIFETIME_MS });
     let values: Record<string, string> = {};
@@ -1621,7 +1629,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       }
       return {
         instances,
-        capacity: { used: slotsInUse(), max: config.maxInstances, memoryMiB: memoryInUse(), maxMemoryMiB: config.maxMemoryMiB },
+        capacity: { used: slotsInUse(), max: config.maxInstances ?? null, memoryMiB: memoryInUse(), maxMemoryMiB: config.maxMemoryMiB },
         unfinishedRollouts: unfinished,
         reconciled,
       };

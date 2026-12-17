@@ -37,8 +37,11 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_SECRETS_KEY` | **you set** with `MANYFORGE_MODE=artifact-hosting`; refused otherwise | no | Hex, at least 32 bytes. Master key of per-project environment values. **Mark it "Literal" in Coolify and back it up separately** (see [below](#manyforge_secrets_key-and-its-backup)). |
 | `MANYFORGE_RUNTIME_JAILER` | **you set** with `artifact-hosting`; refused otherwise | no | Exactly `off`. The jailer cannot start inside a container; this build supports nothing else, and the decision must be written down. |
 | `MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES` | **you set** with `artifact-hosting`; refused otherwise | no | 1 to 16 IPv4 literals, comma-separated: **this host's public addresses**. A container cannot see them, and a guest must never reach them. |
-| `MANYFORGE_RUNTIME_MAX_INSTANCES` | no | `2` | Instances (microVMs) at once, 1 to 16. |
-| `MANYFORGE_RUNTIME_MAX_MEMORY_MIB` | no | `512` | Guest memory in total (each instance is 256 MiB), 256 to 65536. |
+| `MANYFORGE_RUNTIME_MAX_INSTANCES` | no | unset: **no cap** | A cap on instances (microVMs) at once, any integer from 1 to 100000. Unset or empty means none: guest memory (the next row) is the only bound. |
+| `MANYFORGE_RUNTIME_MAX_MEMORY_MIB` | no | `512` | Guest memory in total: the sum of the running guests, each counted at its own size. 96 (the guest floor, or the configured minimum below) to 65536. |
+| `MANYFORGE_RUNTIME_INSTANCE_MEMORY_MIB` | no | `256` | Guest memory of an app that declares none in its [runtime descriptor](api.md#dynamic-hosting-rest). 96 to 4096, within the minimum and maximum below. |
+| `MANYFORGE_RUNTIME_INSTANCE_MIN_MEMORY_MIB` | no | `96` | The least an app may declare. 96 to 4096; **never below 96**, the guest floor (the guest kernel and agent plus about 40 MiB for the app). |
+| `MANYFORGE_RUNTIME_INSTANCE_MAX_MEMORY_MIB` | no | `512` | The most an app may declare. 96 to 4096, at least the default instance memory. A descriptor outside the minimum and the maximum is refused at upload (`422 runtime_descriptor_invalid`, `memoryMiB`, `out-of-range`). |
 | `MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB` | no | `600` | Host `MemAvailable` floor, checked at startup and before every VM. |
 | `MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB` | no | `3072` | Free-disk floor of the filesystem that holds the BoxLite home, same checks. |
 | `MANYFORGE_RUNTIME_MAX_REQUEST_BYTES` | no | `10485760` | Largest request body a dynamic app receives (`413` above it), 1024 to 268435456. |
@@ -143,8 +146,18 @@ What it adds to the static deployment: dynamic artifacts (Astro SSR, Elysia; [RE
 - A Linux host with usable KVM (`/dev/kvm`; nested virtualisation works, see [M0](validation/m0-ovh-nested-kvm.md)). The container gets `--device /dev/kvm` and the host's `kvm` group by number (`group_add: ["991"]`, from `stat -c %g /dev/kvm`; `KVM_GID` in the Compose file). No capabilities are added: `cap_drop: ALL`, `no-new-privileges`, `read_only`, no `--privileged`, no Docker socket, no `seccomp=unconfined`.
 - A **data volume that is not `noexec`**: BoxLite extracts about 64 MB of native assets (the VM monitor, the guest kernel, the guest agent) under `$XDG_DATA_HOME` and executes them there. The image sets `HOME=/data/home`, `XDG_DATA_HOME=/data/home/.local/share` and `TMPDIR=/data/tmp` and creates them (mode 0700) at startup; the BoxLite home is `/data/boxlite` and ManyForge's sandbox state `/data/sandbox-state`. A named volume works as is; a bind mount must be owned by uid 65532, mode 0700, and mounted without `noexec`.
 - `/tmp` as a small tmpfs (`16m`): BoxLite creates its socket directories at `/tmp/bl-<uid>`; without it the first VM fails with `Read-only file system`.
-- Memory: a VM is about 115 to 125 MiB resident when idle plus the guest's working set (a 256 MiB guest peaked at 300 MiB), plus the controller. The Compose file's `mem_limit` defaults to `1400m` (`CONTAINER_MEMORY_LIMIT`), sized for three 256 MiB instances (`MANYFORGE_RUNTIME_MAX_INSTANCES=3`, `MANYFORGE_RUNTIME_MAX_MEMORY_MIB=768`); use `1100m` with two. Keep 600 MiB of the **host's** memory free (the floor) and 3 GiB of disk on the data volume.
+- Memory: a VM is about 115 to 125 MiB resident when idle plus the guest's working set (a 256 MiB guest peaked at 300 MiB), plus the controller. Admission is all or nothing and happens before anything is created: a new instance's guest must fit `MANYFORGE_RUNTIME_MAX_MEMORY_MIB` beside the running guests, and its guest plus about 128 MiB for its VMM must leave the host's `MemAvailable` at or above the floor (600 MiB) after it starts and fit the container's cgroup headroom when it has a limit; otherwise the call is refused `503 runtime_capacity` and nothing is started. The container's `mem_limit` is **optional**: `CONTAINER_MEMORY_LIMIT` unset or empty means no limit (the Compose file renders `0`, which Docker treats as unlimited and drops); set it (for example `1400m`) to cap the container's cgroup. With no limit the cgroup counts as unbounded and only the total and the host floor protect the host. Keep 600 MiB of the **host's** memory free (the floor) and 3 GiB of disk on the data volume. See [Sizing the memory](#sizing-the-memory).
 - Nothing needs `libcap` or a shell: the jailer (the only thing that does) is off and the distroless `cc` runtime stage was kept. The compiled executable embeds the BoxLite addon (`linux-x64` only in this build).
+
+### Sizing the memory
+
+Memory decides how many instances run (there is no instance cap unless you set `MANYFORGE_RUNTIME_MAX_INSTANCES`). Each VM costs the host its guest memory plus the VMM and shim, about 128 MiB (measured: a 128 MiB guest idles at about 115 MiB resident, a 512 MiB one at about 120 MiB), so small guests are dominated by the overhead: a 96 MiB guest costs about 224 MiB of the host. With no container limit you must balance the total against the host's other services yourself:
+
+```
+host RAM  >=  other services  +  ManyForge's own process (about 330 MiB)  +  600 MiB floor  +  sum of the running guests  +  128 MiB x number of VMs
+```
+
+That gives `MANYFORGE_RUNTIME_MAX_MEMORY_MIB` (the sum of the guests) at most `budget / (1 + 128 / average guest MiB)`, where `budget` is the host's RAM minus the other services, the controller and the floor. For example, with 1,500 MiB of budget and typical 128 MiB guests the total is at most `1500 / 2 = 750`, about six VMs. The 330 MiB for the controller is an estimate (the earlier 1,100 MiB container budget for two 256 MiB guests); measure yours. The floor is a check at the moment a VM starts, not a reservation, so leave a margin for the other services' peaks.
 
 ### Settings
 

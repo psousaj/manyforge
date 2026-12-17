@@ -19,16 +19,21 @@ export {
 } from "./supervisor";
 export { Mutex, systemClock, type Clock } from "./clock";
 export {
-  DEFAULT_MAX_INSTANCES,
+  DEFAULT_INSTANCE_MAX_MEMORY_MIB,
   DEFAULT_MAX_MEMORY_MIB,
   HOSTING_ENV_NAMES,
   HostingConfigError,
   INSTANCE_CPU_COUNT,
   INSTANCE_DISK_MIB,
   INSTANCE_MEMORY_MIB,
+  MAX_INSTANCES_PARSE_LIMIT,
+  MAX_INSTANCE_MEMORY_MIB,
   MIN_AVAILABLE_MEMORY_MIB,
   MIN_FREE_DISK_BYTES,
+  MIN_INSTANCE_MEMORY_MIB,
+  VMM_OVERHEAD_MIB,
   hostingConfig,
+  instanceMemoryFor,
   readHostingConfig,
   type HostingConfig,
 } from "./config";

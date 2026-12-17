@@ -612,6 +612,15 @@ describe("runtime, logs and rollouts", () => {
     expect((await api(e.server, `/v1/projects/${id}/runtime`, other.token)).status).toBe(404);
   });
 
+  test("capacity: the guest memory in use is the sum of each instance's own size, and an unset instance cap is max: null", async () => {
+    const e = await start({ config: { maxInstances: undefined, maxMemoryMiB: 2048 } });
+    await liveRelease(e, "small", { ...DESCRIPTOR, memoryMiB: 128 });
+    await liveRelease(e, "default");
+    const admin = await api(e.server, "/v1/runtime", e.adminToken);
+    expect(admin.status).toBe(200);
+    expect(admin.json.capacity).toEqual({ instances: { used: 2, max: null }, memoryMiB: { used: 128 + 256, max: 2048 } });
+  });
+
   test("the project runtime view includes app database quota warning status", async () => {
     const e = await start({}, true);
     const { id, token } = await liveRelease(e);

@@ -93,7 +93,7 @@ describe("loadConfig", () => {
     const KEY = { MANYFORGE_SECRETS_KEY: "ab".repeat(32) };
     const hosting = { ...HOSTING_ENV, ...KEY };
 
-    test("defaults: 2 instances, 512 MiB, 600 MiB and 3072 MiB floors, 10 MiB bodies, state under the data root", () => {
+    test("defaults: no instance cap, 512 MiB of guests (256 each, an app may declare 96 to 512), 600 MiB and 3072 MiB floors, 10 MiB bodies, state under the data root", () => {
       const { runtime } = loadConfig(hosting);
       expect(runtime).toMatchObject({
         jailer: "off",
@@ -101,8 +101,17 @@ describe("loadConfig", () => {
         maxRequestBytes: 10 * 1024 * 1024,
         boxliteHome: "/var/lib/manyforge/boxlite",
         sandboxStateDir: "/var/lib/manyforge/sandbox-state",
-        hosting: { maxInstances: 2, maxMemoryMiB: 512, minAvailableMemoryMiB: 600, minFreeDiskBytes: 3072 * 1024 * 1024, logDir: "/var/lib/manyforge/runtime/logs" },
+        hosting: {
+          maxMemoryMiB: 512,
+          instanceMemoryMiB: 256,
+          instanceMinMemoryMiB: 96,
+          instanceMaxMemoryMiB: 512,
+          minAvailableMemoryMiB: 600,
+          minFreeDiskBytes: 3072 * 1024 * 1024,
+          logDir: "/var/lib/manyforge/runtime/logs",
+        },
       });
+      expect(runtime?.hosting.maxInstances).toBeUndefined();
     });
 
     test("every variable can be set; an empty one means unset", () => {
@@ -111,14 +120,18 @@ describe("loadConfig", () => {
         MANYFORGE_RUNTIME_EXCLUDE_ADDRESSES: "15.235.63.92, 51.1.2.3,15.235.63.92",
         MANYFORGE_RUNTIME_MAX_INSTANCES: "3",
         MANYFORGE_RUNTIME_MAX_MEMORY_MIB: "768",
+        MANYFORGE_RUNTIME_INSTANCE_MEMORY_MIB: "128",
+        MANYFORGE_RUNTIME_INSTANCE_MIN_MEMORY_MIB: "112",
+        MANYFORGE_RUNTIME_INSTANCE_MAX_MEMORY_MIB: "640",
         MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB: "800",
         MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB: "4096",
         MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "1048576",
       });
       expect(runtime?.excludeAddresses).toEqual(["15.235.63.92", "51.1.2.3"]);
       expect([runtime?.hosting.maxInstances, runtime?.hosting.maxMemoryMiB, runtime?.hosting.minAvailableMemoryMiB, runtime?.hosting.minFreeDiskBytes, runtime?.maxRequestBytes]).toEqual([3, 768, 800, 4096 * 1024 * 1024, 1048576]);
+      expect([runtime?.hosting.instanceMemoryMiB, runtime?.hosting.instanceMinMemoryMiB, runtime?.hosting.instanceMaxMemoryMiB]).toEqual([128, 112, 640]);
       const empty = loadConfig({ ...hosting, MANYFORGE_RUNTIME_MAX_INSTANCES: "", MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB: "", MANYFORGE_RUNTIME_MAX_REQUEST_BYTES: "" });
-      expect([empty.runtime?.hosting.maxInstances, empty.runtime?.maxRequestBytes]).toEqual([2, 10 * 1024 * 1024]);
+      expect([empty.runtime?.hosting.maxInstances, empty.runtime?.maxRequestBytes]).toEqual([undefined, 10 * 1024 * 1024]);
     });
 
     test("the jailer must be stated and must be off; the exclude addresses are required IPv4 literals", () => {
@@ -137,7 +150,10 @@ describe("loadConfig", () => {
       for (const [name, value] of [
         ["MANYFORGE_RUNTIME_MAX_INSTANCES", "0"],
         ["MANYFORGE_RUNTIME_MAX_INSTANCES", "many-secret-x"],
-        ["MANYFORGE_RUNTIME_MAX_MEMORY_MIB", "100"],
+        ["MANYFORGE_RUNTIME_MAX_MEMORY_MIB", "90"],
+        ["MANYFORGE_RUNTIME_INSTANCE_MEMORY_MIB", "90"],
+        ["MANYFORGE_RUNTIME_INSTANCE_MIN_MEMORY_MIB", "90"],
+        ["MANYFORGE_RUNTIME_INSTANCE_MAX_MEMORY_MIB", "5000"],
         ["MANYFORGE_RUNTIME_MIN_FREE_MEMORY_MIB", "10"],
         ["MANYFORGE_RUNTIME_MIN_FREE_DISK_MIB", "10"],
         ["MANYFORGE_RUNTIME_MAX_REQUEST_BYTES", "1"],

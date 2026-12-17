@@ -57,14 +57,18 @@ export type HostingRuntimeInput = {
   readonly log?: (line: string) => void;
 };
 
-/** The adapter's limits are the operator's budget; the instance size is fixed by the supervisor. */
+/**
+ * The adapter's limits are the operator's budget; each instance's size is decided by the supervisor (its release's declared memory
+ * within the operator's bounds). The adapter needs a finite sandbox count: the operator's cap when set, else the most instances the
+ * memory total could ever hold (every guest is at least the operator's minimum), so it never refuses what the supervisor admitted.
+ */
 export function adapterLimits(runtime: RuntimeConfig) {
   const { hosting } = runtime;
   return {
-    maxSandboxes: hosting.maxInstances,
+    maxSandboxes: hosting.maxInstances ?? Math.max(1, Math.floor(hosting.maxMemoryMiB / hosting.instanceMinMemoryMiB)),
     maxTotalMemoryMiB: hosting.maxMemoryMiB,
     maxCpuCount: hosting.instanceCpuCount,
-    maxMemoryMiB: hosting.instanceMemoryMiB,
+    maxMemoryMiB: hosting.instanceMaxMemoryMiB,
     maxDiskMiB: hosting.instanceDiskMiB,
     maxLifetimeSeconds: 7 * 24 * 3600,
     maxExecOutputBytes: 1024 * 1024,
@@ -216,6 +220,7 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       rollouts,
       projectRuntime,
       host,
+      descriptorLimits: { minMemoryMiB: runtime.hosting.instanceMinMemoryMiB, maxMemoryMiB: runtime.hosting.instanceMaxMemoryMiB },
       maxRequestBytes: runtime.maxRequestBytes,
     },
     reconcile(managedCredentialsReady) {

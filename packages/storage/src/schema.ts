@@ -195,6 +195,8 @@ export const artifactRuntimes = sqliteTable(
     envRequired: text("env_required").notNull(),
     envOptional: text("env_optional").notNull(),
     createdAt: integer("created_at").notNull(),
+    /** Declared guest memory in MiB (migration 0026); null when the descriptor declared none. */
+    memoryMiB: integer("memory_mib"),
   },
   (t) => [primaryKey({ columns: [t.projectId, t.digest] })],
 );
