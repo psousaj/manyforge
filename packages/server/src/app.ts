@@ -584,6 +584,7 @@ export function createManagementApp(deps: ManagementDeps) {
           : deps.hosting.supervisor.withCredentialMaintenance(projectId, scope, ensure, () => {
               const current = admin.store.get(projectId, scope);
               return current !== undefined && current.deletedAt === null &&
+                !current.quotaSuspended && current.state !== "suspended" &&
                 !(current.state === "ready" && !current.quotaSuspended);
             });
       };

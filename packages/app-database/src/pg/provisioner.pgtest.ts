@@ -499,6 +499,58 @@ describe("quota enforcement", () => {
     expect(await withClient(tenantUrl(p, id, "production"), (c) => c.query("SELECT 1"))).toBeDefined();
   });
 
+  test("failed quota probe remains suspended across a lost restoration connection and is re-closed by the watcher", async () => {
+    const id = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    const names = deriveAppDatabaseNames(id, "production");
+    store.setQuota(id, "production", 1024 * 1024);
+    let failedRestorationConnections = 0;
+    let watcher!: AppDatabaseQuotaWatcher;
+    watcher = new AppDatabaseQuotaWatcher({
+      store,
+      pool: p.adminPool,
+      withScopeLock: (projectId, scope, work) => {
+        if (failedRestorationConnections > 0) {
+          failedRestorationConnections -= 1;
+          throw new Error("restoration connection unavailable");
+        }
+        return p.withScopeLock(projectId, scope, work);
+      },
+      onResumeProvisioning: async () => {
+        // Model the dangerous partial resume: PostgreSQL accepted LOGIN, but the tenant probe failed.
+        await asAdmin((client) => client.query(`ALTER ROLE ${quoteAppIdentifier(names.role)} LOGIN`));
+        failedRestorationConnections = 2;
+        return false;
+      },
+    });
+    quotaWatchers.push(watcher);
+    await watcher.checkOnce();
+    expect(store.get(id, "production")).toMatchObject({
+      state: "suspended",
+      quotaSuspended: true,
+      suspendedState: "ready",
+    });
+    const measured = store.get(id, "production")?.sizeBytes;
+    if (measured === null || measured === undefined) throw new Error("quota size was not measured");
+
+    await watcher.setQuota(id, "production", measured + 1024 * 1024).catch(() => undefined);
+
+    expect(store.get(id, "production")).toMatchObject({
+      state: "suspended",
+      quotaSuspended: true,
+      suspendedState: "provisioning",
+    });
+    expect(
+      await asSuperuser((client) => client.query("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = $1", [names.role])),
+    ).toMatchObject({ rows: [{ rolcanlogin: true }] });
+    await watcher.checkOnce();
+    expect(store.get(id, "production")).toMatchObject({ state: "suspended", quotaSuspended: true });
+    expect(
+      await asSuperuser((client) => client.query("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = $1", [names.role])),
+    ).toMatchObject({ rows: [{ rolcanlogin: false }] });
+  });
+
 });
 
 describe("refusing dirty pre-existing state (nothing is ever dropped)", () => {

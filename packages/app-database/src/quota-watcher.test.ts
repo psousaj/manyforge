@@ -18,7 +18,14 @@ const row = (quotaBytes = DEFAULT_DATABASE_QUOTA_BYTES, sizeBytes: number | null
   deletedAt: null,
 });
 
-function fixture(initial = row(), failMeasure = false, onResumeProvisioning?: (projectId: string, scope: "production" | "preview") => Promise<boolean>) {
+function fixture(
+  initial = row(),
+  failMeasure = false,
+  onResumeProvisioning?: (projectId: string, scope: "production" | "preview") => Promise<boolean>,
+  options: {
+    readonly scopeLockUnavailable?: () => boolean;
+  } = {},
+) {
   let current = initial;
   const events: string[] = [];
   const store = {
@@ -49,7 +56,7 @@ function fixture(initial = row(), failMeasure = false, onResumeProvisioning?: (p
     },
     markReady: () => {
       if (current.state !== "provisioning") return false;
-      current = { ...current, state: "ready" as const };
+      current = { ...current, state: "ready" as const, suspendedState: undefined };
       events.push("ready");
       return true;
     },
@@ -87,6 +94,10 @@ function fixture(initial = row(), failMeasure = false, onResumeProvisioning?: (p
     watcher: new AppDatabaseQuotaWatcher({
       store: store as unknown as Pick<ProjectAppDatabaseStore, "listAll" | "get" | "recordSize" | "suspend" | "resume" | "beginResume" | "setQuota" | "totals">,
       pool: pool as unknown as Pick<Pool, "query">,
+      withScopeLock: async (_projectId, _scope, work) => {
+        if (options.scopeLockUnavailable?.()) throw new Error("restoration connection unavailable");
+        return work(pool as never);
+      },
       ...(onResumeProvisioning === undefined ? {} : { onResumeProvisioning }),
     }),
     store,
@@ -425,5 +436,157 @@ describe("app database quota watcher", () => {
     ]);
     expect(result).toMatchObject({ resumeAttempted: true, resumeSucceeded: true, row: { state: "ready" } });
     await watcher.close();
+  });
+
+  test("another scope's quota reduction and periodic enforcement proceed while resume waits for guest destruction", async () => {
+    const projectA = projectId;
+    const projectB = "prj_00000000-0000-4000-8000-000000000002";
+    const a = {
+      ...row(1024 * 1024, 2 * 1024 * 1024, "suspended"),
+      projectId: projectA,
+      suspendedState: "ready" as const,
+    };
+    const b = {
+      ...row(3 * 1024 * 1024, 2 * 1024 * 1024, "ready"),
+      projectId: projectB,
+      scope: "preview" as const,
+      dbName: "mfp_00000000000040008000000000000002_pv",
+      roleName: "mfp_00000000000040008000000000000002_pv",
+    };
+    const rows = new Map<string, typeof a | typeof b>([[`${projectA}/production`, a], [`${projectB}/preview`, b]]);
+    const events: string[] = [];
+    const logins = new Map([[a.roleName, false], [b.roleName, true]]);
+    let destroyEntered!: () => void;
+    let releaseDestroy!: () => void;
+    const entered = new Promise<void>((resolve) => (destroyEntered = resolve));
+    const destroyGate = new Promise<void>((resolve) => (releaseDestroy = resolve));
+    const store = {
+      listAll: () => [...rows.values()],
+      get: (id: string, scope: string) => rows.get(`${id}/${scope}`),
+      recordSize: (id: string, scope: string, sizeBytes: number) => {
+        const key = `${id}/${scope}`;
+        const current = rows.get(key);
+        if (current !== undefined) rows.set(key, { ...current, sizeBytes });
+        return true;
+      },
+      suspend: (id: string, scope: string) => {
+        const key = `${id}/${scope}`;
+        const current = rows.get(key);
+        if (current === undefined || current.quotaSuspended) return false;
+        rows.set(key, { ...current, state: "suspended", quotaSuspended: true });
+        return true;
+      },
+      beginResume: (id: string, scope: string) => {
+        const key = `${id}/${scope}`;
+        const current = rows.get(key);
+        if (current?.state !== "suspended") return false;
+        rows.set(key, { ...current, state: "provisioning", quotaSuspended: false });
+        return true;
+      },
+      setQuota: (id: string, scope: string, quotaBytes: number) => {
+        const key = `${id}/${scope}`;
+        const current = rows.get(key);
+        if (current === undefined) return undefined;
+        const updated = { ...current, quotaBytes };
+        rows.set(key, updated);
+        return updated;
+      },
+      totals: () => ({ count: rows.size, quotaBytes: [...rows.values()].reduce((sum, item) => sum + item.quotaBytes, 0), sizeBytes: 0 }),
+    };
+    const client = {
+      query: async (sql: string, values?: unknown[]) => {
+        const role = String(values?.[0] ?? b.roleName);
+        if (sql.includes("shobj_description")) {
+          const found = [...rows.values()].find((item) => item.roleName === role);
+          return { rows: found === undefined ? [] : [{
+            marker: `manyforge-appdb:v1:${found.projectId}:${found.scope}:${found.roleName}`,
+            owner: found.roleName,
+          }] };
+        }
+        if (sql.includes("pg_database_size")) {
+          const found = [...rows.values()].find((item) => item.dbName === String(values?.[0]));
+          return { rows: [{ size_bytes: String(found?.sizeBytes ?? 0) }] };
+        }
+        if (sql.includes("ALTER ROLE") && sql.includes("NOLOGIN")) {
+          logins.set(role, false);
+          events.push(`nologin:${role}`);
+        } else if (sql.includes("ALTER ROLE") && sql.includes("LOGIN")) {
+          logins.set(role, true);
+        }
+        if (sql.includes("pg_terminate_backend")) events.push(`terminate:${String(values?.[0])}`);
+        if (sql.includes("rolcanlogin")) return { rows: [{ rolcanlogin: logins.get(role) ?? false }] };
+        if (sql.includes("count(*)::text")) return { rows: [{ count: "0" }] };
+        return { rows: [] };
+      },
+    };
+    const watcher = new AppDatabaseQuotaWatcher({
+      store: store as never,
+      pool: { query: async () => { throw new Error("queries require the scope lock"); } } as never,
+      withScopeLock: async (_id, _scope, work) => work(client as never),
+      withCredentialMaintenance: async (id, _scope, operation) => {
+        if (id === projectA) {
+          destroyEntered();
+          await destroyGate;
+        }
+        return operation();
+      },
+      onResumeProvisioning: async (id, scope) => {
+        const key = `${id}/${scope}`;
+        const current = rows.get(key);
+        if (current !== undefined) rows.set(key, { ...current, state: "ready", quotaSuspended: false });
+        return true;
+      },
+    });
+    let reductionFinished = false;
+    let reductionError: unknown;
+    const resume = watcher.setQuota(projectA, "production", 3 * 1024 * 1024);
+    await entered;
+    const reduction = watcher.setQuota(projectB, "preview", 1024 * 1024).then((result) => {
+      reductionFinished = true;
+      return result;
+    }, (error: unknown) => {
+      reductionFinished = true;
+      reductionError = error;
+      throw error;
+    });
+    try {
+      await Promise.race([reduction.then(() => undefined, () => undefined), new Promise((resolve) => setTimeout(resolve, 25))]);
+      expect(reductionFinished).toBe(true);
+      expect(reductionError).toBeUndefined();
+      await watcher.checkOnce();
+      expect(events).toContain(`nologin:${b.roleName}`);
+      expect(events).toContain(`terminate:${b.roleName}`);
+    } finally {
+      releaseDestroy();
+      await Promise.allSettled([resume, reduction]);
+      await watcher.close();
+    }
+  });
+
+  test("a failed resume stays suspended in SQLite when the restoration connection is unavailable", async () => {
+    const initial = { ...row(DEFAULT_DATABASE_QUOTA_BYTES, 4, "suspended"), suspendedState: "ready" as const };
+    let failScopeLock = false;
+    let f!: ReturnType<typeof fixture>;
+    f = fixture(
+      initial,
+      false,
+      async () => {
+        f.store.markFailed();
+        failScopeLock = true;
+        return false;
+      },
+      { scopeLockUnavailable: () => failScopeLock },
+    );
+
+    await expect(f.watcher.setQuota(projectId, "production", DEFAULT_DATABASE_QUOTA_BYTES * 2))
+      .rejects.toThrow("restoration connection unavailable");
+    expect(f.store.get()).toMatchObject({ state: "suspended", quotaSuspended: true, suspendedState: "ready" });
+
+    failScopeLock = false;
+    await f.watcher.checkOnce();
+    expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
+    expect(f.statements.some((statement) => statement.includes("pg_terminate_backend"))).toBe(true);
+    expect(f.store.get()).toMatchObject({ state: "suspended", quotaSuspended: true });
+    await f.watcher.close();
   });
 });

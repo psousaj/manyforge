@@ -90,9 +90,19 @@ describe("quota suspension intent", () => {
     store.onChange((projectId, scope) => writes.push(`${projectId}/${scope}`));
 
     expect(store.beginResume(id, "production")).toBe(true);
-    expect(store.get(id, "production")).toMatchObject({ state: "provisioning", quotaSuspended: false });
+    expect(store.get(id, "production")).toMatchObject({
+      state: "provisioning",
+      quotaSuspended: false,
+      suspendedState: "ready",
+    });
     expect(writes).toEqual([]);
     expect(store.markReady(id, "production")).toBe(true);
+    expect(store.get(id, "production")).toMatchObject({
+      state: "ready",
+      quotaSuspended: false,
+      suspendedState: null,
+      suspendedFailureReason: null,
+    });
     expect(writes).toEqual([`${id}/production`]);
   });
 

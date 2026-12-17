@@ -398,6 +398,33 @@ describe("provisioning", () => {
     expect(calls).toBe(1);
   });
 
+  test("ensure refuses a known suspended database before guest maintenance drains its scope", async () => {
+    const env = await make({ hosting: {} });
+    const project = await provisioned(env);
+    env.appDatabase!.store.suspend(project.id, "production");
+    const supervisor = env.hosting!.supervisor;
+    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
+    let calls = 0;
+    const maintenanceChecks: boolean[] = [];
+    supervisor.withCredentialMaintenance = async (projectId, scope, operation, shouldMaintain) => {
+      calls += 1;
+      return maintenance(projectId, scope, operation, shouldMaintain === undefined
+        ? undefined
+        : async () => {
+            const required = await shouldMaintain();
+            maintenanceChecks.push(required);
+            return required;
+          });
+    };
+
+    const reply = await db(env, project.id, project.token, "POST");
+
+    expect(reply.status).toBe(409);
+    expect(calls).toBe(2);
+    expect(maintenanceChecks).toEqual([false, false]);
+    expect(env.appDatabase!.store.get(project.id, "production")).toMatchObject({ state: "suspended", quotaSuspended: true });
+  });
+
   test("a failed quota repair is reported, and a successful retry adopts the same durable credential version", async () => {
     let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
     let repairAttempts = 0;

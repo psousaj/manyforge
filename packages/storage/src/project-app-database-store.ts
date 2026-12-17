@@ -226,7 +226,12 @@ export class ProjectAppDatabaseStore {
 
   /** `provisioning` -> `ready`. False when the row is anything else (a `suspended` row is resumed, never provisioned). */
   markReady(projectId: string, scope: AppDatabaseScope): boolean {
-    return this.#transition(projectId, scope, ["provisioning"], { state: "ready", failureReason: null });
+    return this.#transition(projectId, scope, ["provisioning"], {
+      state: "ready",
+      failureReason: null,
+      suspendedState: null,
+      suspendedFailureReason: null,
+    });
   }
 
   /** Starts quota resumption in a non-ready state without notifying managed-environment readers. */
@@ -236,8 +241,7 @@ export class ProjectAppDatabaseStore {
       .set({
         state: "provisioning",
         failureReason: null,
-        suspendedState: null,
-        suspendedFailureReason: null,
+        // Keep the previous suspension lifecycle as a durable "must re-suspend unless verified ready" marker.
         quotaSuspended: false,
         updatedAt: this.#stamp(),
       })
