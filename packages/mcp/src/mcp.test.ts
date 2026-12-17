@@ -19,6 +19,7 @@ const TOOL_NAMES = [
   "create_preview",
   "create_project",
   "delete_preview",
+  "delete_project",
   "deploy_preview",
   "get_auth_config",
   "get_database",
@@ -103,7 +104,7 @@ describe("tool catalogue", () => {
       expect(tool.description?.length).toBeGreaterThan(40);
     }
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
-    for (const name of ["rollback", "delete_preview"]) {
+    for (const name of ["rollback", "delete_preview", "delete_project"]) {
       expect(byName[name]?.description).toContain("DESTRUCTIVE");
       expect(byName[name]?.annotations?.destructiveHint).toBe(true);
     }

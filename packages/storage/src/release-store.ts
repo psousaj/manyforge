@@ -272,7 +272,7 @@ export class ReleaseStore {
     direct: boolean,
   ): ReleaseChangeResult {
         let source: ReleaseSource = "preview";
-        const project = tx.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get();
+        const project = tx.select({ id: projects.id }).from(projects).where(and(eq(projects.id, projectId), isNull(projects.deletingAt))).get();
         if (!project) return { ok: false, error: { code: "project_not_found", projectId } };
 
         const pointer = tx
@@ -343,23 +343,29 @@ export class ReleaseStore {
         return { ok: true, changed: true, release: { projectId, digest, seq, at } };
   }
 
-  /** Projects that have a live release (a production pointer), in id order. */
+  /** Projects that have a live release (a production pointer), in id order. A project being deleted has none: its pointer stays as history only. */
   projectsWithRelease(): string[] {
     return this.#db
       .select({ projectId: productionPointers.projectId })
       .from(productionPointers)
+      .where(this.#projectIsLive(productionPointers.projectId))
       .orderBy(productionPointers.projectId)
       .all()
       .map((row) => row.projectId);
   }
 
-  /** The live release, or undefined when the project has none. Read fresh on every call. */
+  /** The pointer of a project that is being deleted (or is deleted) is not a release: nothing may serve it. */
+  #projectIsLive(column: typeof productionPointers.projectId) {
+    return sql`NOT EXISTS (SELECT 1 FROM projects WHERE projects.id = ${column} AND projects.deleting_at IS NOT NULL)`;
+  }
+
+  /** The live release, or undefined when the project has none or is being deleted. Read fresh on every call. */
   current(projectId: string): CurrentRelease | undefined {
     assertProjectId(projectId);
     const row = this.#db
       .select()
       .from(productionPointers)
-      .where(eq(productionPointers.projectId, projectId))
+      .where(and(eq(productionPointers.projectId, projectId), this.#projectIsLive(productionPointers.projectId)))
       .get();
     return row ? { projectId, digest: row.digest, seq: row.historySeq, at: row.updatedAt } : undefined;
   }

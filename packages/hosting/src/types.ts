@@ -129,7 +129,14 @@ export type RolloutFailure =
     };
 
 export type RolloutOutcome =
-  | { readonly ok: true; readonly changed: boolean; readonly release: CurrentRelease | undefined; readonly rolloutId: string | undefined }
+  | {
+      readonly ok: true;
+      readonly changed: boolean;
+      readonly release: CurrentRelease | undefined;
+      readonly rolloutId: string | undefined;
+      /** The release is committed and routed, but the previous instance's VM could not be destroyed yet; it is retried in the background and holds its capacity slot until it is gone. */
+      readonly cleanupPending?: true;
+    }
   | RolloutFailure;
 
 export type InstanceStatusView = {

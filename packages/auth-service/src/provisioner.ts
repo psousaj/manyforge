@@ -59,6 +59,15 @@ export type ProvisionResult =
   | { readonly ok: true; readonly projectId: string; readonly schemaVersion: number; readonly alreadyReady: boolean }
   | { readonly ok: false; readonly error: ProvisionError };
 
+export type DestroyResult =
+  | {
+      readonly ok: true;
+      readonly projectId: string;
+      /** False when the project never had auth (no configuration row, so nothing exists in PostgreSQL). */
+      readonly existed: boolean;
+    }
+  | { readonly ok: false; readonly error: ProvisionError };
+
 export type ReconcileReport = {
   readonly attempted: number;
   readonly ready: readonly string[];
@@ -186,6 +195,115 @@ export class AuthProvisioner {
    */
   ensureProvisioned(projectId: string): Promise<ProvisionResult> {
     return this.#shared(projectId, () => this.#ensure(projectId));
+  }
+
+  /**
+   * Removes the project's PostgreSQL side of Auth for a project deletion: the database `mfa_<h>` (with its `auth` schema and every user,
+   * session and account in it) and the roles `mfa_<h>_rt` and `mfa_<h>_own`. **Irreversible.** It is the only thing in this class
+   * that drops anything. Order and crash behaviour: the configuration is disabled first (under the same advisory lock a provisioning run
+   * holds, so a run in flight cannot recreate what is dropped: it re-reads `enabled` after taking the lock), new logins are closed, the
+   * database is dropped with `FORCE` (which ends sessions still in it) and then the roles. Every step tolerates what an earlier,
+   * interrupted call already did, so repeating it finishes the job. It refuses (nothing dropped) a database that the project's owner role
+   * does not own, and a role that is more privileged than a ManyForge-created one. A project that never enabled auth has no row and is a
+   * no-op. The configuration row itself is removed by the caller (`ProjectAuthStore.deleteForProject`), after this succeeds.
+   */
+  async destroy(projectId: string): Promise<DestroyResult> {
+    let names: ProjectNames;
+    try {
+      names = deriveProjectNames(projectId);
+    } catch (error) {
+      if (error instanceof InvalidProjectIdError) return { ok: false, error: { code: "invalid_project_id" } };
+      throw error;
+    }
+    const row = this.#store.get(projectId);
+    if (row === undefined) return { ok: true, projectId, existed: false };
+    if (row.dbName !== names.database || row.ownerRole !== names.ownerRole || row.runtimeRole !== names.runtimeRole) {
+      return { ok: false, error: { code: "provisioning_failed", reason: "database_failed" } };
+    }
+    // Disabling is not enough to stop a run that already passed its own `enabled` read: the lock below does that.
+    this.#store.setEnabled(projectId, false);
+    const unsafe = await this.preflight();
+    if (unsafe !== undefined) return { ok: false, error: unsafe };
+
+    let session: AdminSession | undefined;
+    const lockKey = `manyforge-auth:${projectId}`;
+    let locked = false;
+    try {
+      try {
+        session = { client: await acquireTrusted(this.#pool, true), broken: false };
+      } catch {
+        return { ok: false, error: { code: "provisioning_failed", reason: "postgres_unreachable" } };
+      }
+      locked = await this.#acquireLock(session, lockKey);
+      this.#store.setEnabled(projectId, false);
+      await this.#dropObjects(session, names);
+      return { ok: true, projectId, existed: true };
+    } catch (error) {
+      const stage = error instanceof StageError ? error : new StageError("database_failed", errorCode(error));
+      if (stage.reason !== "lock_timeout") {
+        this.#onFailure?.({ projectId, reason: stage.reason, ...(stage.sqlState !== undefined ? { code: stage.sqlState } : {}) });
+      }
+      return { ok: false, error: { code: "provisioning_failed", reason: stage.reason === "lock_timeout" ? "database_failed" : stage.reason } };
+    } finally {
+      if (session !== undefined) {
+        if (locked) {
+          try {
+            await session.client.query(
+              "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1::pg_catalog.text, 0::pg_catalog.int8))",
+              [lockKey],
+            );
+          } catch {
+            session.broken = true;
+          }
+        }
+        session.client.release(session.broken ? true : undefined);
+      }
+    }
+  }
+
+  async #dropObjects(session: AdminSession, names: ProjectNames): Promise<void> {
+    const admin = session.client;
+    const db = quoteIdentifier(names.database);
+    const own = quoteIdentifier(names.ownerRole);
+    const rt = quoteIdentifier(names.runtimeRole);
+    const stage = async <T>(work: () => Promise<T>): Promise<T> => {
+      try {
+        return await work();
+      } catch (error) {
+        throw error instanceof StageError ? error : new StageError("database_failed", errorCode(error));
+      }
+    };
+    const { rows: roles } = await stage(() =>
+      admin.query<{ rolname: string; unsafe: boolean }>(
+        `SELECT rolname::pg_catalog.text AS rolname,
+                (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls) AS unsafe
+           FROM pg_catalog.pg_roles WHERE rolname IN ($1, $2)`,
+        [names.ownerRole, names.runtimeRole],
+      ),
+    );
+    const { rows: databases } = await stage(() =>
+      admin.query<{ owner: string }>(
+        "SELECT pg_catalog.pg_get_userbyid(datdba)::pg_catalog.text AS owner FROM pg_catalog.pg_database WHERE datname = $1",
+        [names.database],
+      ),
+    );
+    const hasOwner = roles.some((role) => role.rolname === names.ownerRole);
+    const hasRuntime = roles.some((role) => role.rolname === names.runtimeRole);
+    if (roles.some((role) => role.unsafe)) throw new StageError("preexisting_state_unsafe");
+    if (databases.length > 0 && (!hasOwner || databases[0]?.owner !== names.ownerRole)) throw new StageError("preexisting_state_unsafe");
+
+    if (hasRuntime) await stage(() => admin.query(`ALTER ROLE ${rt} NOLOGIN`));
+    if (databases.length > 0) {
+      try {
+        // Dropping a database takes the owner's privileges; the grant exists for this statement only.
+        await stage(() => admin.query(`GRANT ${own} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE`));
+        await stage(() => admin.query(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`));
+      } finally {
+        if (hasOwner) await admin.query(`REVOKE ${own} FROM CURRENT_USER`).catch(() => {});
+      }
+    }
+    if (hasRuntime) await stage(() => admin.query(`DROP ROLE IF EXISTS ${rt}`));
+    if (hasOwner) await stage(() => admin.query(`DROP ROLE IF EXISTS ${own}`));
   }
 
   #shared(projectId: string, work: () => Promise<ProvisionResult>): Promise<ProvisionResult> {

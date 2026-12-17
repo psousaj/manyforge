@@ -176,7 +176,7 @@ describe("surfaces", () => {
   test("local exposes the local-path tools and the project token option", async () => {
     const { names, agent } = await connect("local");
     expect(names).toEqual([
-      "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "deploy_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_logs", "get_releases",
+      "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "delete_project", "deploy_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_logs", "get_releases",
       "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback", "set_auth_enabled",
       "set_auth_provider", "update_env", "upload_artifact", "verify_domain",
     ]);
@@ -221,5 +221,54 @@ describe("surfaces", () => {
     expect(names).toContain("start_upload");
     expect((await use("get_guide", {})).structuredContent).toEqual({ guide: "GUIDE TEXT" });
     expect((await use("start_upload", {})).structuredContent).toEqual({ ok: true });
+  });
+});
+
+describe("delete_project", () => {
+  test("is offered on the local surface only, says DESTRUCTIVE and flags it, and requires the confirmation", async () => {
+    const local = await connect("local");
+    const tool = (await local.agent.listTools()).tools.find((t) => t.name === "delete_project")!;
+    expect(tool.description).toMatch(/^DESTRUCTIVE/);
+    expect(tool.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    const schema = tool.inputSchema as { required?: string[]; additionalProperties?: boolean };
+    expect(schema.required).toEqual(expect.arrayContaining(["project_id", "confirm"]));
+    expect(schema.additionalProperties).toBe(false);
+    // the remote surface never offers it: its credentials cannot reach operator routes
+    const remote = await connect("remote");
+    expect(remote.names).not.toContain("delete_project");
+  });
+
+  test("deletes with the matching confirmation; a different one is refused and the project stays; a repeat is project_not_found", async () => {
+    const { client, use } = await connect("local");
+    const project = await client.createProject();
+    const other = await client.createProject();
+
+    const refused = await use("delete_project", { project_id: project.id, confirm: other.id });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]?.text).toContain("confirmation_required");
+    const missing = await use("delete_project", { project_id: project.id });
+    expect(missing.isError).toBe(true);
+    expect((await use("get_releases", { project_id: project.id })).isError).toBeUndefined();
+
+    const done = await use("delete_project", { project_id: project.id, confirm: project.id });
+    expect(done.isError).toBeUndefined();
+    expect(done.structuredContent).toEqual({ projectId: project.id, deleted: true });
+    const again = await use("delete_project", { project_id: project.id, confirm: project.id });
+    expect(again.isError).toBe(true);
+    expect(again.content[0]?.text).toContain("project_not_found");
+    expect((await use("get_releases", { project_id: other.id })).isError).toBeUndefined();
+  });
+});
+
+describe("cleanupPending and idempotent publish in the tool contract", () => {
+  test.each(["local", "remote"] as const)("publish, rollback and update_env declare cleanupPending in their output; publish says the live digest is a no-op (%s)", async (surface) => {
+    const { agent } = await connect(surface);
+    const tools = (await agent.listTools()).tools;
+    const schemaOf = (name: string) => tools.find((t) => t.name === name)!.outputSchema as { properties: Record<string, any> };
+    for (const name of ["publish", "rollback"]) expect(schemaOf(name).properties.cleanupPending).toMatchObject({ const: true });
+    expect(JSON.stringify(schemaOf("update_env").properties.rollout)).toContain("cleanupPending");
+    const publish = tools.find((t) => t.name === "publish")!;
+    expect(publish.description).toMatch(/already live succeeds at once with changed: false and rolloutId null/);
+    expect(publish.description).toMatch(/cleanupPending: true/);
   });
 });

@@ -49,6 +49,10 @@ export class FakeWorld {
   /** When set, `create` rejects with this code. */
   failCreate: "capacity_exhausted" | "unavailable_runtime" | undefined;
   failDeliver = false;
+  /** When true, `destroy` rejects and the VM stays (a runtime that cannot confirm the destruction). */
+  failDestroy = false;
+  /** Called at the start of `destroy`, before `failDestroy` is looked at; lets a test flip it at an exact moment. */
+  beforeDestroy: ((id: SandboxId) => Promise<void> | void) | undefined;
   /** Called after `serve` succeeded, with the new process (lets a test make it healthy or sick). */
   onServed: ((id: SandboxId) => void) | undefined;
   /**
@@ -100,6 +104,8 @@ export class FakeWorld {
       return this.#info(id);
     },
     destroy: async (id) => {
+      await this.beforeDestroy?.(id);
+      if (this.failDestroy) throw new Error("destroy rejected");
       const sandbox = this.sandboxes.get(id);
       if (sandbox === undefined) return;
       if (sandbox.served?.alive === true) this.#die(sandbox, 137);

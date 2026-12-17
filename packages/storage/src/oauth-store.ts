@@ -443,7 +443,7 @@ export class OAuthStore {
         if (client.revokedAt !== null) return { ok: false, error: "client_revoked" };
         if (client.approvedAt === null) return { ok: false, error: "client_not_approved" };
         if (scope.kind === "project") {
-          const project = tx.select({ id: projects.id }).from(projects).where(eq(projects.id, scope.projectId)).get();
+          const project = tx.select({ id: projects.id }).from(projects).where(and(eq(projects.id, scope.projectId), isNull(projects.deletingAt))).get();
           if (project === undefined) return { ok: false, error: "project_not_found" };
         }
         const grantId = randomId("mfg_");
@@ -696,6 +696,24 @@ export class OAuthStore {
       (tx) => {
         const grant = tx.select({ clientId: oauthGrants.clientId }).from(oauthGrants).where(eq(oauthGrants.id, grantId)).get();
         return grant === undefined ? false : this.#revokeGrantIn(tx, grantId, grant.clientId, reason, now, context);
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  /** Revokes every live grant scoped to one project (a project deletion), as `operator`. Returns how many were live. Idempotent. */
+  revokeGrantsForProject(projectId: string, context: OAuthContext = {}): number {
+    const now = this.#now();
+    return this.#db.transaction(
+      (tx) => {
+        const live = tx
+          .select({ id: oauthGrants.id, clientId: oauthGrants.clientId })
+          .from(oauthGrants)
+          .where(and(eq(oauthGrants.projectId, projectId), isNull(oauthGrants.revokedAt)))
+          .all();
+        let revoked = 0;
+        for (const grant of live) if (this.#revokeGrantIn(tx, grant.id, grant.clientId, "operator", now, context)) revoked += 1;
+        return revoked;
       },
       { behavior: "immediate" },
     );

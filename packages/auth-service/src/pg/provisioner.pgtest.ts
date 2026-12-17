@@ -694,3 +694,88 @@ describe("shared hardening (the same preflight and trusted sessions as ManyForge
     expect(own.some((r) => r.inherit_option)).toBe(false);
   });
 });
+
+describe("destroy (project deletion)", () => {
+  const existing = (names: { database: string; ownerRole: string; runtimeRole: string }) =>
+    asSuperuser(async (c) => ({
+      databases: (await c.query("SELECT datname FROM pg_database WHERE datname = $1", [names.database])).rowCount,
+      roles: (await c.query("SELECT rolname FROM pg_roles WHERE rolname = ANY($1) ORDER BY 1", [[names.ownerRole, names.runtimeRole]])).rows.map((r) => r.rolname as string),
+    }));
+
+  test("drops the project's database and both roles, ends sessions still in it, and touches no other project", async () => {
+    const mine = newProject();
+    const other = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(mine);
+    await p.ensureProvisioned(other);
+    const names = deriveProjectNames(mine);
+    const otherNames = deriveProjectNames(other);
+    const session = new Client({ connectionString: p.getRuntimeConnectionString(mine) as string });
+    session.on("error", () => {});
+    await session.connect();
+
+    expect(await p.destroy(mine)).toEqual({ ok: true, projectId: mine, existed: true });
+
+    expect(await existing(names)).toEqual({ databases: 0, roles: [] });
+    await expect(session.query("SELECT 1")).rejects.toBeDefined();
+    await session.end().catch(() => {});
+    expect(store.get(mine)?.enabled).toBe(false); // the configuration row is the caller's to remove
+    // the other project is untouched and still works
+    expect(await existing(otherNames)).toEqual({ databases: 1, roles: [otherNames.ownerRole, otherNames.runtimeRole].sort() });
+    expect(await withClient(p.getRuntimeConnectionString(other) as string, async (c) => (await c.query("SELECT current_user AS u")).rows[0].u)).toBe(otherNames.runtimeRole);
+    // repeating is fine (this is how an interrupted deletion finishes)
+    expect(await p.destroy(mine)).toEqual({ ok: true, projectId: mine, existed: true });
+  });
+
+  test("a project that never enabled auth has nothing to drop; a malformed id is refused", async () => {
+    const project = newProject();
+    expect(await provisioner().destroy(project)).toEqual({ ok: true, projectId: project, existed: false });
+    expect(await provisioner().destroy("not-a-project")).toEqual({ ok: false, error: { code: "invalid_project_id" } });
+  });
+
+  test("finishes after a crash that dropped the database and the runtime role but not the owner role", async () => {
+    const project = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(project);
+    const names = deriveProjectNames(project);
+    await asSuperuser(async (c) => {
+      await c.query(`DROP DATABASE ${quoteIdentifier(names.database)} WITH (FORCE)`);
+      await c.query(`DROP ROLE ${quoteIdentifier(names.runtimeRole)}`);
+    });
+    expect(await existing(names)).toEqual({ databases: 0, roles: [names.ownerRole] });
+    expect(await p.destroy(project)).toMatchObject({ ok: true, existed: true });
+    expect(await existing(names)).toEqual({ databases: 0, roles: [] });
+  });
+
+  test("refuses, and drops nothing, when the database is not owned by the project's owner role or a role is privileged", async () => {
+    const project = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(project);
+    const names = deriveProjectNames(project);
+    const expected = { databases: 1, roles: [names.ownerRole, names.runtimeRole].sort() };
+
+    await asSuperuser((c) => c.query(`ALTER ROLE ${quoteIdentifier(names.runtimeRole)} CREATEDB`));
+    expect(await p.destroy(project)).toEqual({ ok: false, error: { code: "provisioning_failed", reason: "preexisting_state_unsafe" } });
+    expect(await existing(names)).toEqual(expected);
+    await asSuperuser((c) => c.query(`ALTER ROLE ${quoteIdentifier(names.runtimeRole)} NOCREATEDB`));
+
+    const owner = await asSuperuser(async (c) => (await c.query("SELECT quote_ident(current_user) AS u")).rows[0].u as string);
+    await asSuperuser((c) => c.query(`ALTER DATABASE ${quoteIdentifier(names.database)} OWNER TO ${owner}`));
+    expect(await p.destroy(project)).toEqual({ ok: false, error: { code: "provisioning_failed", reason: "preexisting_state_unsafe" } });
+    expect(await existing(names)).toEqual(expected);
+    await asSuperuser((c) => c.query(`ALTER DATABASE ${quoteIdentifier(names.database)} OWNER TO ${quoteIdentifier(names.ownerRole)}`));
+
+    expect(await p.destroy(project)).toMatchObject({ ok: true });
+    expect(await existing(names)).toEqual({ databases: 0, roles: [] });
+  });
+
+  test("a provisioning run that starts after destroy does not recreate anything (auth is disabled)", async () => {
+    const project = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(project);
+    await p.destroy(project);
+    const names = deriveProjectNames(project);
+    expect(await p.ensureProvisioned(project)).toMatchObject({ ok: false, error: { code: "auth_disabled" } });
+    expect(await existing(names)).toEqual({ databases: 0, roles: [] });
+  });
+});

@@ -110,6 +110,10 @@ export type FakeAuth = AuthAdmin & {
   holdProvisioning(): { readonly release: () => void; readonly entered: Promise<void> };
   /** Called synchronously right before a run answers `auth_disabled`; lets a test interleave a re-enable. */
   onDisabledResult: (() => void) | undefined;
+  /** Projects `provisioner.destroy` was called for. */
+  readonly destroyCalls: string[];
+  /** When set, `destroy` fails with it (nothing is changed). */
+  destroyFailWith: ProvisionError | undefined;
 };
 
 export const FAKE_AUTH_KEY = new Uint8Array(32).fill(7);
@@ -173,6 +177,8 @@ export function fakeAuthAdmin(storage: Storage, options: { provisionTimeoutMs?: 
     retired: [],
     failWith: undefined,
     onDisabledResult: undefined,
+    destroyCalls: [],
+    destroyFailWith: undefined,
     ...(options.provisionTimeoutMs !== undefined ? { provisionTimeoutMs: options.provisionTimeoutMs } : {}),
     retire: async (projectId) => void fake.retired.push(projectId),
     holdProvisioning() {
@@ -198,6 +204,12 @@ export function fakeAuthAdmin(storage: Storage, options: { provisionTimeoutMs?: 
         const started = run(projectId).finally(() => inflight.delete(projectId));
         inflight.set(projectId, started);
         return started;
+      },
+      /** Records the call; there is no PostgreSQL to drop (the real provisioner's `destroy` is covered by the pg tests). */
+      async destroy(projectId) {
+        fake.destroyCalls.push(projectId);
+        if (fake.destroyFailWith !== undefined) return { ok: false, error: fake.destroyFailWith };
+        return { ok: true, projectId, existed: store.get(projectId) !== undefined };
       },
     },
   };
@@ -414,6 +426,9 @@ type SetupTuning = TuningOptions & {
     /** Turns the remote MCP authorization server on. */
     readonly mcp?: McpConfig;
     readonly oauthTuning?: NonNullable<CreateServerOptions["oauthTuning"]>;
+    /** Called between the steps of a project deletion; a throw simulates a crash there. */
+    readonly projectDeletionAfterStep?: CreateServerOptions["projectDeletionAfterStep"];
+    readonly projectDeletionTimeoutMs?: number;
     readonly trustedProxies?: readonly string[];
     readonly observePeer?: (address: string) => void;
     readonly uploadTuning?: NonNullable<CreateServerOptions["uploadTuning"]>;
@@ -517,6 +532,10 @@ async function buildEnv<A extends AnyArtifactStore>(
     ...(serverTuning.mcp !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     ...(auth !== undefined ? { authAdmin: auth } : {}),
     ...(appDatabase !== undefined ? { appDatabaseAdmin: appDatabase } : {}),
+    // Like the real composition root: only the filesystem store removes a project's artifacts.
+    ...("removeProject" in artifacts && typeof artifacts.removeProject === "function"
+      ? { removeArtifacts: (projectId: string) => (artifacts as unknown as ArtifactStore).removeProject(projectId) }
+      : {}),
     ...(authRoutes !== undefined ? { auth: authRoutes } : {}),
     ...serverTuning,
     ...(envBox !== undefined ? { envBox } : {}),

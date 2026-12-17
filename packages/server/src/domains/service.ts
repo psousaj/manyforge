@@ -281,6 +281,18 @@ export class DomainService {
     });
   }
 
+  /**
+   * A project deletion: removes every domain of the project that is not removed yet, the primary last, so no domain keeps serving
+   * (or being redirected to) the deleted project. Provider cleanup is tracked per row and retried by the reconciler when the provider
+   * is down, so this does not wait on it. Idempotent: removed domains are not listed.
+   */
+  async removeAll(projectId: string): Promise<void> {
+    const rows = this.#store.list(projectId);
+    for (const row of [...rows].sort((a, b) => Number(a.isPrimary) - Number(b.isPrimary))) {
+      await this.remove(projectId, row.hostname);
+    }
+  }
+
   // ---------------------------------------------------------------------------------------------------------------
   // The state machine
 

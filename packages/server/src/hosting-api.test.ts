@@ -5,6 +5,7 @@
  * as the only way a release moves, per-project authorization, redaction and bounds.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { DESTROY_RETRY_DELAYS_MS } from "@manyforge/hosting";
 import { PreviewStore, ReleaseStore } from "@manyforge/storage";
 import { createServer } from "./server";
 import { projectSiteLabel } from "@manyforge/gateway";
@@ -383,6 +384,102 @@ describe("publish and rollback of dynamic artifacts", () => {
     expect([swapped.status, swapped.json.digest, swapped.json.changed]).toEqual([200, stat, true]);
     expect((await api(e.server, `/v1/projects/${id}/runtime`, token)).json.production).toMatchObject({ dynamic: false, state: "static", instance: null });
     expect((await api(e.server, `/v1/projects/${id}/runtime`, token)).json.instances.filter((i: { kind: string }) => i.kind === "production")).toEqual([]);
+  });
+});
+
+describe("post-switch cleanup and idempotent publish", () => {
+  /** Yields to the event loop until `read` is true (artifact reads are real file I/O); no fixed waits. */
+  async function until(read: () => boolean): Promise<void> {
+    for (let i = 0; i < 5_000 && !read(); i++) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(read()).toBe(true);
+  }
+
+  test("a rejected destroy of the old instance after the switch is a normal 200 with cleanupPending, the old VM is retried until it is gone", async () => {
+    const e = await start();
+    const { id, token, digest: v1 } = await liveRelease(e);
+    const oldSandbox = [...e.hosting.world.sandboxes.values()][0]!;
+    const v2 = await uploadSite(e, id, token, site("v2"));
+    await approvedPreview(e, id, token, v2);
+    e.hosting.world.beforeDestroy = (sandboxId) => {
+      e.hosting.world.failDestroy = sandboxId === oldSandbox.id;
+    };
+    const published = await rest(e, token, "POST", `/v1/projects/${id}/publish`, { digest: v2, expectedCurrentDigest: v1 });
+    expect([published.status, published.json.digest, published.json.changed, published.json.cleanupPending]).toEqual([200, v2, true, true]);
+    expect(published.json.rolloutId).toMatch(/^rol_/);
+    expect(await current(e, id, token)).toBe(v2);
+    expect(e.hosting.world.sandboxes.has(oldSandbox.id)).toBe(true);
+    // the rollout itself completed
+    expect((await api(e.server, `/v1/projects/${id}/rollouts/${published.json.rolloutId}`, token)).json.state).toBe("completed");
+
+    e.hosting.world.beforeDestroy = undefined;
+    e.hosting.world.failDestroy = false;
+    await e.hosting.clock.advance(DESTROY_RETRY_DELAYS_MS[0] as number);
+    await e.hosting.settle(Promise.resolve());
+    await until(() => !e.hosting.world.sandboxes.has(oldSandbox.id));
+    // an ordinary publish and an env apply do not carry the flag
+    const v3 = await uploadSite(e, id, token, site("v3"));
+    await approvedPreview(e, id, token, v3);
+    const next = await rest(e, token, "POST", `/v1/projects/${id}/publish`, { digest: v3, expectedCurrentDigest: v2 });
+    expect(next.status).toBe(200);
+    expect(next.json).not.toHaveProperty("cleanupPending");
+  });
+
+  test("a rollback and an environment apply report cleanupPending the same way", async () => {
+    const e = await start();
+    const { id, token, digest: v1 } = await liveRelease(e);
+    const v2 = await uploadSite(e, id, token, site("v2"));
+    await approvedPreview(e, id, token, v2);
+    expect((await rest(e, token, "POST", `/v1/projects/${id}/publish`, { digest: v2, expectedCurrentDigest: v1 })).status).toBe(200);
+    const failNextOldGuest = () => {
+      const sandbox = [...e.hosting.world.sandboxes.values()][0]!;
+      e.hosting.world.beforeDestroy = (sandboxId) => {
+        e.hosting.world.failDestroy = sandboxId === sandbox.id;
+      };
+    };
+    failNextOldGuest();
+    const rolledBack = await rest(e, token, "POST", `/v1/projects/${id}/rollback`, { toDigest: v1, expectedCurrentDigest: v2 });
+    expect([rolledBack.status, rolledBack.json.digest, rolledBack.json.cleanupPending]).toEqual([200, v1, true]);
+
+    e.hosting.world.beforeDestroy = undefined;
+    e.hosting.world.failDestroy = false;
+    await e.hosting.clock.advance(DESTROY_RETRY_DELAYS_MS[0] as number);
+    await until(() => e.hosting.world.sandboxes.size === 1);
+
+    failNextOldGuest();
+    const applied = await rest(e, token, "PATCH", `/v1/projects/${id}/env`, { scope: "production", set: { GREETING: "hello" } });
+    expect(applied.status).toBe(200);
+    expect(applied.json.rollout).toMatchObject({ state: "completed", cleanupPending: true });
+  });
+
+  test("publishing the live digest again is 200 at once with rolloutId null (no rollout, no instance), even while another rollout of the project is running", async () => {
+    const e = await start({ rolloutWaitMs: 60_000 });
+    const { id, token, digest: v1 } = await liveRelease(e);
+    const v2 = await uploadSite(e, id, token, site("v2"));
+    await approvedPreview(e, id, token, v2);
+    const created = e.hosting.world.created.length;
+    const rollouts = () => e.hosting.backend.rollouts.list(id).length;
+
+    // any expectation: none, the live digest, a stale one
+    for (const expectedCurrentDigest of [null, v1, v2]) {
+      const again = await api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v1, expectedCurrentDigest });
+      expect([again.status, again.json.changed, again.json.rolloutId]).toEqual([200, false, null]);
+      expect(again.json).not.toHaveProperty("cleanupPending");
+    }
+    expect(e.hosting.world.created).toHaveLength(created);
+
+    // v2's rollout is running (its health gate needs fake time): the live digest is still answered at once, not 409 and not queued
+    e.hosting.world.onServed = (sandboxId) => {
+      e.hosting.world.setHealth(sandboxId, undefined);
+      e.hosting.clock.timer(2_000, () => e.hosting.world.setHealth(sandboxId, 200)); // inside the 5 s health gate
+    };
+    const running = api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v2, expectedCurrentDigest: v1 });
+    await until(() => e.hosting.backend.rollouts.unfinishedFor(id) !== undefined);
+    const before = rollouts();
+    const during = await api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v1, expectedCurrentDigest: v1 });
+    expect([during.status, during.json.digest, during.json.changed, during.json.rolloutId]).toEqual([200, v1, false, null]);
+    expect(rollouts()).toBe(before);
+    const finished = await e.hosting.settle(running);
+    expect([finished.status, finished.json.digest, finished.json.changed]).toEqual([200, v2, true]);
   });
 });
 

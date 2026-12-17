@@ -60,6 +60,7 @@ const releaseChange = {
   at: timestamp.optional().describe("Present unless pending"),
   siteUrl: z.string().nullable().optional().describe("Present unless pending"),
   rolloutId: z.string().nullable().optional().describe("The health-gated rollout that did it (dynamic projects); null when none was needed"),
+  cleanupPending: z.literal(true).optional().describe("The release is live and committed; the previous instance's VM could not be destroyed yet and is retried in the background (it holds a capacity slot until it is gone). Nothing to do unless runtime_capacity follows"),
   pending: z.literal(true).optional().describe("true when the rollout was still running when the server stopped waiting: call get_rollout"),
   state: z.string().optional().describe("The rollout's state when pending"),
 };
@@ -439,7 +440,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "publish",
       title: "Publish release",
       description:
-        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (see get_releases; null for the first publish); a mismatch fails with 409 stale_current (details.current is the live digest) instead of overwriting a newer release. A digest with no live preview in this project that was never published fails with 409 digest_not_publishable: create_preview first. DIRECT: direct: true skips ONLY that preview requirement, so any artifact this project uploaded can go straight to production with no preview and no approval step. The normal flow is preview, owner approval, publish: set direct only when the owner or customer explicitly asked to go straight to production, or for an operator hotfix; never to save a step. Everything else still applies to a direct publish (expected_current_digest, the health gate and environment checks below, 404 artifact_not_found for a digest this project did not upload), and release history marks it source: \"direct\". Publishing the digest that is already live succeeds with changed: false. DATABASE: if the project has an app database (create_database) and this is its FIRST release, the publish stops the project's previews and WIPES the database (dropped and created again, empty) before the production instance starts: a one-time, irreversible step, so the app must create its schema at boot and anything previews wrote is gone. Later publishes, rollbacks and env changes never touch the data. DYNAMIC APPS: the new release is started beside the live one with the production environment and must pass its health check before it takes over; the old one keeps serving until then and is never touched by a failure. The call waits up to 45 s. A finished rollout returns the release plus rolloutId; still running returns pending: true with rolloutId (follow it with get_rollout). Failures: 409 health_check_failed (details.rolloutId; the live release is unchanged: read get_logs and get_rollout, fix the app, upload and publish again), 409 env_incomplete (details.missing: set those variables with update_env in the production scope first), 409 rollout_in_progress (another rollout of the project is running: wait, then retry), 503 runtime_capacity (no room for another instance: retry later), 503 app_database_reset_failed (the first release's database wipe failed: nothing went live, publish again), 503 runtime_unavailable.",
+        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (see get_releases; null for the first publish); a mismatch fails with 409 stale_current (details.current is the live digest) instead of overwriting a newer release. A digest with no live preview in this project that was never published fails with 409 digest_not_publishable: create_preview first. DIRECT: direct: true skips ONLY that preview requirement, so any artifact this project uploaded can go straight to production with no preview and no approval step. The normal flow is preview, owner approval, publish: set direct only when the owner or customer explicitly asked to go straight to production, or for an operator hotfix; never to save a step. Everything else still applies to a direct publish (expected_current_digest, the health gate and environment checks below, 404 artifact_not_found for a digest this project did not upload), and release history marks it source: \"direct\". Publishing the digest that is already live succeeds at once with changed: false and rolloutId null (no rollout, no new instance, never rollout_in_progress, even while another rollout of the project is running; a live dynamic release whose instance is unhealthy is repaired instead). DATABASE: if the project has an app database (create_database) and this is its FIRST release, the publish stops the project's previews and WIPES the database (dropped and created again, empty) before the production instance starts: a one-time, irreversible step, so the app must create its schema at boot and anything previews wrote is gone. Later publishes, rollbacks and env changes never touch the data. DYNAMIC APPS: the new release is started beside the live one with the production environment and must pass its health check before it takes over; the old one keeps serving until then and is never touched by a failure. The call waits up to 45 s. A finished rollout returns the release plus rolloutId (cleanupPending: true means the release is live and complete but the previous instance's VM could not be destroyed yet; it is retried in the background); still running returns pending: true with rolloutId (follow it with get_rollout). Failures: 409 health_check_failed (details.rolloutId; the live release is unchanged: read get_logs and get_rollout, fix the app, upload and publish again), 409 env_incomplete (details.missing: set those variables with update_env in the production scope first), 409 rollout_in_progress (another rollout of the project is running: wait, then retry), 503 runtime_capacity (no room for another instance: retry later), 503 app_database_reset_failed (the first release's database wipe failed: nothing went live, publish again), 503 runtime_unavailable.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         digest: DIGEST,
@@ -530,7 +531,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
         updated: z.array(ENV_SCOPE_NAME).describe("The scopes that got a new revision"),
         scopes: envScopesShape,
         rollout: z
-          .object({ rolloutId: z.string().nullable(), state: z.string(), pending: z.literal(true).optional() })
+          .object({ rolloutId: z.string().nullable(), state: z.string(), pending: z.literal(true).optional(), cleanupPending: z.literal(true).optional() })
           .nullable()
           .optional()
           .describe("The env_change rollout (dynamic hosting only); null when none was needed or asked for"),
@@ -788,6 +789,28 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
         return { projectId: project_id, hostname: hostname.toLowerCase(), removed: true };
       },
     }),
+    // An operator action: it needs an admin API token, which only the local server is configured with. The remote surface never offers it
+    // (its credentials are OAuth grants and in-process ones, which the operator routes refuse), like the app database deletion.
+    ...(options.surface === "local"
+      ? [
+          defineTool({
+            name: "delete_project",
+            title: "Delete project",
+            description:
+              "DESTRUCTIVE and irreversible, operator only (needs an admin API token; a project token gets 403 forbidden). Deletes the WHOLE project: the live site and every preview stop serving at once, the running instances are destroyed, custom domains are removed, the app database and the Auth database (with all its users) are dropped, environment values are deleted, project tokens are revoked and the project's artifacts are removed. Nothing can be recovered, and the project id and its preview slugs stay reserved forever. confirm must be exactly the project id; anything else is refused (400 confirmation_required) and nothing is touched. Call it only when the user explicitly asked to delete this project, and name the project when you ask them to confirm. If it fails part-way (502 project_deletion_failed or 504 project_deletion_timeout), the project is already marked as being deleted and refuses new work: repeat the same call to finish. Afterwards the project answers project_not_found.",
+            inputSchema: z.strictObject({
+              project_id: PROJECT_ID,
+              confirm: z.string().min(1).max(64).describe("The project id again, exactly as in project_id. A different value is refused."),
+            }),
+            outputSchema: { projectId: z.string(), deleted: z.literal(true).describe("The project and everything it owned is gone") },
+            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+            run: async ({ project_id, confirm }) => {
+              await client.deleteProject(project_id, confirm);
+              return { projectId: project_id, deleted: true };
+            },
+          }),
+        ]
+      : []),
     ...(options.surface === "remote"
       ? [
           defineTool({

@@ -55,3 +55,30 @@ test("SDK deletes the database through the operator route; a repeat is project_n
   expect((await client.getDatabase(project.id)).production).toBeNull();
   await expect(client.deleteDatabase(project.id)).rejects.toMatchObject({ status: 404 });
 });
+
+test("SDK deletes a whole project with the confirmation; a repeat is project_not_found; a wrong or empty confirmation is refused", async () => {
+  env = await setup({ appDatabaseAdmin: (storage) => fakeAppDatabaseAdmin(storage), hosting: {} });
+  const project = await createProject(env);
+  const survivor = await createProject(env);
+  const client = createClient({ baseUrl: BASE_URL, token: env.adminToken, fetch: inProcessFetch(env) });
+  await client.createDatabase(project.id);
+  await client.createDatabase(survivor.id);
+
+  await expect(client.deleteProject(project.id, "")).rejects.toMatchObject({ code: "invalid_argument" }); // refused before a request
+  await expect(client.deleteProject(project.id, survivor.id)).rejects.toMatchObject({ status: 400, code: "confirmation_required" });
+  expect((await client.getDatabase(project.id)).production).not.toBeNull();
+
+  expect(await client.deleteProject(project.id, project.id)).toBeUndefined();
+  await expect(client.getDatabase(project.id)).rejects.toMatchObject({ status: 404 });
+  await expect(client.deleteProject(project.id, project.id)).rejects.toMatchObject({ status: 404, code: "project_not_found" });
+  expect((await client.getDatabase(survivor.id)).production).not.toBeNull();
+});
+
+test("SDK: a project token cannot delete a project (403) and nothing is touched", async () => {
+  env = await setup({ hosting: {} });
+  const project = await createProject(env);
+  const client = createClient({ baseUrl: BASE_URL, token: project.token, fetch: inProcessFetch(env) });
+  await expect(client.deleteProject(project.id, project.id)).rejects.toMatchObject({ status: 403 });
+  const operator = createClient({ baseUrl: BASE_URL, token: env.adminToken, fetch: inProcessFetch(env) });
+  await operator.deleteProject(project.id, project.id);
+});

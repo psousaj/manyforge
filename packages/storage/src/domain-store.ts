@@ -228,7 +228,7 @@ export class DomainStore {
     const now = this.#now();
     const nextCheckAt = input.nextCheckAt ?? now;
     return this.#tx((): DomainAddResult => {
-      const project = this.#sqlite.query<{ id: string }, [string]>("SELECT id FROM projects WHERE id = ?").get(input.projectId);
+      const project = this.#sqlite.query<{ id: string }, [string]>("SELECT id FROM projects WHERE id = ? AND deleting_at IS NULL").get(input.projectId);
       if (project === null) return { ok: false, error: { code: "project_not_found" } };
       const existing = this.get(input.projectId, input.hostname);
       if (existing !== undefined) return { ok: true, created: false, domain: existing };

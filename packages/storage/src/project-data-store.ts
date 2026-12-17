@@ -82,7 +82,7 @@ export class ProjectDataStore {
       (tx): EnsureDataIntentResult => {
         const existing = tx.select().from(projectData).where(eq(projectData.projectId, projectId)).get();
         if (existing) return { ok: true, row: existing, created: false };
-        const project = tx.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get();
+        const project = tx.select({ id: projects.id }).from(projects).where(and(eq(projects.id, projectId), isNull(projects.deletingAt))).get();
         if (!project) return { ok: false, error: { code: "project_not_found", projectId } };
         const intent = build();
         const now = this.#now();

@@ -103,6 +103,7 @@ import {
 } from "./upload";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE, UPLOAD_HEADER_BYTES } from "./upload-format";
 import type { DomainService } from "./domains/service";
+import { deleteProject, type ProjectDeletionDeps, type ProjectDeletionOutcome } from "./project-deletion";
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ROLLOUT_ID = /^rol_[A-Za-z0-9_-]{1,36}$/;
@@ -119,8 +120,8 @@ export const DEFAULT_AUTH_PROVISION_TIMEOUT_MS = 30_000;
 
 /** What the management API needs of ManyForge Auth. Absent when auth is not configured on this server. */
 export type AuthAdmin = {
-  readonly store: Pick<ProjectAuthStore, "get" | "setEnabled" | "upsertProvider" | "removeProvider" | "listProviders">;
-  readonly provisioner: Pick<AuthProvisioner, "ensureProvisioned">;
+  readonly store: Pick<ProjectAuthStore, "get" | "setEnabled" | "upsertProvider" | "removeProvider" | "listProviders" | "deleteForProject">;
+  readonly provisioner: Pick<AuthProvisioner, "ensureProvisioned" | "destroy">;
   readonly crypto: Pick<AuthCrypto, "seal" | "keyVersion">;
   /** PostgreSQL capacity gate for requests that would enable or provision Auth. */
   readonly capacityState?: () => "pending" | "ok" | "insufficient";
@@ -146,6 +147,9 @@ export type AppDatabaseAdmin = {
   readonly provisionTimeoutMs?: number;
 };
 
+/** How long `DELETE /v1/projects/:id` waits for the deletion before answering 504 (it keeps running; repeating the request resumes it). */
+export const DEFAULT_PROJECT_DELETION_TIMEOUT_MS = 45_000;
+
 /** How long `POST /v1/projects/:id/database` waits for provisioning before answering 504 (the run continues). */
 export const DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS = 30_000;
 
@@ -162,9 +166,9 @@ export type ManagementDeps = {
   readonly siteBaseDomain: string;
   readonly previewSecret: Uint8Array;
   readonly storage: Pick<Storage, "sqlite">;
-  readonly projects: Pick<DeploymentStore, "createProject" | "projectExists">;
-  readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken">;
-  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "deleteForProjectGeneration" | "resolve" | "generationForProject" | "createAccessCode" | "revokeAccessCodes">;
+  readonly projects: Pick<DeploymentStore, "createProject" | "projectExists" | "projectLifecycle" | "beginProjectDeletion" | "completeProjectDeletion">;
+  readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken" | "revokeForProject">;
+  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "deleteForProjectGeneration" | "resolve" | "generationForProject" | "createAccessCode" | "revokeAccessCodes" | "retireAllForProject">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
   readonly artifacts: Pick<AnyArtifactStore, "commit" | "lookup">;
   /** The validated runtime descriptors of dynamic artifacts (ADR 0012), recorded when an artifact is accepted. */
@@ -175,13 +179,22 @@ export type ManagementDeps = {
    */
   readonly hosting?: HostingBackend | undefined;
   /** Per-project environment values (ADR 0012). The `/env` routes answer `503 env_unavailable` without it. */
-  readonly env?: Pick<ProjectEnvStore, "view" | "update"> | undefined;
+  readonly env?: Pick<ProjectEnvStore, "view" | "update" | "deleteAllForProject"> | undefined;
   /** Customer-owned domains (issue #15). The `/domains` routes answer `503 domains_unavailable` without it. */
-  readonly domains?: Pick<DomainService, "add" | "verify" | "update" | "remove" | "list" | "get" | "primaryOrigin"> | undefined;
+  readonly domains?: Pick<DomainService, "add" | "verify" | "update" | "remove" | "removeAll" | "list" | "get" | "primaryOrigin"> | undefined;
+  /**
+   * Removes a project's artifacts where the store keeps them per project (the filesystem store). Absent for object storage, which
+   * shares content-addressed blobs between projects and keeps them; see `project-deletion.ts`.
+   */
+  readonly removeArtifacts?: ((projectId: string) => Promise<void>) | undefined;
+  /** Test seam for `deleteProject`: see `ProjectDeletionDeps.afterStep`. */
+  readonly projectDeletionAfterStep?: ProjectDeletionDeps["afterStep"];
+  /** How long `DELETE /v1/projects/:id` waits before answering 504 (the deletion keeps running). Defaults to {@link DEFAULT_PROJECT_DELETION_TIMEOUT_MS}. */
+  readonly projectDeletionTimeoutMs?: number;
   /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
   readonly unlockLogin: () => void;
   /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
-  readonly oauth: Pick<OAuthStore, "listClients" | "listActiveGrants" | "getClient" | "getGrant" | "revokeClient" | "revokeGrant">;
+  readonly oauth: Pick<OAuthStore, "listClients" | "listActiveGrants" | "getClient" | "getGrant" | "revokeClient" | "revokeGrant" | "revokeGrantsForProject">;
   /** Admission limits for uploads; must match what the artifact store was opened with or be stricter. */
   readonly limits: ArtifactLimits;
   readonly maxConcurrentUploadsPerProject: number;
@@ -206,6 +219,9 @@ export function maxUploadBodyBytes(limits: ArtifactLimits): number {
 const iso = (ms: number) => new Date(ms).toISOString();
 
 const notFound = () => new ApiError(404, "project_not_found", "project not found");
+
+const confirmationRequired = () =>
+  new ApiError(400, "confirmation_required", 'deleting a project requires a JSON body {"confirm": "<the project id>"} naming this project');
 
 function mediaType(request: Request): string {
   return (request.headers.get("content-type") ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
@@ -494,6 +510,8 @@ export function createManagementApp(deps: ManagementDeps) {
   let appDatabaseCapacityQueue: Promise<unknown> = Promise.resolve();
   const appDatabaseProjectQueues = new Map<string, Promise<unknown>>();
   const appDatabaseCreates = new Map<string, Promise<AppDatabaseProvisionResult>>();
+  /** One deletion run per project at a time: a repeated or concurrent DELETE shares it. */
+  const projectDeletions = new Map<string, Promise<ProjectDeletionOutcome>>();
 
   function withAppDatabaseCapacityLock<T>(work: () => Promise<T>): Promise<T> {
     const run = appDatabaseCapacityQueue.then(work, work);
@@ -693,6 +711,44 @@ export function createManagementApp(deps: ManagementDeps) {
           details: { reason: error.reason },
         });
     }
+  }
+
+  function startProjectDeletion(projectId: string): Promise<ProjectDeletionOutcome> {
+    const appDatabase = deps.appDatabase;
+    const auth = deps.auth;
+    const run = deleteProject(
+      {
+        projects,
+        tokens,
+        oauth: deps.oauth,
+        previews,
+        retireRuntime: deps.hosting === undefined ? undefined : (id) => deps.hosting!.supervisor.retireProject(id),
+        removeDomains: deps.domains === undefined ? undefined : (id) => deps.domains!.removeAll(id),
+        appDatabase:
+          appDatabase === undefined
+            ? undefined
+            : { store: appDatabase.store, drop: (id) => withAppDatabaseProjectLock(id, () => appDatabase.provisioner.drop(id)) },
+        auth:
+          auth === undefined
+            ? undefined
+            : {
+                store: auth.store,
+                destroy: (id) => auth.provisioner.destroy(id),
+                ...(auth.retire !== undefined ? { retire: auth.retire } : {}),
+              },
+        env: deps.env,
+        removeArtifacts: deps.removeArtifacts,
+        afterStep: deps.projectDeletionAfterStep,
+        onError: (_step, error) => deps.onInternalError(error),
+      },
+      projectId,
+    );
+    projectDeletions.set(projectId, run);
+    const clear = () => {
+      if (projectDeletions.get(projectId) === run) projectDeletions.delete(projectId);
+    };
+    run.then(clear, clear);
+    return run;
   }
 
   function authenticate(request: Request): TokenScope {
@@ -919,6 +975,7 @@ export function createManagementApp(deps: ManagementDeps) {
       at: iso(release.at),
       siteUrl: siteUrl(release.projectId),
       rolloutId: outcome.rolloutId ?? null,
+      ...(outcome.cleanupPending === true ? { cleanupPending: true } : {}),
     });
   }
 
@@ -1064,6 +1121,43 @@ export function createManagementApp(deps: ManagementDeps) {
           })
           .immediate();
         return json(201, { ...created, siteUrl: siteUrl(created.id) });
+      },
+      { parse: "none" },
+    )
+
+    .delete(
+      "/v1/projects/:id",
+      async ({ request, params }) => {
+        // Destructive and operator-only (like DELETE /database): an admin API token, never a project token or an OAuth grant.
+        authenticateOperator(request);
+        if (!PROJECT_ID.test(params.id)) throw notFound();
+        const lifecycle = projects.projectLifecycle(params.id);
+        // A deleted project is a tombstone: it answers exactly like one that never existed.
+        if (lifecycle === undefined || lifecycle === "deleted") throw notFound();
+        // Anything that is not a JSON object naming this project is "no confirmation" (400 confirmation_required); only a body that is
+        // too large, too slow or of the wrong media type keeps its own status.
+        if (request.body === null) throw confirmationRequired();
+        const body = await readJsonObject(request, ["confirm"]).catch((error: unknown) => {
+          throw error instanceof ApiError && error.status === 400 ? confirmationRequired() : error;
+        });
+        if (body.confirm !== params.id) throw confirmationRequired();
+        const run = projectDeletions.get(params.id) ?? startProjectDeletion(params.id);
+        const outcome = await withDeadline(run, deps.projectDeletionTimeoutMs ?? DEFAULT_PROJECT_DELETION_TIMEOUT_MS);
+        if (outcome === TIMED_OUT) {
+          throw new ApiError(504, "project_deletion_timeout", "the project deletion is still running; repeat the same request to wait for it", {
+            headers: { "Retry-After": "5" },
+          });
+        }
+        if (!outcome.ok) {
+          if (outcome.error.code === "not_found") throw notFound();
+          throw new ApiError(
+            502,
+            "project_deletion_failed",
+            "the project deletion stopped at one step; the project is marked deleted-in-progress and refuses new work. Repeat the same request to finish it",
+            { details: { step: outcome.error.step, reason: outcome.error.reason } },
+          );
+        }
+        return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       },
       { parse: "none" },
     )
@@ -1471,7 +1565,10 @@ export function createManagementApp(deps: ManagementDeps) {
         return json(200, {
           updated,
           scopes: envScopes(view, managed),
-          rollout: outcome.rolloutId === undefined ? null : { rolloutId: outcome.rolloutId, state: "completed" },
+          rollout:
+            outcome.rolloutId === undefined
+              ? null
+              : { rolloutId: outcome.rolloutId, state: "completed", ...(outcome.cleanupPending === true ? { cleanupPending: true } : {}) },
         });
       },
       { parse: "none" },

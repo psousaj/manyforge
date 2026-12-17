@@ -54,7 +54,7 @@ import {
   TokenStore,
   type Storage,
 } from "@manyforge/storage";
-import { createManagementApp, maxUploadBodyBytes, type AppDatabaseAdmin, type AuthAdmin } from "./app";
+import { createManagementApp, maxUploadBodyBytes, type AppDatabaseAdmin, type AuthAdmin, type ManagementDeps } from "./app";
 import { runtimePreflight } from "./runtime-preflight";
 import type { HostingBackend } from "./hosting-api";
 import {
@@ -101,6 +101,12 @@ export type CreateServerOptions = TuningOptions & {
   };
   readonly storage: Storage;
   readonly artifacts: AnyArtifactStore;
+  /** Removes a project's artifacts on project deletion; only the filesystem store has it (see `ProjectDeletionDeps.removeArtifacts`). */
+  readonly removeArtifacts?: (projectId: string) => Promise<void>;
+  /** Test seam: called between the steps of a project deletion; a throw simulates a crash there. */
+  readonly projectDeletionAfterStep?: ManagementDeps["projectDeletionAfterStep"];
+  /** Test seam: how long `DELETE /v1/projects/:id` waits before answering 504. */
+  readonly projectDeletionTimeoutMs?: number;
   /** ManyForge Auth, mounted at `/api/auth` on site and preview hosts. Without it those paths are 404. */
   readonly auth?: AuthRoutes;
   /** Live PostgreSQL capacity state. When configured, Auth is unavailable until capacity is verified. */
@@ -344,6 +350,7 @@ export function createServer(options: CreateServerOptions): Server {
   const appTokens = {
     authenticate: (secret: string) => internal.resolve(secret) ?? tokens.authenticate(secret),
     issueProjectToken: (projectId: string) => tokens.issueProjectToken(projectId),
+    revokeForProject: (projectId: string) => tokens.revokeForProject(projectId),
   };
   const app = createManagementApp({
     auth:
@@ -365,6 +372,9 @@ export function createServer(options: CreateServerOptions): Server {
     runtimes,
     ...(options.hosting !== undefined ? { hosting: options.hosting } : {}),
     ...(env !== undefined ? { env } : {}),
+    ...(options.removeArtifacts !== undefined ? { removeArtifacts: options.removeArtifacts } : {}),
+    ...(options.projectDeletionAfterStep !== undefined ? { projectDeletionAfterStep: options.projectDeletionAfterStep } : {}),
+    ...(options.projectDeletionTimeoutMs !== undefined ? { projectDeletionTimeoutMs: options.projectDeletionTimeoutMs } : {}),
     ...(domainService !== undefined ? { domains: domainService } : {}),
     oauth,
     unlockLogin: () => (oauthServer === undefined ? oauth.audit({ event: "unlock" }) : oauthServer.unlock()),
@@ -823,7 +833,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   let domainsService: DomainService | undefined;
   let shutdownUploads: (() => Promise<void>) | undefined;
   try {
-    const { store: artifacts } = await openConfiguredArtifactStore(config, storeRoot, limits);
+    const { store: artifacts, removeProject: removeArtifacts } = await openConfiguredArtifactStore(config, storeRoot, limits);
     const envBox =
       config.secretsKey === undefined ? undefined : createSecretBox({ masterKey: config.secretsKey.masterKey, info: ENV_HKDF_INFO });
     if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && envBox !== undefined) {
@@ -872,6 +882,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
       config,
       storage,
       artifacts,
+      ...(removeArtifacts !== undefined ? { removeArtifacts } : {}),
       limits,
       trustedProxies: config.trustedProxies,
       ...(authRuntime !== undefined

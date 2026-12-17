@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { StorageDb } from "./database";
 import { previewAccessCodes, previewSlugReservations, previews, projects } from "./schema";
 import {
@@ -131,7 +131,7 @@ export class PreviewStore {
         const project = tx
           .select({ id: projects.id })
           .from(projects)
-          .where(eq(projects.id, input.projectId))
+          .where(and(eq(projects.id, input.projectId), isNull(projects.deletingAt)))
           .get();
         if (!project) return { ok: false, error: { code: "project_not_found", projectId: input.projectId } };
         const createdAt = this.#now();
@@ -348,6 +348,40 @@ export class PreviewStore {
       .get();
     if (!row || row.revokedAt !== null || now >= row.expiresAt) return undefined;
     return Math.min(preview.expiresAt, row.expiresAt);
+  }
+
+  /**
+   * A project deletion: records every live preview of the project as deleted (which also withdraws its approval of its digest) and revokes
+   * every access code of every one of its previews. Rows stay (append-only); slug reservations are permanent. Idempotent. Returns the
+   * number of previews that were live.
+   */
+  retireAllForProject(projectId: string): number {
+    if (typeof projectId !== "string" || !PROJECT_ID.test(projectId)) return 0;
+    return this.#db.transaction(
+      (tx) => {
+        const now = this.#now();
+        const deleted = tx
+          .update(previews)
+          .set({ deletedAt: sql`max(${previews.createdAt}, ${now})` })
+          .where(and(eq(previews.projectId, projectId), isNull(previews.deletedAt)))
+          .returning({ id: previews.id })
+          .all().length;
+        tx.update(previewAccessCodes)
+          .set({ revokedAt: sql`max(${previewAccessCodes.createdAt}, ${now})` })
+          .where(
+            and(
+              isNull(previewAccessCodes.revokedAt),
+              inArray(
+                previewAccessCodes.previewId,
+                tx.select({ id: previews.id }).from(previews).where(eq(previews.projectId, projectId)),
+              ),
+            ),
+          )
+          .run();
+        return deleted;
+      },
+      { behavior: "immediate" },
+    );
   }
 
   /** Revokes every live access code of a preview (idempotent). Unknown ids are ignored. */

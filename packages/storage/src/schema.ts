@@ -44,6 +44,10 @@ void [_kinds, _statuses, _stages, _events];
 export const projects = sqliteTable("projects", {
   id: text("id").primaryKey(),
   createdAt: text("created_at").notNull(),
+  /** Migration 0025. Set first when a project deletion begins, epoch milliseconds; never cleared. A project with it set is not live. */
+  deletingAt: integer("deleting_at"),
+  /** Migration 0025. Set last, when the deletion finished (the project row stays as a tombstone). */
+  deletedAt: integer("deleted_at"),
 });
 
 export const deployments = sqliteTable(

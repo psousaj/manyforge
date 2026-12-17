@@ -88,6 +88,13 @@ export const MAX_QUEUED_ROLLOUT_CALLS = 2;
 /** A production VM that no rolling recycle could replace is replaced in place this long before the adapter halts it. */
 export const IN_PLACE_RECYCLE_LEAD_MS = 10 * 60 * 1000;
 export const DRAIN_TIMEOUT_MS = 30_000;
+/**
+ * Retries of a rejected guest destroy (`pendingDestroys`): the delay before attempt n is `DESTROY_RETRY_DELAYS_MS[n]` (the last one repeats), at
+ * most `DESTROY_RETRY_MAX_ATTEMPTS` attempts. After that the guest stays held (its slot is never released on a guess) and a restart's reconciliation
+ * destroys it.
+ */
+export const DESTROY_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000, 30_000, 60_000];
+export const DESTROY_RETRY_MAX_ATTEMPTS = 20;
 const GUEST_APP_DIR = "/app";
 const PLATFORM_DIRECTORY = ".manyforge/";
 /** The store's persisted-format ceiling: delivery is never stricter than what a stored artifact can hold (upload admission, 5,000 entries, is the gate). */
@@ -184,6 +191,16 @@ export function createSupervisor(deps: SupervisorDeps) {
   /** project id -> the production instance that serves it, and the candidate marked pending during a rollout. */
   const routes = new Map<string, { readonly instanceId: string; readonly digest: string }>();
   const pendingRoutes = new Map<string, string>();
+  /** Projects whose deletion began in this process (`retireProject`): nothing new is started for them, ever. */
+  const retiredProjects = new Set<string>();
+  /**
+   * Guests whose destroy was rejected: the instance is already out of `lives` (nothing routes to it, nothing manages it) but its VM may
+   * still run, so it keeps holding its capacity slot until a retry confirms it gone. Keyed by sandbox id.
+   */
+  const pendingDestroys = new Map<
+    SandboxId,
+    { readonly sandboxId: SandboxId; readonly projectId: string; readonly instanceId: string; attempts: number; cancel: (() => void) | undefined; readonly onGone: Array<() => void>; inFlight?: Promise<boolean> | undefined }
+  >();
   /** preview id hash -> latest instance id (live or not), for routing and status. */
   const previewInstances = new Map<string, string>();
   const provisioning = new Mutex();
@@ -224,14 +241,16 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   // ---------------------------------------------------------------------------------------------- admission
 
-  const memoryInUse = () => lives.size * config.instanceMemoryMiB;
+  /** Running instances plus guests whose destruction is not confirmed yet: both occupy a slot. */
+  const slotsInUse = () => lives.size + pendingDestroys.size;
+  const memoryInUse = () => slotsInUse() * config.instanceMemoryMiB;
 
   /**
    * Pure bookkeeping plus the host floors; a refusal is the first thing that does not fit. `replacing` is an instance
    * whose VM is about to be replaced by another: it does not count against the budget twice.
    */
   function admissionRefusal(replacing?: Live): AdmissionRefusal | undefined {
-    const others = lives.size - (replacing !== undefined && lives.has(replacing.id) ? 1 : 0);
+    const others = slotsInUse() - (replacing !== undefined && lives.has(replacing.id) ? 1 : 0);
     if (others >= config.maxInstances) return "instances";
     if (others * config.instanceMemoryMiB + config.instanceMemoryMiB > config.maxMemoryMiB) return "memory";
     return checkFloors(deps.host, config);
@@ -454,18 +473,81 @@ export function createSupervisor(deps: SupervisorDeps) {
     };
   }
 
-  async function destroySandbox(live: Live): Promise<void> {
+  /**
+   * Destroys the instance's VM. `true` when it is confirmed gone (or there never was one); `false` when the destroy was rejected: the
+   * guest is then held in `pendingDestroys` (it keeps its capacity slot) and retried with a bounded backoff until it is confirmed gone.
+   */
+  async function destroySandbox(live: Live, onGone?: () => void): Promise<boolean> {
     const id = live.sandboxId;
-    if (id === undefined) return;
+    if (id === undefined) return true;
     live.stopping = "intentional";
     live.sandboxId = undefined;
     live.endpoint = undefined;
     bySandbox.delete(id);
     try {
       await runtime.destroy(id);
-    } catch {
+      return true;
+    } catch (error) {
+      if (error instanceof SandboxError && error.code === "not_found") return true; // already gone is gone
       emit({ event: "destroy_failed", instanceId: live.id, projectId: live.projectId });
+      holdUntilDestroyed(live, id, onGone);
+      return false;
     }
+  }
+
+  function holdUntilDestroyed(live: Live, sandboxId: SandboxId, onGone: (() => void) | undefined): void {
+    const entry = { sandboxId, projectId: live.projectId, instanceId: live.id, attempts: 0, cancel: undefined as (() => void) | undefined, onGone: onGone === undefined ? [] : [onGone] };
+    pendingDestroys.set(sandboxId, entry);
+    emit({ event: "cleanup_pending", instanceId: live.id, projectId: live.projectId });
+    scheduleDestroyRetry(entry);
+  }
+
+  function scheduleDestroyRetry(entry: NonNullable<ReturnType<typeof pendingDestroys.get>>): void {
+    if (closed) return;
+    const delay = DESTROY_RETRY_DELAYS_MS[Math.min(entry.attempts, DESTROY_RETRY_DELAYS_MS.length - 1)] as number;
+    entry.cancel = clock.timer(delay, () => {
+      entry.cancel = undefined;
+      background(retryDestroy(entry));
+    });
+  }
+
+  /** One more attempt. Confirmed gone releases the slot and finishes what the instance's retirement left open; a rejection backs off, up to a bound. */
+  async function retryDestroy(entry: NonNullable<ReturnType<typeof pendingDestroys.get>>): Promise<boolean> {
+    if (pendingDestroys.get(entry.sandboxId) !== entry) return true;
+    // One attempt at a time per entry: a caller arriving during an attempt shares its outcome.
+    if (entry.inFlight !== undefined) return entry.inFlight;
+    entry.cancel?.();
+    entry.cancel = undefined;
+    entry.inFlight = attemptDestroy(entry).finally(() => {
+      entry.inFlight = undefined;
+    });
+    return entry.inFlight;
+  }
+
+  async function attemptDestroy(entry: NonNullable<ReturnType<typeof pendingDestroys.get>>): Promise<boolean> {
+    let gone = false;
+    try {
+      await runtime.destroy(entry.sandboxId);
+      gone = true;
+    } catch (error) {
+      gone = error instanceof SandboxError && error.code === "not_found";
+    }
+    if (pendingDestroys.get(entry.sandboxId) !== entry) return true;
+    if (gone) {
+      pendingDestroys.delete(entry.sandboxId);
+      for (const done of entry.onGone) done();
+      emit({ event: "cleanup_confirmed", instanceId: entry.instanceId, projectId: entry.projectId });
+      return true;
+    }
+    entry.attempts += 1;
+    emit({ event: "destroy_failed", instanceId: entry.instanceId, projectId: entry.projectId });
+    if (entry.attempts >= DESTROY_RETRY_MAX_ATTEMPTS) {
+      // Still held: the VM may be running, so its slot is not released. A restart's reconciliation destroys it.
+      emit({ event: "cleanup_abandoned", instanceId: entry.instanceId, projectId: entry.projectId });
+    } else {
+      scheduleDestroyRetry(entry);
+    }
+    return false;
   }
 
   // ---------------------------------------------------------------------------------------------- health
@@ -726,12 +808,16 @@ export function createSupervisor(deps: SupervisorDeps) {
     }, lane);
   }
 
-  /** Ends an instance for good: its VM is destroyed, its ring retained, its status final. */
+  /**
+   * Ends an instance for good: its VM is destroyed, its ring retained, its status final. Resolves `true` when the VM is confirmed gone and
+   * `false` when its destroy was rejected: the instance is out of service all the same, the guest keeps its slot and is retried in the
+   * background, and a "destroyed" status is only written once it is confirmed.
+   */
   async function retire(
     live: Live,
     how: { readonly status: "destroyed" | "failed" | "lost"; readonly event: "destroyed" | "evicted" | "expired" | "failed" | "draining"; readonly reason?: string; readonly note?: string },
-  ): Promise<void> {
-    if (isClosed(live)) return;
+  ): Promise<boolean> {
+    if (isClosed(live)) return true;
     live.state = "closed";
     clearTimers(live);
     lives.delete(live.id);
@@ -742,24 +828,29 @@ export function createSupervisor(deps: SupervisorDeps) {
     if (live.drained !== undefined) live.drained();
     flushRing(live);
     if (how.note !== undefined) system(live, how.note);
-    await destroySandbox(live);
     retired.retire(
       live.previewHash === undefined || live.previewGenerationId === undefined
         ? `production:${live.projectId}`
         : `preview:${previewKey(live.previewHash, live.previewGenerationId)}`,
       live.ring,
     );
-    try {
-      if (how.status === "failed") {
-        deps.instances.setStatus(live.id, "failed", { reason: how.reason ?? "failed", event: "failed", detail: how.reason ?? "failed" });
-      } else {
-        deps.instances.setStatus(live.id, how.status, { event: how.event === "draining" ? "destroyed" : how.event });
-        if (how.event === "evicted" || how.event === "expired") deps.instances.event(live.id, "destroyed");
+    const finish = (): void => {
+      try {
+        if (how.status === "failed") {
+          deps.instances.setStatus(live.id, "failed", { reason: how.reason ?? "failed", event: "failed", detail: how.reason ?? "failed" });
+        } else {
+          deps.instances.setStatus(live.id, how.status, { event: how.event === "draining" ? "destroyed" : how.event });
+          if (how.event === "evicted" || how.event === "expired") deps.instances.event(live.id, "destroyed");
+        }
+      } catch {
+        emit({ event: "status_write_failed", instanceId: live.id });
       }
-    } catch {
-      emit({ event: "status_write_failed", instanceId: live.id });
-    }
-    emit({ event: how.event, instanceId: live.id, projectId: live.projectId });
+      emit({ event: how.event, instanceId: live.id, projectId: live.projectId });
+    };
+    // A failed instance is recorded as failed at once (that is true whatever the VM does); a "destroyed" one only when the VM is confirmed gone.
+    const gone = await destroySandbox(live, how.status === "failed" ? undefined : finish);
+    if (gone || how.status === "failed") finish();
+    return gone;
   }
 
   async function fail(live: Live, reason: string): Promise<void> {
@@ -817,6 +908,7 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   async function startPreview(args: PreviewStart): Promise<PreviewStartOutcome> {
     assertOpen();
+    if (retiredProjects.has(args.projectId)) return { ok: false, reason: "unknown" };
     const hash = args.previewHash;
     const key = previewKey(hash, args.previewGenerationId);
     const isCurrentGeneration = () => {
@@ -950,8 +1042,9 @@ export function createSupervisor(deps: SupervisorDeps) {
 
   // ---------------------------------------------------------------------------------------------- production rollouts
 
-  async function drainAndDestroy(old: Live): Promise<void> {
-    if (isClosed(old)) return;
+  /** Resolves `true` when the old instance's VM is confirmed gone, `false` when its destroy was rejected (see `retire`). */
+  async function drainAndDestroy(old: Live): Promise<boolean> {
+    if (isClosed(old)) return true;
     old.state = "draining";
     try {
       deps.instances.setStatus(old.id, "draining", { event: "draining" });
@@ -967,7 +1060,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         };
       });
     }
-    await retire(old, { status: "destroyed", event: "destroyed" });
+    return retire(old, { status: "destroyed", event: "destroyed" });
   }
 
   type RolloutRequest = {
@@ -982,6 +1075,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   async function rollout(request: RolloutRequest): Promise<RolloutOutcome> {
     if (closed) return { ok: false, reason: "closed" };
     const { projectId, digest, kind } = request;
+    if (retiredProjects.has(projectId)) return { ok: false, reason: "release", error: { code: "project_not_found", projectId } };
     const current = deps.releases.current(projectId)?.digest ?? null;
     const digestChanges = kind === "publish" || kind === "rollback" ? current !== digest : false;
 
@@ -1108,9 +1202,11 @@ export function createSupervisor(deps: SupervisorDeps) {
     deps.rollouts.event(rolloutId, "promoted");
     if (candidate !== undefined) scheduleRecycle(candidate);
 
-    // 6. Drain and destroy the old instance. The pointer has moved, so nothing after this can fail the rollout.
+    // 6. Drain and destroy the old instance. The pointer has moved, so nothing after this can fail the rollout. A destroy the runtime rejected
+    // is not a failure of the release: the guest keeps its slot and is retried in the background (`cleanupPending`).
+    let cleanupPending = false;
     try {
-      if (old !== undefined && old !== candidate) await drainAndDestroy(old);
+      if (old !== undefined && old !== candidate) cleanupPending = !(await drainAndDestroy(old));
       deps.rollouts.event(rolloutId, "drained");
     } finally {
       try {
@@ -1120,7 +1216,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         emit({ event: "rollout_write_failed", projectId });
       }
     }
-    return { ok: true, changed: moved.changed, release: deps.releases.current(projectId), rolloutId };
+    return { ok: true, changed: moved.changed, release: deps.releases.current(projectId), rolloutId, ...(cleanupPending ? { cleanupPending: true as const } : {}) };
   }
 
   /** Stops every preview instance of the project (the previews stay, paused; `restartPreview` brings one back). */
@@ -1206,6 +1302,30 @@ export function createSupervisor(deps: SupervisorDeps) {
    * `rolloutExclusive` for the public calls: a project has at most one running and one queued call, so one caller
    * cannot pile up an unbounded queue behind a slow candidate; the next is refused at once.
    */
+  /**
+   * Idempotent publish: asking for the digest that is already live (whatever `expectedCurrentDigest` says, like the release
+   * store) answers success at once, `changed: false` and no rollout, without queueing behind the project's other rollouts (so it is never
+   * `rollout_in_progress`). A first publish cannot get here (a live digest means a release exists, so there is no first-publish wipe).
+   * It is the committed pointer that is reported: a rollout that is running right now is not waited for and may still move it.
+   * A dynamic release whose instance is not healthy is NOT already live: that call goes on to repair it (a `recycle` rollout).
+   * Everything is read again after the one `await`, so what is returned was true at the moment it is returned.
+   */
+  async function alreadyLive(projectId: string, digest: string): Promise<RolloutOutcome | undefined> {
+    if (closed || retiredProjects.has(projectId) || deps.releases.current(projectId)?.digest !== digest) return undefined;
+    const desc = await descriptorOf(projectId, digest);
+    if (desc === "artifact_not_found" || closed || retiredProjects.has(projectId)) return undefined;
+    const current = deps.releases.current(projectId);
+    if (current?.digest !== digest) return undefined;
+    if (desc !== undefined && !supervisorHealthy(projectId)) return undefined;
+    return { ok: true, changed: false, release: current, rolloutId: undefined };
+  }
+
+  function supervisorHealthy(projectId: string): boolean {
+    const route = routes.get(projectId);
+    const live = route === undefined ? undefined : lives.get(route.instanceId);
+    return live !== undefined && live.state === "ready";
+  }
+
   async function rolloutCall(projectId: string, work: () => Promise<RolloutOutcome>): Promise<RolloutOutcome> {
     const outstanding = outstandingCalls.get(projectId) ?? 0;
     if (outstanding >= MAX_QUEUED_ROLLOUT_CALLS) return { ok: false, reason: "rollout_in_progress" };
@@ -1383,7 +1503,9 @@ export function createSupervisor(deps: SupervisorDeps) {
     },
 
     /** Publishes `digest`: starts a candidate, health-gates it, moves the pointer, swaps routes, drains the old one. */
-    publish(args: { readonly projectId: string; readonly digest: string; readonly expectedCurrentDigest: string | null; readonly direct?: boolean }): Promise<RolloutOutcome> {
+    async publish(args: { readonly projectId: string; readonly digest: string; readonly expectedCurrentDigest: string | null; readonly direct?: boolean }): Promise<RolloutOutcome> {
+      const already = await alreadyLive(args.projectId, args.digest);
+      if (already !== undefined) return already;
       return rolloutCall(args.projectId, async () => {
         const current = deps.releases.current(args.projectId);
         if (current?.digest === args.digest && this.productionHealthy(args.projectId)) {
@@ -1421,10 +1543,31 @@ export function createSupervisor(deps: SupervisorDeps) {
       });
     },
 
+    /**
+     * A project deletion: from now on nothing new is started for the project (rollouts answer `project_not_found`, previews `unknown`);
+     * waits for the project's running rollout to end (it holds the project lock) and then destroys every instance of the project,
+     * production and previews, and drops its routes, so nothing serves it. Repeating it is a no-op. It does not touch the stores.
+     */
+    async retireProject(projectId: string): Promise<boolean> {
+      retiredProjects.add(projectId);
+      let allGone = true;
+      await rolloutExclusive(projectId, async () => {
+        for (const live of [...lives.values()]) {
+          if (live.projectId !== projectId || isClosed(live)) continue;
+          if (!(await retire(live, { status: "destroyed", event: "destroyed", note: "the project was deleted" }))) allGone = false;
+        }
+        routes.delete(projectId);
+        pendingRoutes.delete(projectId);
+        // Guests whose destroy was rejected earlier (a repeated call, or a rollout's old guest): try them now rather than wait for the timer.
+        for (const entry of [...pendingDestroys.values()]) {
+          if (entry.projectId === projectId && !(await retryDestroy(entry))) allGone = false;
+        }
+      });
+      return allGone;
+    },
+
     productionHealthy(projectId: string): boolean {
-      const route = routes.get(projectId);
-      const live = route === undefined ? undefined : lives.get(route.instanceId);
-      return live !== undefined && live.state === "ready";
+      return supervisorHealthy(projectId);
     },
 
     routeFor,
@@ -1478,7 +1621,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       }
       return {
         instances,
-        capacity: { used: lives.size, max: config.maxInstances, memoryMiB: memoryInUse(), maxMemoryMiB: config.maxMemoryMiB },
+        capacity: { used: slotsInUse(), max: config.maxInstances, memoryMiB: memoryInUse(), maxMemoryMiB: config.maxMemoryMiB },
         unfinishedRollouts: unfinished,
         reconciled,
       };
@@ -1494,6 +1637,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     async close(): Promise<void> {
       closed = true;
       for (const live of lives.values()) clearTimers(live);
+      for (const entry of pendingDestroys.values()) entry.cancel?.();
       await Promise.allSettled([...backgroundTasks]);
     },
   };

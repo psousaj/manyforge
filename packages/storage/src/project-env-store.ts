@@ -1,6 +1,6 @@
 import { MAX_ENV_NAMES, envNameProblem } from "@manyforge/artifacts";
 import { contextAad, type SecretBox } from "@manyforge/secrets";
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 import { clientOf, type StorageDb } from "./database";
 import { ENV_SCOPES, projectEnvRevisions, projectEnvValues, projects, type EnvScope } from "./schema";
 
@@ -258,7 +258,7 @@ export class ProjectEnvStore {
 
     return this.#db.transaction(
       (tx) => {
-        const project = tx.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get();
+        const project = tx.select({ id: projects.id }).from(projects).where(and(eq(projects.id, projectId), isNull(projects.deletingAt))).get();
         if (project === undefined) throw new EnvError("project_not_found", "project not found");
         // Check every expectation before writing anything, so a conflict in one scope changes none.
         for (const scope of scopes) {
@@ -298,6 +298,26 @@ export class ProjectEnvStore {
           preview: this.#scopeView(tx, projectId, "preview"),
           production: this.#scopeView(tx, projectId, "production"),
         };
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  /**
+   * A project deletion: removes every revision and value of every scope. Only a project that is being deleted may have its newest or pinned
+   * revisions deleted (migration 0025 relaxes exactly those guards for it); a live project's call is refused by the database. The caller
+   * has stopped every instance first. Idempotent. Returns how many revisions were removed.
+   */
+  deleteAllForProject(projectId: string): number {
+    this.#projectId(projectId);
+    return this.#db.transaction(
+      (tx) => {
+        tx.delete(projectEnvValues).where(eq(projectEnvValues.projectId, projectId)).run();
+        return tx
+          .delete(projectEnvRevisions)
+          .where(eq(projectEnvRevisions.projectId, projectId))
+          .returning({ revision: projectEnvRevisions.revision })
+          .all().length;
       },
       { behavior: "immediate" },
     );

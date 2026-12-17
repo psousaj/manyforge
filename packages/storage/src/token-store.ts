@@ -100,7 +100,7 @@ export class TokenStore {
     if (typeof projectId !== "string" || !PROJECT_ID.test(projectId)) {
       throw new RangeError("projectId is not a valid identifier");
     }
-    const project = this.#db.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get();
+    const project = this.#db.select({ id: projects.id }).from(projects).where(and(eq(projects.id, projectId), isNull(projects.deletingAt))).get();
     if (!project) return { ok: false, error: { code: "project_not_found", projectId } };
     const secret = generateSecret();
     this.#db
@@ -125,6 +125,17 @@ export class TokenStore {
         .returning({ tokenHash: apiTokens.tokenHash })
         .all().length > 0
     );
+  }
+
+  /** Revokes every live token scoped to the project (a project deletion). Returns how many were live. Idempotent. */
+  revokeForProject(projectId: string): number {
+    if (typeof projectId !== "string" || !PROJECT_ID.test(projectId)) throw new RangeError("projectId is not a valid identifier");
+    return this.#db
+      .update(apiTokens)
+      .set({ revokedAt: sql`max(${apiTokens.createdAt}, ${this.#now()})` })
+      .where(and(eq(apiTokens.projectId, projectId), isNull(apiTokens.revokedAt)))
+      .returning({ tokenHash: apiTokens.tokenHash })
+      .all().length;
   }
 
   /** The scope of a live token, or undefined for malformed, unknown or revoked secrets. */

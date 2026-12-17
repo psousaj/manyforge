@@ -743,7 +743,8 @@ describe("migration 0001", () => {
 
   function snapshot(sqlite: Database) {
     return {
-      projects: sqlite.query("SELECT * FROM projects ORDER BY id").all(),
+      // The columns of 0000 only: later migrations add the project deletion marks (0025), NULL on every existing row.
+      projects: sqlite.query("SELECT id, created_at FROM projects ORDER BY id").all(),
       deployments: sqlite.query("SELECT * FROM deployments ORDER BY id").all(),
       transitions: sqlite.query("SELECT * FROM deployment_transitions ORDER BY deployment_id, seq").all(),
     };

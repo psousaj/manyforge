@@ -86,7 +86,7 @@ export type EnvListing = { scopes: EnvScopeInfo[] };
  */
 export type EnvUpdated = EnvListing & {
   updated: EnvScopeName[];
-  rollout?: { rolloutId: string | null; state: RolloutState | "queued"; pending?: true } | null;
+  rollout?: { rolloutId: string | null; state: RolloutState | "queued"; pending?: true; cleanupPending?: true } | null;
 };
 export type EnvUpdate = {
   /** `both` creates one new revision in each scope. */
@@ -135,6 +135,8 @@ export type ReleaseChange = {
   siteUrl: string | null;
   /** The rollout that did it (dynamic hosting); `null` when nothing was rolled out; absent from a server without dynamic hosting. */
   rolloutId?: string | null;
+  /** The release is committed and routed; destruction of the previous instance's VM was rejected and is retried in the background (it holds its capacity slot until it is gone). */
+  cleanupPending?: true;
   pending?: false;
 };
 export type RolloutInfo = {
@@ -782,7 +784,12 @@ export function createClient(options: ClientOptions) {
         if (o.rollout === null) result.rollout = null;
         else {
           const r = rec(o.rollout, "rollout");
-          result.rollout = { rolloutId: nullableStr(r, "rolloutId"), state: oneOf(r, "state", [...ROLLOUT_STATES, "queued"] as const), ...(reply.status === 202 ? { pending: true as const } : {}) };
+          result.rollout = {
+            rolloutId: nullableStr(r, "rolloutId"),
+            state: oneOf(r, "state", [...ROLLOUT_STATES, "queued"] as const),
+            ...(reply.status === 202 ? { pending: true as const } : {}),
+            ...(r.cleanupPending === true ? { cleanupPending: true as const } : {}),
+          };
         }
       }
       return result;
@@ -1112,6 +1119,19 @@ export function createClient(options: ClientOptions) {
       return appDatabaseView((await json("POST", `/v1/projects/${segment}/database/quota`, { quotaBytes }, opts)).json);
     },
 
+    /**
+     * Operator-only (an admin API token) and **destructive and irreversible**: deletes the whole project, its app database, its Auth data,
+     * its environment values, its domains and its running instances, and revokes its tokens. `confirm` must be the project id. The project
+     * id and its preview slugs stay reserved forever. Resolves when everything is gone. `project_deletion_failed` (502) and
+     * `project_deletion_timeout` (504) mean the project is marked as being deleted (it refuses new work) and repeating the same call
+     * finishes the job. A deleted project answers `project_not_found` (404), like one that never existed.
+     */
+    async deleteProject(projectId: string, confirm: string, opts?: RequestOptions): Promise<void> {
+      const segment = projectSegment(projectId);
+      if (typeof confirm !== "string" || confirm.length === 0) invalidArgument("confirm must be the project id");
+      await json("DELETE", `/v1/projects/${segment}`, { confirm }, opts, rolloutTimeoutMs);
+    },
+
     /** Operator-only and destructive: drops the project's database and role (the data cannot be recovered). Repeat after a timeout to finish. */
     async deleteDatabase(projectId: string, opts?: RequestOptions): Promise<void> {
       const segment = projectSegment(projectId);
@@ -1283,6 +1303,10 @@ function releaseChange(value: unknown): ReleaseChange {
   const o = rec(value, "release");
   const change: ReleaseChange = { digest: str(o, "digest"), seq: int(o, "seq"), changed: bool(o, "changed"), at: str(o, "at"), siteUrl: nullableStr(o, "siteUrl") };
   if (Object.hasOwn(o, "rolloutId")) change.rolloutId = nullableStr(o, "rolloutId");
+  if (Object.hasOwn(o, "cleanupPending")) {
+    if (o.cleanupPending !== true) return invalidResponse("cleanupPending");
+    change.cleanupPending = true;
+  }
   return change;
 }
 

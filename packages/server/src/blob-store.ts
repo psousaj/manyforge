@@ -20,6 +20,12 @@ export type ArtifactStoreRuntime = {
   readonly object?: ObjectArtifactStore;
   /** Where blobs live, for the start-up banner; never includes credentials. */
   readonly description: string;
+  /**
+   * Removes every artifact of a project. Only the filesystem store has it: its artifacts are per project. The object store has
+   * none: its blobs are content-addressed and shared by every project (ADR 0011), and the backend can neither list nor delete, so a
+   * deleted project's manifests and blobs stay in the bucket until a garbage collection (which needs reference counting).
+   */
+  readonly removeProject?: (projectId: string) => Promise<void>;
 };
 
 export type OpenArtifactStoreOptions = {
@@ -43,7 +49,8 @@ export async function openConfiguredArtifactStore(
   const log = options.log ?? ((line: string) => console.error(line));
   const blob = config.blobStore;
   if (blob === undefined) {
-    return { store: await openArtifactStore({ root: storeRoot, limits }), description: "filesystem" };
+    const store = await openArtifactStore({ root: storeRoot, limits });
+    return { store, description: "filesystem", removeProject: (projectId) => store.removeProject(projectId) };
   }
   const backend =
     options.backend ??

@@ -1809,6 +1809,131 @@ DROP TRIGGER IF EXISTS managed_preview_retries_guard_update;
 DROP TABLE managed_preview_retries;
 `,
   },
+  {
+    id: "0025_project_deletion",
+    // Project deletion is a tombstone: the `projects` row stays (every history table references it with ON DELETE RESTRICT, release
+    // history and the preview slug reservations are permanent) and gets two one-way timestamps. `deleting_at` is written first and is the
+    // durable "being deleted" mark: from then on every store refuses to create anything for the project and the gateway serves nothing.
+    // `deleted_at` is written last, when every step finished. Both are immutable once set; `deleted_at` needs `deleting_at`.
+    //
+    // Only for a project that is being deleted, the delete triggers of the tables that hold the project's own secrets and configuration
+    // are relaxed: the sealed environment values (previously protected as the newest/pinned revision) and the Auth configuration row.
+    // Every other append-only guard (release history, production pointers, runtime instances, rollouts, tokens, domains, previews,
+    // slug reservations, artifact runtimes) is unchanged: those rows are tombstoned or left as history, never deleted.
+    sql: `
+ALTER TABLE projects ADD COLUMN deleting_at INTEGER CHECK (deleting_at IS NULL OR deleting_at >= 0);
+ALTER TABLE projects ADD COLUMN deleted_at INTEGER CHECK (deleted_at IS NULL OR deleted_at >= 0);
+
+CREATE TRIGGER projects_guard_update
+BEFORE UPDATE ON projects
+WHEN NEW.id <> OLD.id
+  OR NEW.created_at <> OLD.created_at
+  OR (OLD.deleting_at IS NOT NULL AND NEW.deleting_at IS NOT OLD.deleting_at)
+  OR (OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NOT OLD.deleted_at)
+  OR (NEW.deleted_at IS NOT NULL AND (NEW.deleting_at IS NULL OR NEW.deleted_at < NEW.deleting_at))
+BEGIN
+  SELECT RAISE(ABORT, 'projects: identity is immutable and deletion only moves forward');
+END;
+
+DROP TRIGGER project_env_revisions_guard_delete;
+CREATE TRIGGER project_env_revisions_guard_delete
+BEFORE DELETE ON project_env_revisions
+WHEN OLD.revision >= (SELECT max(revision) FROM project_env_revisions WHERE project_id = OLD.project_id AND scope = OLD.scope)
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id AND deleting_at IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_revisions: the newest revision is never deleted');
+END;
+
+DROP TRIGGER project_env_revisions_gate_delete;
+CREATE TRIGGER project_env_revisions_gate_delete
+BEFORE DELETE ON project_env_revisions
+WHEN NOT EXISTS (
+  SELECT 1 FROM project_env_prune_gate
+  WHERE id = 1 AND project_id = OLD.project_id AND scope = OLD.scope AND OLD.revision < keep_from
+)
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id AND deleting_at IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_revisions: deletion only through the prune gate');
+END;
+
+DROP TRIGGER project_env_revisions_pinned;
+CREATE TRIGGER project_env_revisions_pinned
+BEFORE DELETE ON project_env_revisions
+WHEN (
+    EXISTS (
+      SELECT 1 FROM runtime_instances
+      WHERE project_id = OLD.project_id AND env_revision = OLD.revision
+        AND kind = OLD.scope AND status NOT IN ('failed', 'lost', 'destroyed')
+    )
+    OR (OLD.scope = 'production' AND EXISTS (
+      SELECT 1 FROM runtime_rollouts
+      WHERE project_id = OLD.project_id AND env_revision = OLD.revision AND status IN ('starting', 'candidate_ready', 'switched')
+    ))
+    OR (OLD.scope = 'production' AND OLD.revision = (
+      SELECT env_revision FROM runtime_rollouts
+      WHERE project_id = OLD.project_id AND status = 'completed'
+      ORDER BY created_at DESC, id DESC LIMIT 1
+    ))
+  )
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id AND deleting_at IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_revisions: a revision used by a live instance or rollout is pinned');
+END;
+
+DROP TRIGGER project_env_values_guard_delete;
+CREATE TRIGGER project_env_values_guard_delete
+BEFORE DELETE ON project_env_values
+WHEN OLD.revision >= (SELECT max(revision) FROM project_env_revisions WHERE project_id = OLD.project_id AND scope = OLD.scope)
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id AND deleting_at IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values: the newest revision is never deleted');
+END;
+
+DROP TRIGGER project_env_values_gate_delete;
+CREATE TRIGGER project_env_values_gate_delete
+BEFORE DELETE ON project_env_values
+WHEN NOT EXISTS (
+  SELECT 1 FROM project_env_prune_gate
+  WHERE id = 1 AND project_id = OLD.project_id AND scope = OLD.scope AND OLD.revision < keep_from
+)
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id AND deleting_at IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values: deletion only through the prune gate');
+END;
+
+DROP TRIGGER project_env_values_pinned;
+CREATE TRIGGER project_env_values_pinned
+BEFORE DELETE ON project_env_values
+WHEN (
+    EXISTS (
+      SELECT 1 FROM runtime_instances
+      WHERE project_id = OLD.project_id AND env_revision = OLD.revision
+        AND kind = OLD.scope AND status NOT IN ('failed', 'lost', 'destroyed')
+    )
+    OR (OLD.scope = 'production' AND EXISTS (
+      SELECT 1 FROM runtime_rollouts
+      WHERE project_id = OLD.project_id AND env_revision = OLD.revision AND status IN ('starting', 'candidate_ready', 'switched')
+    ))
+    OR (OLD.scope = 'production' AND OLD.revision = (
+      SELECT env_revision FROM runtime_rollouts
+      WHERE project_id = OLD.project_id AND status = 'completed'
+      ORDER BY created_at DESC, id DESC LIMIT 1
+    ))
+  )
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id AND deleting_at IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'project_env_values: a revision used by a live instance or rollout is pinned');
+END;
+
+DROP TRIGGER project_auth_no_delete;
+CREATE TRIGGER project_auth_no_delete
+BEFORE DELETE ON project_auth
+WHEN NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id AND deleting_at IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'project_auth rows are never deleted');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

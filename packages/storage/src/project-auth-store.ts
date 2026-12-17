@@ -1,4 +1,4 @@
-import { and, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import type { StorageDb } from "./database";
 import { projectAuth, projectAuthProviders, projects, type AuthProvider, AUTH_PROVIDERS } from "./schema";
 
@@ -65,7 +65,7 @@ export class ProjectAuthStore {
       (tx): EnsureIntentResult => {
         const existing = tx.select().from(projectAuth).where(eq(projectAuth.projectId, projectId)).get();
         if (existing) return { ok: true, row: existing, created: false };
-        const project = tx.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get();
+        const project = tx.select({ id: projects.id }).from(projects).where(and(eq(projects.id, projectId), isNull(projects.deletingAt))).get();
         if (!project) return { ok: false, error: { code: "project_not_found", projectId } };
         const intent = build();
         const now = this.#now();
@@ -232,6 +232,23 @@ export class ProjectAuthStore {
       .where(eq(projectAuthProviders.projectId, projectId))
       .orderBy(projectAuthProviders.provider)
       .all();
+  }
+
+  /**
+   * A project deletion: removes the provider credentials and then the configuration row itself. The row's delete trigger (migration 0025)
+   * allows this only for a project that is being deleted. The caller has already disabled auth and dropped its PostgreSQL objects.
+   * Idempotent. Returns whether a configuration row was removed.
+   */
+  deleteForProject(projectId: string): boolean {
+    return this.#db.transaction(
+      (tx) => {
+        tx.delete(projectAuthProviders).where(eq(projectAuthProviders.projectId, projectId)).run();
+        return (
+          tx.delete(projectAuth).where(eq(projectAuth.projectId, projectId)).returning({ projectId: projectAuth.projectId }).all().length > 0
+        );
+      },
+      { behavior: "immediate" },
+    );
   }
 
   removeProvider(projectId: string, provider: AuthProvider): boolean {

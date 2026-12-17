@@ -151,7 +151,7 @@ export class ProjectAppDatabaseStore {
           .where(and(eq(projectAppDatabases.projectId, projectId), eq(projectAppDatabases.scope, scope)))
           .get();
         if (existing) return { ok: true, row: existing, created: false };
-        const project = tx.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get();
+        const project = tx.select({ id: projects.id }).from(projects).where(and(eq(projects.id, projectId), isNull(projects.deletingAt))).get();
         if (!project) return { ok: false, error: { code: "project_not_found", projectId } };
         const intent = build();
         const now = this.#now();

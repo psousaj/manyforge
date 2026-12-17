@@ -248,5 +248,15 @@ export async function openArtifactStore(options: {
     return { body: async () => Bun.file(file) };
   }
 
-  return { commit, lookup, open };
+  async function removeProject(projectIdInput: string): Promise<void> {
+    const projectId = validateProjectId(projectIdInput);
+    const projectDirectory = join(artifactsDirectory, projectId);
+    const stat = await lstatOrUndefined(projectDirectory, () => corrupt("project directory is invalid"));
+    if (!stat) return;
+    // Never follow a link out of the store: only a real directory of this store is removed.
+    if (!stat.isDirectory()) corrupt("project directory is not a real directory");
+    await rm(projectDirectory, { recursive: true, force: true });
+  }
+
+  return { commit, lookup, open, removeProject };
 }

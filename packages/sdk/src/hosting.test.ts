@@ -105,6 +105,29 @@ describe("dynamic hosting through the SDK", () => {
     expect([(forbidden as ManyForgeApiError).status, (forbidden as ManyForgeApiError).code]).toEqual([403, "forbidden"]);
   });
 
+  test("publish reports cleanupPending when the old instance could not be destroyed, and the live digest again is rolloutId null", async () => {
+    const v1 = await upload("v1");
+    await agent.createPreview(projectId, v1, 3600);
+    expect(((await agent.publish(projectId, v1, null)) as ReleaseChange).changed).toBe(true);
+    const oldSandbox = [...env.hosting.world.sandboxes.values()][0]!;
+    const v2 = await upload("v2");
+    await agent.createPreview(projectId, v2, 3600);
+    env.hosting.world.beforeDestroy = (id) => {
+      env.hosting.world.failDestroy = id === oldSandbox.id;
+    };
+    const published = (await agent.publish(projectId, v2, v1)) as ReleaseChange;
+    expect(published).toMatchObject({ digest: v2, changed: true, cleanupPending: true });
+    env.hosting.world.beforeDestroy = undefined;
+    env.hosting.world.failDestroy = false;
+
+    const again = (await agent.publish(projectId, v2, v2)) as ReleaseChange;
+    expect(again).toMatchObject({ digest: v2, changed: false, rolloutId: null });
+    expect(again).not.toHaveProperty("cleanupPending");
+    // a malformed flag is refused, not passed on
+    rewrite = (path, json) => (/\/publish$/.test(path) ? { ...json, cleanupPending: false } : json);
+    await expect(agent.publish(projectId, v2, v2)).rejects.toBeInstanceOf(ManyForgeClientError);
+  });
+
   test("a rollout still running is a pending result, and update_env reports its apply rollout", async () => {
     const digest = await upload("v1");
     await agent.createPreview(projectId, digest, 3600);

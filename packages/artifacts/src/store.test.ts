@@ -603,3 +603,28 @@ describe("stored path errors", () => {
     expect((caught as { code?: string }).code).toBe("EACCES");
   });
 });
+
+describe("removeProject", () => {
+  test("removes only that project's artifacts; a repeat and an unknown project are no-ops; the other project is intact", async () => {
+    const mine = await commit();
+    await commit(files, { projectId: "proj-2" });
+    expect(existsSync(join(root, "artifacts", PROJECT))).toBe(true);
+    await store.removeProject(PROJECT);
+    expect(existsSync(join(root, "artifacts", PROJECT))).toBe(false);
+    expect(await store.lookup(PROJECT, mine.artifact.digest)).toBeUndefined();
+    await store.removeProject(PROJECT); // nothing left: fine
+    await store.removeProject("proj-never"); // never existed: fine
+    expect(existsSync(join(root, "artifacts", "proj-2"))).toBe(true);
+    expect((await store.lookup("proj-2", mine.artifact.digest))?.digest).toBe(mine.artifact.digest);
+  });
+
+  test("a malformed id is refused, and a symlink standing in for the project directory is corrupt and is not followed", async () => {
+    await expect(store.removeProject("../escape")).rejects.toBeInstanceOf(ArtifactStoreError);
+    const victim = join(workDir, "victim");
+    await mkdir(victim);
+    await writeFile(join(victim, "keep.txt"), "keep");
+    await symlink(victim, join(root, "artifacts", "linked"));
+    await expect(store.removeProject("linked")).rejects.toBeInstanceOf(ArtifactStoreError);
+    expect(await readFile(join(victim, "keep.txt"), "utf8")).toBe("keep");
+  });
+});

@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import {
   receiveDeployment,
   transitionDeployment,
@@ -83,6 +83,8 @@ export type ApplyEventResult =
 export type DeploymentStoreOptions = {
   /** Identifier source; defaults to prefixed random UUIDs. Injectable for tests. */
   readonly generateId?: (prefix: "prj" | "dep") => string;
+  /** Trusted epoch-millisecond clock for the project deletion marks; defaults to `Date.now`. */
+  readonly clock?: () => number;
 };
 
 type DeploymentRow = typeof deployments.$inferSelect;
@@ -134,23 +136,68 @@ function toDomain(row: DeploymentRow, history: readonly TransitionRow[]): Deploy
 export class DeploymentStore {
   readonly #db: StorageDb;
   readonly #generateId: (prefix: "prj" | "dep") => string;
+  readonly #clock: () => number;
 
   constructor(db: StorageDb, options: DeploymentStoreOptions = {}) {
     this.#db = db;
     this.#generateId = options.generateId ?? defaultGenerateId;
+    this.#clock = options.clock ?? Date.now;
   }
 
   createProject(input: { readonly at: string }): CreateProjectResult {
     const row = { id: this.#generateId("prj"), createdAt: input.at };
-    this.#db.insert(projects).values(row).run();
+    // Only the two columns every schema version has: the deletion marks (migration 0025) start NULL by default.
+    this.#db.run(sql`INSERT INTO projects (id, created_at) VALUES (${row.id}, ${row.createdAt})`);
     return row;
   }
 
-  /** True when the project row exists. Malformed ids are simply absent. */
+  /**
+   * Where a project is in its life: `live`, `deleting` (the deletion began and is not finished: nothing may be created for it and a
+   * repeated deletion resumes), `deleted` (finished; the row stays as a tombstone) or `undefined` for an unknown or malformed id.
+   */
+  projectLifecycle(projectId: string): "live" | "deleting" | "deleted" | undefined {
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return undefined;
+    const row = this.#db
+      .select({ deletingAt: projects.deletingAt, deletedAt: projects.deletedAt })
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .get();
+    if (row === undefined) return undefined;
+    if (row.deletedAt !== null) return "deleted";
+    return row.deletingAt === null ? "live" : "deleting";
+  }
+
+  /**
+   * Durably marks a live project as being deleted (the first step of a project deletion). Idempotent: an already marked project keeps its
+   * first mark. Returns the state after the call, or `undefined` for an unknown project.
+   */
+  beginProjectDeletion(projectId: string): "deleting" | "deleted" | undefined {
+    const state = this.projectLifecycle(projectId);
+    if (state === undefined) return undefined;
+    if (state === "live") {
+      const now = this.#clock();
+      if (!Number.isSafeInteger(now) || now < 0) throw new RangeError("clock() must return a non-negative safe integer of epoch milliseconds");
+      this.#db.update(projects).set({ deletingAt: now }).where(and(eq(projects.id, projectId), isNull(projects.deletingAt))).run();
+    }
+    return this.projectLifecycle(projectId) === "deleted" ? "deleted" : "deleting";
+  }
+
+  /** The last step: records that every other step finished. Only a project that is being deleted can be completed. Idempotent. */
+  completeProjectDeletion(projectId: string): boolean {
+    const now = this.#clock();
+    this.#db
+      .update(projects)
+      .set({ deletedAt: sql`max(${projects.deletingAt}, ${now})` })
+      .where(and(eq(projects.id, projectId), isNotNull(projects.deletingAt), isNull(projects.deletedAt)))
+      .run();
+    return this.projectLifecycle(projectId) === "deleted";
+  }
+
+  /** True when the project exists and is live (not being deleted). Malformed ids are simply absent. */
   projectExists(projectId: string): boolean {
     if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return false;
     return (
-      this.#db.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)).get() !== undefined
+      this.#db.select({ id: projects.id }).from(projects).where(and(eq(projects.id, projectId), isNull(projects.deletingAt))).get() !== undefined
     );
   }
 
@@ -167,6 +214,8 @@ export class DeploymentStore {
         const project = tx
           .select({ id: projects.id })
           .from(projects)
+          // No deletion filter: this legacy path (source deployments, unreachable over REST) also runs on schemas older than 0025, and a
+          // deleting project has no way in here (its routes answer 404 first).
           .where(eq(projects.id, input.projectId))
           .get();
         if (!project) {

@@ -55,7 +55,13 @@ export interface ArtifactStoreOf<D extends ArtifactDescriptor> {
   open(descriptor: ArtifactDescriptor, entry: ArtifactEntry): Promise<ArtifactFile>;
 }
 
-/** The filesystem store (`openArtifactStore`). */
-export type ArtifactStore = ArtifactStoreOf<FilesystemArtifactDescriptor>;
+/** The filesystem store (`openArtifactStore`): its artifacts are per project, so a project's can be removed. */
+export type ArtifactStore = ArtifactStoreOf<FilesystemArtifactDescriptor> & {
+  /**
+   * Removes every artifact of the project (its directory under `artifacts/`). Nothing is shared with another project in this store.
+   * Idempotent: a project with no artifacts is a no-op. Refuses (`corrupt-store`) a project path that is not a real directory.
+   */
+  removeProject(projectId: string): Promise<void>;
+};
 /** What the server and the gateways need: any backend. A filesystem store is assignable to it. */
 export type AnyArtifactStore = ArtifactStoreOf<ArtifactDescriptor>;
