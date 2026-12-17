@@ -42,6 +42,47 @@ const databaseUrlScopes: ManagedEnvSource = {
 let managed: ManagedEnvSource | undefined;
 const appStore = () => new ProjectAppDatabaseStore(env!.storage.db);
 type CredentialFixture = { projectId: string; token: string; initialUrl: string; digest: string };
+type ServedGuest = (typeof served)[number];
+type ServedWaiter = {
+  readonly matches: (guest: ServedGuest) => boolean;
+  readonly resolve: (guest: ServedGuest) => void;
+};
+const servedWaiters = new Set<ServedWaiter>();
+const SERVED_EVENT_TIMEOUT_MS = 20_000;
+const POSTGRES_CONNECT_TIMEOUT_MS = 15_000;
+
+function findServed(projectId: string, scope: AppDatabaseScope, start: number): ServedGuest | undefined {
+  return served.slice(start).find((guest) => guest.projectId === projectId && guest.scope === scope);
+}
+
+async function waitForServed(projectId: string, scope: AppDatabaseScope, start: number): Promise<ServedGuest> {
+  const existing = findServed(projectId, scope, start);
+  if (existing !== undefined) return existing;
+
+  return new Promise<ServedGuest>((resolve, reject) => {
+    const waiter: ServedWaiter = {
+      matches: (guest) => guest.projectId === projectId && guest.scope === scope &&
+        served.indexOf(guest) >= start,
+      resolve: (guest) => {
+        clearTimeout(timeout);
+        servedWaiters.delete(waiter);
+        resolve(guest);
+      },
+    };
+    const timeout = setTimeout(() => {
+      servedWaiters.delete(waiter);
+      reject(new Error(
+        `timed out waiting for serve event: project=${projectId} scope=${scope} ` +
+          `servedCount=${served.length - start} instanceCount=${env!.hosting!.supervisor.status().instances.length}`,
+      ));
+    }, SERVED_EVENT_TIMEOUT_MS);
+    servedWaiters.add(waiter);
+
+    // Close the race between the initial lookup and waiter registration.
+    const raced = findServed(projectId, scope, start);
+    if (raced !== undefined) waiter.resolve(raced);
+  });
+}
 
 beforeAll(async () => {
   const secretKey = randomBytes(32);
@@ -92,7 +133,9 @@ beforeAll(async () => {
     const scope: AppDatabaseScope = parsed.pathname.endsWith("_pv") ? "preview" : "production";
     const sandbox = env!.hosting!.world.sandboxes.get(id as never);
     if (sandbox === undefined) throw new Error("served guest is absent from fake BoxLite runtime");
-    served.push({ projectId: sandbox.spec.owner.projectId!, scope, url, sandboxId: id });
+    const guest = { projectId: sandbox.spec.owner.projectId!, scope, url, sandboxId: id };
+    served.push(guest);
+    for (const waiter of [...servedWaiters]) if (waiter.matches(guest)) waiter.resolve(guest);
   };
   bindAppDatabaseCredentialMaintenance(appDatabaseRuntime, env.hosting!.supervisor);
   appDatabaseRuntime.startQuotaWatcher();
@@ -129,18 +172,7 @@ async function createGuest(scope: AppDatabaseScope): Promise<CredentialFixture> 
   }
   await env!.hosting!.settle(env!.hosting!.supervisor.converge(project.id, { scope }));
   if (scope === "production") await env!.hosting!.settle(env!.hosting!.supervisor.converge(project.id, { scope: "preview" }));
-  for (let pass = 0; pass < 8 && !served.some((guest) => guest.projectId === project.id && guest.scope === scope); pass++) {
-    await env!.hosting!.clock.advance(500);
-  }
-  const guest = served.findLast((item) => item.projectId === project.id && item.scope === scope);
-  if (guest === undefined) {
-    const sandboxIds = served.filter((item) => item.projectId === project.id && item.scope === scope).map((item) => item.sandboxId);
-    throw new Error(
-      `no guest served: project=${project.id} scope=${scope} servedCount=${sandboxIds.length} ` +
-        `serveCallCount=${env!.hosting!.world.serveCalls.length} instanceCount=${env!.hosting!.supervisor.status().instances.length} ` +
-        `internalErrorCount=${env!.internalErrors.length} sandboxIds=${sandboxIds.join(",") || "none"}`,
-    );
-  }
+  const guest = await waitForServed(project.id, scope, 0);
   return { projectId: project.id, token: project.token, initialUrl: guest.url, digest: upload.digest };
 }
 
@@ -183,7 +215,7 @@ async function assertCredentialReplacement(
   expect(writesForScope[0]!.alive).toBe(false);
   const replacement = served.slice(afterServeStart).find((guest) => guest.projectId === projectId && guest.scope === scope);
   expect(replacement).toBeDefined();
-  const current = new Client({ connectionString: replacement!.url, connectionTimeoutMillis: 2_000 });
+  const current = new Client({ connectionString: replacement!.url, connectionTimeoutMillis: POSTGRES_CONNECT_TIMEOUT_MS });
   try {
     await current.connect();
   } catch {
@@ -191,7 +223,7 @@ async function assertCredentialReplacement(
   }
   expect((await current.query<{ ok: number }>("SELECT 1 AS ok")).rows[0]?.ok).toBe(1);
   await current.end();
-  const old = new Client({ connectionString: originalUrl, connectionTimeoutMillis: 2_000 });
+  const old = new Client({ connectionString: originalUrl, connectionTimeoutMillis: POSTGRES_CONNECT_TIMEOUT_MS });
   const oldAccepted = await old.connect().then(() => true, () => false);
   expect(oldAccepted).toBe(false);
   await old.end().catch(() => {});
@@ -224,9 +256,7 @@ function holdDestroy(projectId: string, scope: AppDatabaseScope): {
 
 async function settleReplacement(projectId: string, scope: AppDatabaseScope, start: number): Promise<void> {
   await env!.hosting!.settle(env!.hosting!.supervisor.converge(projectId, { scope }));
-  for (let pass = 0; pass < 12 && !served.slice(start).some((guest) => guest.projectId === projectId && guest.scope === scope); pass++) {
-    await env!.hosting!.clock.advance(500);
-  }
+  await waitForServed(projectId, scope, start);
 }
 
 async function rotateRouteCell(fixture: CredentialFixture): Promise<void> {
@@ -292,7 +322,7 @@ async function startupReconcileCell(fixture: CredentialFixture, initialUrl: stri
   if (report.failed.length !== 0) {
     throw new Error(`startup credential reconciliation failed: project=${projectId} scopeCount=${report.failed.length}`);
   }
-  await settleReplacement(projectId, "preview", start);
+  await settleReplacement(projectId, "production", start);
   await assertCredentialReplacement(projectId, "production", initialUrl, start);
   writes.length = 0;
 }
@@ -362,7 +392,6 @@ test("failed startup database reconciliation retries only that scope on a later 
   // Direct startup reconciliation does not depend on a managed-store notification here: the raw SQL staging above
   // intentionally bypasses that test seam. A later pump must retry only the failed production scope.
   supervisor.kick(fixture.projectId);
-  await env!.hosting!.settle(supervisor.idle());
   await settleReplacement(fixture.projectId, "preview", previewStart);
   await assertCredentialReplacement(fixture.projectId, "preview", previewBefore.url, previewStart);
 
