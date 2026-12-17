@@ -81,7 +81,7 @@ export const PRODUCTION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 export const PRODUCTION_RECYCLE_AFTER_MS = PRODUCTION_LIFETIME_MS - 60 * 60 * 1000; // 6 days 23 hours
 export const RECYCLE_RETRY_MS = 15 * 60 * 1000;
 /** A project may start this many previews per window (restarting a stopped one counts); more is `rate_limited`. */
-export const PREVIEW_STARTS_PER_WINDOW = 100;
+export const PREVIEW_STARTS_PER_WINDOW = 10;
 export const PREVIEW_START_WINDOW_MS = 10 * 60 * 1000;
 /** Per project: one running and one queued publish, rollback or env apply; anything more is `rollout_in_progress`. */
 export const MAX_QUEUED_ROLLOUT_CALLS = 2;
