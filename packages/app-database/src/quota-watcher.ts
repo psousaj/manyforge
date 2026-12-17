@@ -125,9 +125,14 @@ export class AppDatabaseQuotaWatcher {
     return this.#serialize(() => this.#withScopeLock(projectId, scope, async (client) => {
       const row = this.#store.get(projectId, scope);
       if (row === undefined || row.deletedAt !== null) return undefined;
-      if (!row.quotaSuspended && row.state !== "suspended") return row;
+      if (row.state !== "ready" && !row.quotaSuspended && row.state !== "suspended") return row;
       const sizeBytes = await this.#size(client, row.dbName);
       this.#store.recordSize(projectId, scope, sizeBytes);
+      if (!row.quotaSuspended && row.state !== "suspended") {
+        // A lowered quota applies at once: a ready database already at or over it is suspended now, not at the next pass.
+        if (sizeBytes >= row.quotaBytes) await this.#suspend(client, row);
+        return this.#store.get(projectId, scope);
+      }
       if (sizeBytes >= row.quotaBytes) return this.#store.get(projectId, scope);
       await this.#verifyProvenance(client, row);
       if (!this.#store.resume(projectId, scope)) return this.#store.get(projectId, scope);

@@ -332,9 +332,20 @@ chmod 0600 "$WORK/admin.headers"
 api() {
   local method=$1 path=$2 data=${3:-} out=$4 status request_timeout=${5:-40}
   if [[ -n "$data" ]]; then
-    status="$(curl -fsS --max-time "$request_timeout" -o "$out" -w '%{http_code}' -X "$method" "http://127.0.0.1:$HOST_PORT$path" -H "@$WORK/admin.headers" -H 'Content-Type: application/json' --data-binary "@$data")" || return 1
+    status="$(curl -sS --max-time "$request_timeout" -o "$out" -w '%{http_code}' -X "$method" "http://127.0.0.1:$HOST_PORT$path" -H "@$WORK/admin.headers" -H 'Content-Type: application/json' --data-binary "@$data")" || return 1
   else
     status="$(curl -sS --max-time "$request_timeout" -o "$out" -w '%{http_code}' -X "$method" "http://127.0.0.1:$HOST_PORT$path" -H "@$WORK/admin.headers")" || return 1
+  fi
+  if [[ "$status" -ge 400 ]]; then
+    # Only the fixed error code and details keys are printed (never values that could carry a credential).
+    python3 - "$out" "$method" "$path" "$status" >&2 <<'PY2' || true
+import json,sys
+try:
+    e=json.load(open(sys.argv[1])).get("error",{})
+    print(f"api {sys.argv[2]} {sys.argv[3]} -> {sys.argv[4]} code={e.get('code')} details_keys={sorted((e.get('details') or {}).keys())}")
+except Exception:
+    print(f"api {sys.argv[2]} {sys.argv[3]} -> {sys.argv[4]} (non-JSON body)")
+PY2
   fi
   printf '%s' "$status"
 }

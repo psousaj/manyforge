@@ -58,7 +58,7 @@ function fixture(initial = row(), failMeasure = false) {
         return { rows: [{ size_bytes: String(current.sizeBytes ?? 0) }] };
       }
       if (text.includes("ALTER ROLE") && text.includes("NOLOGIN")) roleLogin = false;
-      if (text.includes("ALTER ROLE") && text.includes("LOGIN")) roleLogin = true;
+      else if (text.includes("ALTER ROLE") && text.includes("LOGIN")) roleLogin = true;
       if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: roleLogin }] };
         if (text.includes("count(*)::text")) return { rows: [{ count: "0" }] };
         return { rows: [] };
@@ -255,6 +255,23 @@ describe("app database quota watcher", () => {
     expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
     expect(f.statements.some((statement) => statement.includes("pg_terminate_backend"))).toBe(true);
     expect(f.store.get()).toMatchObject({ state: "suspended", quotaSuspended: true });
+    await f.watcher.close();
+  });
+
+  test("an operator lowering the quota below the current size suspends at once, with one alert", async () => {
+    const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, 4 * 1024 * 1024));
+    await f.watcher.setQuota(projectId, "production", 2 * 1024 * 1024);
+    expect(f.store.get()).toMatchObject({ state: "suspended", quotaSuspended: true });
+    expect(f.events.filter((event) => event.startsWith("alert:"))).toEqual([`alert:${projectId}`]);
+    expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
+    await f.watcher.close();
+  });
+
+  test("an operator lowering the quota above the current size leaves a ready database open", async () => {
+    const f = fixture(row(DEFAULT_DATABASE_QUOTA_BYTES, 1024 * 1024));
+    await f.watcher.setQuota(projectId, "production", 2 * 1024 * 1024);
+    expect(f.store.get().state).toBe("ready");
+    expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(false);
     await f.watcher.close();
   });
 
