@@ -32,6 +32,7 @@ export {
 } from "./config";
 export { checkFloors, createHostProbe, type AdmissionLimits, type AdmissionRefusal, type HostProbe } from "./admission";
 export { httpHealthProbe, type HealthProbe, type HealthRequest, type HealthTarget } from "./health";
+export { startupCleanupGate, type StartupCleanupGate, type StartupCleanupObligations } from "./startup-cleanup";
 export {
   LOG_LINE_COST_BYTES,
   LOG_RING_BYTES,

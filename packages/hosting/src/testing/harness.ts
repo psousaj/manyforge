@@ -79,6 +79,7 @@ export async function harness(
     /** The platform-managed variables (the app database's `DATABASE_URL`); absent means none. */
     readonly managed?: ManagedEnvSource;
     readonly startupCleanupUnknown?: boolean;
+    readonly startupCleanupBlockedScopes?: readonly string[];
     /** Test-only adapter injection for cross-layer startup cleanup regressions. */
     readonly runtime?: HostingRuntime;
     readonly afterCleanupPump?: () => Promise<void>;
@@ -135,6 +136,9 @@ export async function harness(
       probe: world.probe,
       host: world.host,
       ...(options.startupCleanupUnknown === true ? { startupCleanupUnknown: true } : {}),
+      ...(options.startupCleanupBlockedScopes !== undefined
+        ? { startupCleanupBlockedScopes: options.startupCleanupBlockedScopes }
+        : {}),
       ...(options.managed !== undefined ? { managed: options.managed } : {}),
       ...(options.afterCleanupPump !== undefined ? { afterCleanupPump: options.afterCleanupPump } : {}),
       ...(options.hosts === false ? {} : { hosts: { site: (id: string) => `${id}.sites.test`, preview: (id: string) => `${id}.previews.test` } }),

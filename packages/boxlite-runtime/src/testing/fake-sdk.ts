@@ -65,6 +65,9 @@ export class FakeBoxlite {
   nextHostPort = 41000;
   private counter = 0;
   readonly shutdowns: number[] = [];
+  createGate: Promise<void> | undefined;
+  onCreateStart: (() => void) | undefined;
+  onRemove: ((idOrName: string) => void) | undefined;
   closes = 0;
   /** How many times a handle was fetched with `get`; the adapter must not re-fetch per operation. */
   getCalls = 0;
@@ -185,6 +188,8 @@ export class FakeBoxlite {
       async create(options, name) {
         owner.maybeFail("create");
         owner.createCalls.push(options);
+        owner.onCreateStart?.();
+        if (owner.createGate !== undefined) await owner.createGate;
         if (owner.createDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, owner.createDelayMs));
         if ([...owner.boxes.values()].some((box) => box.name === name)) {
           throw new FakeBoxliteError("already_exists", `already exists: box with name '${name}'`);
@@ -219,6 +224,7 @@ export class FakeBoxlite {
         return [...owner.boxes.values()].map((box) => owner.infoOf(box));
       },
       async remove(idOrName) {
+        owner.onRemove?.(idOrName);
         owner.maybeFail("remove");
         const box = owner.find(idOrName);
         if (!box) throw new FakeBoxliteError("not_found", `not found: box ${idOrName}`);

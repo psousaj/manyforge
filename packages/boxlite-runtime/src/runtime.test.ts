@@ -338,6 +338,61 @@ describe("lifecycle", () => {
     expect(readdirSync(join(h.stateDir, "sandboxes"))).toEqual([]);
   });
 
+  test("a timed-out SDK create retains capacity until the late create is removed", async () => {
+    const h = make();
+    let releaseCreate!: () => void;
+    h.fake.createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const runtime = await h.open({ createTimeoutMs: 30, limits: { ...LIMITS, maxSandboxes: 1 } });
+    await rejectsWith(runtime.create(spec()), "timeout");
+
+    await rejectsWith(
+      runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_2" } })),
+      "capacity_exhausted",
+    );
+    releaseCreate();
+    await Bun.sleep(100);
+    expect(h.fake.boxes.size).toBe(0);
+    expect(readdirSync(join(h.stateDir, "sandboxes"))).toEqual([]);
+    await expect(runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_2" } }))).resolves.toMatchObject({
+      state: "created",
+    });
+  });
+
+  test("a timed-out create retains its slot after late cleanup rejects and releases it only after retry", async () => {
+    const h = make();
+    let releaseCreate!: () => void;
+    let removeAttempted!: () => void;
+    const createGate = new Promise<void>((resolve) => (releaseCreate = resolve));
+    const removeEntered = new Promise<void>((resolve) => (removeAttempted = resolve));
+    h.fake.createGate = createGate;
+    h.fake.onRemove = () => removeAttempted();
+    const runtime = await h.open({ createTimeoutMs: 30, limits: { ...LIMITS, maxSandboxes: 1 } });
+    await rejectsWith(runtime.create(spec()), "timeout");
+    const [recordFile] = readdirSync(join(h.stateDir, "sandboxes"));
+    if (recordFile === undefined) throw new Error("timed-out create reservation was not persisted");
+    const sandboxId = recordFile.replace(/\.json$/, "") as never;
+
+    h.fake.failures.set("remove", new FakeBoxliteError("internal", "late remove rejected"));
+    releaseCreate();
+    await removeEntered;
+    await Bun.sleep(0);
+    expect(h.fake.boxes.size).toBe(1);
+    expect(JSON.parse(readFileSync(join(h.stateDir, "sandboxes", recordFile), "utf8")).lifecycle).toBe("destroying");
+    await rejectsWith(
+      runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_2" } })),
+      "capacity_exhausted",
+    );
+
+    await runtime.destroy(sandboxId);
+    expect(h.fake.boxes.size).toBe(0);
+    expect(readdirSync(join(h.stateDir, "sandboxes"))).toEqual([]);
+    await expect(runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_2" } }))).resolves.toMatchObject({
+      state: "created",
+    });
+  });
+
   test("start, stop and destroy failures are typed and never leak SDK text", async () => {
     const h = make();
     const runtime = await h.open();

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reconcileState, removeEmptyBoxCgroups } from "./reconcile";
@@ -123,6 +123,9 @@ describe("startup reconciliation", () => {
 
     expect(report.report.failures).toContain(created.id);
     expect(report.report.cleanupObligations.processes).toEqual([{ pid: 4_000_011, startTicks: 23 }]);
+    expect(report.report.cleanupObligations.attributedOwners).toEqual([
+      { projectId: "proj_1", deploymentId: "dep_1", purpose: "runtime" },
+    ]);
     expect(report.records.get(created.id)?.observedProcesses).toEqual([{ pid: 4_000_011, startTicks: 23 }]);
     expect(recordFiles(h)).toEqual([`${created.id}.json`]);
     expect(h.fake.boxes.size).toBe(0);
@@ -146,14 +149,16 @@ describe("startup reconciliation", () => {
     expect(seen.sort()).toEqual(["dep_1/runtime", "dep_gone/runtime"]);
   });
 
-  test("a corrupt record is removed and its box is not trusted", async () => {
+  test("a corrupt record is retained as global uncertainty while its SDK box is removed", async () => {
     const h = make();
     const first = await h.open();
     const owned = await first.create(spec());
     await first.close();
     writeFileSync(join(h.stateDir, "sandboxes", `${owned.id}.json`), "{broken");
     const second = await h.open();
-    expect(second.reconciliation.removedCorruptRecords).toEqual([owned.id]);
+    expect(second.reconciliation.removedCorruptRecords).toEqual([]);
+    expect(existsSync(join(h.stateDir, "sandboxes", `${owned.id}.json`))).toBe(true);
+    expect(second.reconciliation.cleanupObligations.unknown).toBe(true);
     expect(second.reconciliation.removedUnownedBoxes.length).toBe(1);
     expect(h.fake.boxes.size).toBe(0);
   });

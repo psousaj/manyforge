@@ -1,11 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, openSync, fsyncSync, closeSync } from "node:fs";
 import { join } from "node:path";
-import { validateSandboxSpec, type SandboxCreateSpec, type SandboxState } from "@manyforge/sandbox";
+import { validateSandboxSpec, type SandboxCreateSpec, type SandboxOwner, type SandboxPurpose, type SandboxState } from "@manyforge/sandbox";
 import type { ProcessIdentity } from "./procfs";
 
 export const SANDBOX_ID = /^sbx_[0-9a-f]{32}$/;
 
 export type SandboxLifecycle = "active" | "destroying";
+export type UninspectableProcessObligation = { readonly pid: number; readonly sdkBoxId?: string };
+export type StartupCleanupOwner = SandboxOwner & { readonly purpose: SandboxPurpose };
 
 /**
  * ManyForge's own durable record of a sandbox, written next to (never inside) the BoxLite home. BoxLite
@@ -22,6 +24,8 @@ export type SandboxRecord = {
   lifecycle: SandboxLifecycle;
   /** Process identities observed before a destroy, retained until the adapter verifies every identity is gone. */
   observedProcesses?: Array<{ readonly pid: number; readonly startTicks: number }>;
+  /** The SDK returned a process id but procfs could not establish its identity. */
+  uninspectableProcess?: UninspectableProcessObligation;
   readonly createdAt: number;
   readonly deadlineAt: number;
 };
@@ -35,11 +39,37 @@ export type LoadedState = {
 export type StartupCleanupObligations = {
   readonly sdkBoxIds: readonly string[];
   readonly processes: readonly ProcessIdentity[];
+  /** Pids discovered or captured while identity inspection was unavailable. */
+  readonly uninspectableProcesses?: readonly UninspectableProcessObligation[];
+  /** Owners of all unresolved obligations when the corresponding sandbox record was trustworthy. */
+  readonly attributedOwners?: readonly StartupCleanupOwner[];
   /** Fail closed when the durable obligation manifest itself cannot be trusted. */
   readonly unknown: boolean;
 };
 
-const EMPTY_CLEANUP_OBLIGATIONS: StartupCleanupObligations = { sdkBoxIds: [], processes: [], unknown: false };
+const EMPTY_CLEANUP_OBLIGATIONS: StartupCleanupObligations = {
+  sdkBoxIds: [],
+  processes: [],
+  uninspectableProcesses: [],
+  attributedOwners: [],
+  unknown: false,
+};
+
+function isUninspectableProcessObligation(value: unknown): value is UninspectableProcessObligation {
+  if (typeof value !== "object" || value === null) return false;
+  const obligation = value as Partial<UninspectableProcessObligation>;
+  return Number.isSafeInteger(obligation.pid) && obligation.pid! > 0 &&
+    (obligation.sdkBoxId === undefined ||
+      (typeof obligation.sdkBoxId === "string" && obligation.sdkBoxId.length > 0 && obligation.sdkBoxId.length <= 256));
+}
+
+function isStartupCleanupOwner(value: unknown): value is StartupCleanupOwner {
+  if (typeof value !== "object" || value === null) return false;
+  const owner = value as Partial<StartupCleanupOwner>;
+  return typeof owner.projectId === "string" && owner.projectId.length > 0 && owner.projectId.length <= 128 &&
+    typeof owner.deploymentId === "string" && owner.deploymentId.length > 0 && owner.deploymentId.length <= 128 &&
+    (owner.purpose === "build" || owner.purpose === "runtime");
+}
 
 function isStartupCleanupObligations(value: unknown): value is StartupCleanupObligations {
   if (typeof value !== "object" || value === null) return false;
@@ -52,6 +82,10 @@ function isStartupCleanupObligations(value: unknown): value is StartupCleanupObl
       Number.isSafeInteger(identity.pid) && identity.pid > 0 &&
       Number.isSafeInteger(identity.startTicks) && identity.startTicks >= 0,
     ) &&
+    (obligations.uninspectableProcesses === undefined ||
+      (Array.isArray(obligations.uninspectableProcesses) && obligations.uninspectableProcesses.every(isUninspectableProcessObligation))) &&
+    (obligations.attributedOwners === undefined ||
+      (Array.isArray(obligations.attributedOwners) && obligations.attributedOwners.every(isStartupCleanupOwner))) &&
     typeof obligations.unknown === "boolean";
 }
 
@@ -71,6 +105,7 @@ function isRecord(value: unknown): value is SandboxRecord {
         Number.isSafeInteger(identity.pid) && identity.pid > 0 &&
         Number.isSafeInteger(identity.startTicks) && identity.startTicks >= 0,
       ))) &&
+    (record.uninspectableProcess === undefined || isUninspectableProcessObligation(record.uninspectableProcess)) &&
     typeof record.createdAt === "number" &&
     typeof record.deadlineAt === "number" &&
     typeof record.spec === "object" &&
@@ -150,7 +185,12 @@ export class StartupCleanupStore {
   }
 
   save(obligations: StartupCleanupObligations): void {
-    if (!obligations.unknown && obligations.sdkBoxIds.length === 0 && obligations.processes.length === 0) {
+    if (
+      !obligations.unknown &&
+      obligations.sdkBoxIds.length === 0 &&
+      obligations.processes.length === 0 &&
+      (obligations.uninspectableProcesses?.length ?? 0) === 0
+    ) {
       rmSync(this.path, { force: true });
       return;
     }

@@ -50,6 +50,8 @@ export class FakeWorld {
   startupSurvivorsRemain = false;
   /** When set, `create` rejects with this code. */
   failCreate: "capacity_exhausted" | "unavailable_runtime" | undefined;
+  /** One-shot create refusal, used to model capacity that becomes available on a later reconciliation pass. */
+  failNextCreate: "capacity_exhausted" | "unavailable_runtime" | undefined;
   failDestroy = false;
   beforeDestroy: ((id: SandboxId) => Promise<void>) | undefined;
   failDeliver = false;
@@ -85,6 +87,11 @@ export class FakeWorld {
     create: async (spec: SandboxCreateSpec): Promise<SandboxInfo> => {
       await this.beforeCreate?.(spec);
       if (this.failCreate !== undefined) throw new SandboxError({ code: this.failCreate });
+      if (this.failNextCreate !== undefined) {
+        const code = this.failNextCreate;
+        this.failNextCreate = undefined;
+        throw new SandboxError({ code });
+      }
       const id = `sbx_${this.#nextId++}`;
       this.created.push(spec);
       const sandbox: Sandbox = { id, spec, state: "created", files: [], served: undefined, health: "default", expired: false };

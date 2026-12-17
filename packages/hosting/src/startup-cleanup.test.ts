@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HostingRuntime } from "./types";
+import { startupCleanupGate } from "./startup-cleanup";
 import { BoxliteSandboxRuntime } from "@manyforge/boxlite-runtime";
 import { FakeBoxliteError } from "../../boxlite-runtime/src/testing/fake-sdk";
 import { harness as adapterHarness, spec } from "../../boxlite-runtime/src/testing/harness";
@@ -112,8 +113,26 @@ describe("startup cleanup obligations gate managed writers through the superviso
     const adapter = await testHarness.open({ procRoot });
     adapters.push(adapter);
     expect(adapter.reconciliation.survivingProcesses).toContain(pid);
-    const { host, projectId } = await supervisorFor(adapter);
-    await expectWritersBlocked(host, projectId);
+    const unrelated = await adapter.create(spec({
+      owner: { projectId: "proj_2", deploymentId: "dep_2" },
+    }));
+    expect(unrelated.spec.owner.projectId).toBe("proj_2");
+    await adapter.destroy(unrelated.id);
+    const startupCleanup = startupCleanupGate(adapter.reconciliation.cleanupObligations, (deploymentId) =>
+      deploymentId === "dep_1" ? { projectId: "proj_1", kind: "production" } : undefined,
+    );
+    expect(startupCleanup).toEqual({ unknown: false, blockedScopes: ["proj_1/production"] });
+    const host = await harness({
+      runtime: adapter as unknown as HostingRuntime,
+      startupCleanupUnknown: startupCleanup.unknown,
+      startupCleanupBlockedScopes: startupCleanup.blockedScopes,
+    });
+    hosts.push(host);
+    await host.supervisor.reconcile();
+    await expectWritersBlocked(host, "proj_1");
+    await expect(host.supervisor.withCredentialMaintenance("proj_2", "production", async () => "wrote"))
+      .resolves.toBe("wrote");
+    const projectId = "proj_1";
     await recheck(host);
     await expectWritersBlocked(host, projectId);
 
@@ -149,6 +168,45 @@ describe("startup cleanup obligations gate managed writers through the superviso
     await expectWritersBlocked(host, projectId);
 
     rmSync(join(procRoot, String(pid)), { recursive: true, force: true });
+    await recheck(host);
+    await expect(host.supervisor.withCredentialMaintenance(projectId, "production", async () => "wrote")).resolves.toBe("wrote");
+  });
+
+  test("keeps writers blocked when first process capture is unreadable even after the SDK box disappears", async () => {
+    const testHarness = adapterHarness();
+    adapterHarnesses.push(testHarness);
+    const procRoot = join(testHarness.root, "proc");
+    initializeProcRoot(testHarness, procRoot);
+    const adapter = await testHarness.open({ procRoot });
+    adapters.push(adapter);
+    const created = await adapter.create(spec());
+    await adapter.start(created.id);
+    const box = testHarness.fake.boxes.values().next().value;
+    if (box?.pid === undefined) throw new Error("fake BoxLite process missing");
+
+    const statPath = join(procRoot, String(box.pid), "stat");
+    mkdirSync(statPath, { recursive: true });
+    await expect(adapter.destroy(created.id)).rejects.toMatchObject({ code: "unavailable_runtime" });
+    expect(testHarness.fake.boxes.size).toBe(0);
+
+    await adapter.close();
+    adapters.pop();
+    const reopened = await testHarness.open({ procRoot });
+    adapters.push(reopened);
+    expect(reopened.reconciliation.cleanupObligations.uninspectableProcesses).toContainEqual({
+      pid: box.pid,
+      sdkBoxId: box.id,
+    });
+    const { host, projectId } = await supervisorFor(reopened);
+    await expectWritersBlocked(host, projectId);
+    await recheck(host);
+    await expectWritersBlocked(host, projectId);
+
+    rmSync(statPath, { recursive: true, force: true });
+    writeFileSync(statPath, procStat(box.pid, 99));
+    await recheck(host);
+    await expectWritersBlocked(host, projectId);
+    rmSync(join(procRoot, String(box.pid)), { recursive: true, force: true });
     await recheck(host);
     await expect(host.supervisor.withCredentialMaintenance(projectId, "production", async () => "wrote")).resolves.toBe("wrote");
   });

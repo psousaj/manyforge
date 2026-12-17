@@ -122,6 +122,7 @@ export type SupervisorDeps = {
   readonly host: HostProbe;
   /** Startup adapter reconciliation found survivors or an unconfirmed cleanup; credential writes must fail closed. */
   readonly startupCleanupUnknown?: boolean;
+  readonly startupCleanupBlockedScopes?: readonly string[];
   /** Retries only failed startup credential intents after this pump has re-verified cleanup. */
   readonly afterCleanupPump?: () => Promise<void>;
   /** Public host names, used as the `Host` header of health requests. */
@@ -217,9 +218,10 @@ export function createSupervisor(deps: SupervisorDeps) {
     finalize: (() => void) | undefined;
   }>();
   const startupCleanupBlockedProjects = new Set<string>();
-  const startupCleanupBlockedScopes = new Set<string>();
+  const startupCleanupBlockedScopes = new Set<string>(deps.startupCleanupBlockedScopes ?? []);
   let startupCleanupUnknownBlocked = deps.startupCleanupUnknown === true;
-  let startupAdapterReverifyPending = deps.startupCleanupUnknown === true;
+  const startupAdapterBlockedScopes = new Set(deps.startupCleanupBlockedScopes ?? []);
+  let startupAdapterReverifyPending = deps.startupCleanupUnknown === true || startupAdapterBlockedScopes.size > 0;
   let startupAdapterInitialCleanupPassDone = false;
   let startupCleanupCaptured = false;
   const startupCleanupTargets = new Map<string, { readonly projectId?: string; readonly scope?: "production" | "preview" }>();
@@ -717,12 +719,19 @@ export function createSupervisor(deps: SupervisorDeps) {
       }
     }
     if (startupAdapterReverifyPending) {
+      for (const key of startupAdapterBlockedScopes) startupCleanupBlockedScopes.add(key);
+    }
+    if (startupAdapterReverifyPending) {
       if (!startupAdapterInitialCleanupPassDone) {
         // The adapter's startup report itself is not sufficient to clear a survivor block. Re-check on a later pump.
         startupAdapterInitialCleanupPassDone = true;
       } else if (startupCleanupTargets.size === 0) {
         try {
-          if (await runtime.recheckStartupCleanup?.() === true) startupAdapterReverifyPending = false;
+          if (await runtime.recheckStartupCleanup?.() === true) {
+            startupAdapterReverifyPending = false;
+            for (const key of startupAdapterBlockedScopes) startupCleanupBlockedScopes.delete(key);
+            startupAdapterBlockedScopes.clear();
+          }
         } catch {
           // An uncertain re-verification keeps credential writers blocked.
         }
@@ -753,7 +762,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   /** Starts the workload process in the guest and waits for it to pass the gate. */
   type CredentialFailure = "credentials_waiting" | "credentials_cancelled" | "credentials_stale";
   type ServeFailure = "workload_exited" | "serve_timeout" | "serve_failed" | "health_gate_failed" | CredentialFailure;
-  type ProvisionOutcome = "ready" | "ready_uncommitted" | "health_gate_failed" | "provision_failed" | CredentialFailure;
+  type ProvisionOutcome = "ready" | "ready_uncommitted" | "health_gate_failed" | "provision_failed" | "runtime_capacity" | CredentialFailure;
 
   async function serveAndGate(projectId: string, live: Live): Promise<"ready" | { failed: ServeFailure; exitCode?: number }> {
     if (projectId !== live.projectId) throw new Error("project mismatch");
@@ -1169,6 +1178,10 @@ export function createSupervisor(deps: SupervisorDeps) {
         system(live, `failed to become healthy (${outcome.failed})`);
         return outcome.failed === "health_gate_failed" || outcome.failed === "serve_timeout" ? "health_gate_failed" : "provision_failed";
       } catch (error) {
+        if (error instanceof SandboxError && error.detail.code === "capacity_exhausted") {
+          system(live, "runtime capacity is temporarily unavailable");
+          return "runtime_capacity";
+        }
         if (!isClosed(live)) {
           const latestGate = credentialGate(live.projectId, live.kind === "production" ? "production" : "preview");
           if (latestGate.kind === "waiting" || latestGate.kind === "cancelled") {
@@ -2104,6 +2117,11 @@ export function createSupervisor(deps: SupervisorDeps) {
           parkedProduction.delete(projectId);
           return { ...empty, productionRecreated: true };
         }
+        if (result === "capacity") {
+          parkedProduction.delete(projectId);
+          scheduleWake(projectId, clock.now() + 60_000);
+          return { ...empty, productionConverged: false };
+        }
         const latestGate = credentialGate(projectId, "production");
         const parked = latestGate.kind !== "waiting" && latestGate.kind !== "cancelled";
         if (parked) parkedProduction.set(projectId, desiredPark);
@@ -2331,7 +2349,7 @@ export function createSupervisor(deps: SupervisorDeps) {
     }
   }
 
-  async function recreateProduction(projectId: string, digest: string, desc: ArtifactRuntimeRecord, envRevision: number): Promise<"ready" | "failed"> {
+  async function recreateProduction(projectId: string, digest: string, desc: ArtifactRuntimeRecord, envRevision: number): Promise<"ready" | "failed" | "capacity"> {
     return withProject(projectId, "normal", (ctx) => recreateProductionInProject(ctx, projectId, digest, desc, envRevision));
   }
 
@@ -2341,10 +2359,10 @@ export function createSupervisor(deps: SupervisorDeps) {
     digest: string,
     desc: ArtifactRuntimeRecord,
     envRevision: number,
-  ): Promise<"ready" | "failed"> {
+  ): Promise<"ready" | "failed" | "capacity"> {
     assertProject(ctx, projectId);
     if (deps.releases.current(projectId)?.digest !== digest) return "failed";
-    if ((await admit(false)) !== undefined) return "failed";
+    if ((await admit(false)) !== undefined) return "capacity";
     const id = newId("rin");
     const record = deps.instances.create({ id, projectId, kind: "production", digest, envRevision, expiresAt: clock.now() + PRODUCTION_LIFETIME_MS });
     let values: Record<string, string> = {};
@@ -2360,6 +2378,11 @@ export function createSupervisor(deps: SupervisorDeps) {
     productionStarting.set(projectId, id);
     const outcome = await provisionLive(ctx, live);
     if (outcome !== "ready") {
+      if (outcome === "runtime_capacity") {
+        productionStarting.delete(projectId);
+        await fail(live, outcome);
+        return "capacity";
+      }
       if (outcome !== "credentials_waiting" && outcome !== "credentials_cancelled" && outcome !== "credentials_stale" && !isClosed(live)) {
         productionStarting.delete(projectId);
         await fail(live, outcome);

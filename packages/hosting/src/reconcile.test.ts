@@ -597,6 +597,38 @@ describe("reconciliation after a restart", () => {
     expect(supervisor.status().capacity.used).toBe(1);
   });
 
+  test("capacity-refused production stays ahead of previews and retries when host capacity returns", async () => {
+    h = await harness({ config: { maxInstances: 2, maxMemoryMiB: 512 } });
+    const production = await liveProduction(h);
+    const preview = await startPreview(h, production.projectId, production.digest);
+    await crash();
+
+    const supervisor = h.restart({ maxInstances: 2, maxMemoryMiB: 512 });
+    const createdBeforeRetry = h.world.created.length;
+    h.world.hostFreeDiskBytes = 1024 * 1024;
+    await h.clock.until(supervisor.reconcile());
+
+    expect(supervisor.routeFor({ kind: "site", projectId: production.projectId })).toEqual({ ok: false, reason: "unavailable" });
+    expect(supervisor.routeFor({ kind: "preview", previewId: preview.previewId })).toEqual({ ok: false, reason: "paused" });
+    expect(h.world.created).toHaveLength(createdBeforeRetry);
+
+    h.world.hostFreeDiskBytes = 50 * 1024 ** 3;
+    await h.clock.advance(60_000);
+    await h.clock.until(supervisor.converge(production.projectId));
+
+    const site = supervisor.routeFor({ kind: "site", projectId: production.projectId });
+    expect(site).toMatchObject({
+      ok: true,
+      liveDigest: production.digest,
+    });
+    const retried = h.world.created.slice(createdBeforeRetry);
+    const previewInstance = supervisor.status().instances.find((instance) => instance.kind === "preview");
+    expect(retried).toHaveLength(2);
+    expect(retried[0]?.owner.deploymentId).toBe(site.ok ? site.instanceId : undefined);
+    expect(retried[1]?.owner.deploymentId).toBe(previewInstance?.id);
+    expect(previewInstance?.status).not.toBe("failed");
+  });
+
   test("a user-managed DATABASE_URL does not wait for the disabled managed database service", async () => {
     h = await harness();
     const projectId = h.project();

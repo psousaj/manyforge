@@ -438,6 +438,63 @@ describe("app database quota watcher", () => {
     await watcher.close();
   });
 
+  test("a periodic pass does not re-suspend an active same-scope resume under the raised quota", async () => {
+    const initial = { ...row(1024 * 1024, 512 * 1024, "suspended"), suspendedState: "ready" as const };
+    let resumeEntered!: () => void;
+    let releaseResume!: () => void;
+    const entered = new Promise<void>((resolve) => (resumeEntered = resolve));
+    const gate = new Promise<void>((resolve) => (releaseResume = resolve));
+    let f!: ReturnType<typeof fixture>;
+    f = fixture(initial, false, async () => {
+      resumeEntered();
+      await gate;
+      return f.store.markReady();
+    });
+
+    const resume = f.watcher.setQuotaWithOutcome(projectId, "production", 2 * 1024 * 1024);
+    await entered;
+    await f.watcher.checkOnce();
+
+    expect(f.store.get()).toMatchObject({ state: "provisioning", quotaSuspended: false });
+    expect(f.events).not.toContain("suspended");
+    releaseResume();
+    await expect(resume).resolves.toMatchObject({
+      resumeAttempted: true,
+      resumeSucceeded: true,
+      row: { state: "ready", quotaSuspended: false },
+    });
+    await f.watcher.close();
+  });
+
+  test("a genuine quota reduction during an active resume is enforced immediately", async () => {
+    const initial = { ...row(1024 * 1024, 512 * 1024, "suspended"), suspendedState: "ready" as const };
+    let resumeEntered!: () => void;
+    let releaseResume!: () => void;
+    const entered = new Promise<void>((resolve) => (resumeEntered = resolve));
+    const gate = new Promise<void>((resolve) => (releaseResume = resolve));
+    let f!: ReturnType<typeof fixture>;
+    f = fixture(initial, false, async () => {
+      resumeEntered();
+      await gate;
+      return f.store.markReady();
+    });
+
+    const resume = f.watcher.setQuotaWithOutcome(projectId, "production", 2 * 1024 * 1024);
+    await entered;
+    f.store.setQuota(projectId, "production", 256 * 1024);
+    await f.watcher.checkOnce();
+
+    expect(f.store.get()).toMatchObject({ state: "suspended", quotaSuspended: true, quotaBytes: 256 * 1024 });
+    expect(f.statements.some((statement) => statement.includes("NOLOGIN"))).toBe(true);
+    releaseResume();
+    await expect(resume).resolves.toMatchObject({
+      resumeAttempted: true,
+      resumeSucceeded: false,
+      row: { state: "suspended", quotaSuspended: true },
+    });
+    await f.watcher.close();
+  });
+
   test("another scope's quota reduction and periodic enforcement proceed while resume waits for guest destruction", async () => {
     const projectA = projectId;
     const projectB = "prj_00000000-0000-4000-8000-000000000002";

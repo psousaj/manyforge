@@ -48,6 +48,8 @@ export class AppDatabaseQuotaWatcher {
   #withCredentialMaintenance: AppDatabaseQuotaWatcherOptions["withCredentialMaintenance"];
   #timer: ReturnType<typeof setInterval> | undefined;
   #running: Promise<void> | undefined;
+  /** Scope keys whose quota resume is actively coordinated through credential maintenance. */
+  #activeResumes = new Set<string>();
   #closed = false;
 
   constructor(options: AppDatabaseQuotaWatcherOptions) {
@@ -100,12 +102,15 @@ export class AppDatabaseQuotaWatcher {
         await this.#withScopeLock(row.projectId, row.scope, async (client) => {
           const latestBeforeMeasure = this.#store.get(row.projectId, row.scope);
           if (latestBeforeMeasure === undefined || latestBeforeMeasure.deletedAt !== null) return;
+          const resumeActive = this.#activeResumes.has(`${row.projectId}/${row.scope}`);
           // A persisted suspension is enforced before measurement: a failed size read must not reopen or leave an interrupted
-          // suspension unenforced.
+          // suspension unenforced. An active resume is the exception: it owns the scope maintenance gate, and this pass will
+          // still enforce a real over-quota measurement below.
           if (
-            latestBeforeMeasure.quotaSuspended ||
-            latestBeforeMeasure.state === "suspended" ||
-            (latestBeforeMeasure.suspendedState !== null && latestBeforeMeasure.suspendedState !== undefined)
+            !resumeActive &&
+            (latestBeforeMeasure.quotaSuspended ||
+              latestBeforeMeasure.state === "suspended" ||
+              (latestBeforeMeasure.suspendedState !== null && latestBeforeMeasure.suspendedState !== undefined))
           ) {
             await this.#verifyProvenance(client, latestBeforeMeasure);
             this.#store.suspend(row.projectId, row.scope);
@@ -164,7 +169,8 @@ export class AppDatabaseQuotaWatcher {
         latest.suspendedState !== null &&
         latest.suspendedState !== undefined &&
         !latest.quotaSuspended &&
-        latest.state !== "suspended"
+        latest.state !== "suspended" &&
+        !this.#activeResumes.has(`${projectId}/${scope}`)
       ) {
         await this.#verifyProvenance(client, latest);
         this.#store.suspend(projectId, scope);
@@ -209,10 +215,15 @@ export class AppDatabaseQuotaWatcher {
         if (!this.#store.beginResume(projectId, scope)) {
           return { row: this.#store.get(projectId, scope), resume: false };
         }
+        this.#activeResumes.add(`${projectId}/${scope}`);
         return { row: this.#store.get(projectId, scope), resume: true };
       });
       if (!began.resume) return { row: began.row, resumeAttempted: false, resumeSucceeded: undefined };
-      return this.#finishResume(projectId, scope);
+      try {
+        return await this.#finishResume(projectId, scope);
+      } finally {
+        this.#activeResumes.delete(`${projectId}/${scope}`);
+      }
     };
     return this.#withCredentialMaintenance === undefined
       ? resume()

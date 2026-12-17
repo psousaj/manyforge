@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   findBoxProcesses,
+  discoverBoxProcesses,
   inspectProcessIdentity,
   isAlive,
+  listPids,
   parseStat,
   processTree,
   readSnapshot,
@@ -42,7 +44,7 @@ function spawnFakeShim(home: string): { pid: number; kill(): void } {
 describe("parseStat", () => {
   test("handles a command name containing spaces and parentheses", () => {
     const stat = "42 (libkrun VM (x) y) S 7 42 42 0 -1 4194304 1 0 0 0 11 22 0 0 20 0 3 0 999 100 5 1 2 3";
-    expect(parseStat(42, stat)).toEqual({ pid: 42, ppid: 7, state: "S", startTicks: 999, cpuTicks: 33 });
+    expect(parseStat(42, stat)).toEqual({ pid: 42, ppid: 7, comm: "libkrun VM (x) y", state: "S", startTicks: 999, cpuTicks: 33 });
     expect(parseStat(1, "garbage")).toBeUndefined();
   });
 
@@ -60,6 +62,25 @@ describe("parseStat", () => {
     rmSync(directory, { recursive: true, force: true });
     expect(inspectProcessIdentity(identity, root)).toBe("gone");
   });
+
+  test("process tree distinguishes an unreadable root from a confirmed-gone process", () => {
+    const root = mkdtempSync(join(tmpdir(), "mf-proc-"));
+    dirs.push(root);
+    const pid = 4_000_100;
+    mkdirSync(join(root, String(pid), "stat"), { recursive: true });
+
+    expect(processTree(pid, root)).toEqual({ kind: "uninspectable" });
+    expect(processTree(pid + 1, root)).toEqual({ kind: "confirmed-gone" });
+  });
+
+  test("process inventory distinguishes unreadable procfs from an empty process list", () => {
+    const root = mkdtempSync(join(tmpdir(), "mf-proc-"));
+    dirs.push(root);
+    const notDirectory = join(root, "proc-file");
+    writeFileSync(notDirectory, "not procfs");
+
+    expect(listPids(notDirectory)).toEqual({ kind: "uninspectable" });
+  });
 });
 
 describe("process discovery and reaping", () => {
@@ -73,13 +94,39 @@ describe("process discovery and reaping", () => {
     const shim = spawnFakeShim(homeA);
     await Bun.sleep(400);
     const found = findBoxProcesses(homeA);
-    expect(found.map((process) => process.pid)).toEqual([shim.pid]);
-    expect(found[0]?.kind).toBe("shim");
+    expect(found).toMatchObject([{ pid: shim.pid, kind: "shim" }]);
     expect(findBoxProcesses(homeB)).toEqual([]);
     const usage = treeUsage(shim.pid);
     expect(usage?.memoryBytes).toBeGreaterThan(0);
     expect(treeUsage(2 ** 22 + 1)).toBeUndefined();
-    expect(processTree(shim.pid).map((snapshot) => snapshot.pid)).toContain(shim.pid);
+    const tree = processTree(shim.pid);
+    expect(tree).toMatchObject({ kind: "identities" });
+    if (tree.kind === "identities") expect(tree.identities.map((snapshot) => snapshot.pid)).toContain(shim.pid);
+  });
+
+  test("startup reaping retains a candidate whose box descriptors cannot be inspected", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mf-proc-"));
+    dirs.push(root);
+    const home = join(root, "home");
+    const proc = join(root, "proc");
+    mkdirSync(join(home, "boxes"), { recursive: true });
+    const pid = 4_000_101;
+    const procPid = join(proc, String(pid));
+    mkdirSync(procPid, { recursive: true });
+    writeFileSync(join(procPid, "cmdline"), `${join(home, "boxlite-shim")}\0`);
+    mkdirSync(join(procPid, "stat"));
+
+    expect(discoverBoxProcesses(home, proc)).toEqual({
+      kind: "uninspectable",
+      processes: [],
+      unresolvedPids: [pid],
+    });
+    const reaped = await reapOrphanProcesses({ homeDir: home, procRoot: proc });
+    expect(reaped).toMatchObject({
+      survivors: [pid],
+      uninspectableProcesses: [{ pid }],
+      unknown: false,
+    });
   });
 
   linux("reapOrphanProcesses terminates the orphan and verifies it is gone", async () => {

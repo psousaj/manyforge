@@ -17,6 +17,7 @@ import {
   createSupervisor,
   httpHealthProbe,
   systemClock,
+  startupCleanupGate,
   type ManagedEnvSource,
   type ManagedReadinessOutcome,
   type ReconcileReport,
@@ -116,10 +117,8 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
   const hooks = createRuntimeHooks();
   const adapter = await openAdapter(input, hooks);
   const cleanupObligations = adapter.reconciliation.cleanupObligations;
-  const startupCleanupUnknown = cleanupObligations.unknown ||
-    cleanupObligations.sdkBoxIds.length > 0 ||
-    cleanupObligations.processes.length > 0 ||
-    adapter.reconciliation.failures.length > 0;
+  const instances = new RuntimeInstanceStore(storage.db);
+  const startupCleanup = startupCleanupGate(cleanupObligations, (deploymentId) => instances.get(deploymentId));
   const layout: HostLayout = config.hostLayout ?? "nested";
   const rollouts = new RolloutStore(storage.db);
   const projectRuntime = new ProjectRuntimeStore(storage.db);
@@ -132,7 +131,7 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       hooks,
       artifacts: input.artifacts,
       runtimes: new ArtifactRuntimeStore(storage.db),
-      instances: new RuntimeInstanceStore(storage.db),
+      instances,
       rollouts,
       releases: new ReleaseStore(storage.db),
       previews: new PreviewStore(storage.db),
@@ -140,7 +139,10 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       env: new ProjectEnvStore(storage.db, input.envBox),
       ...(input.managed !== undefined ? { managed: input.managed } : {}),
       ...(input.afterCleanupPump !== undefined ? { afterCleanupPump: input.afterCleanupPump } : {}),
-      ...(startupCleanupUnknown ? { startupCleanupUnknown: true } : {}),
+      ...(startupCleanup.unknown ? { startupCleanupUnknown: true } : {}),
+      ...(startupCleanup.blockedScopes.length > 0
+        ? { startupCleanupBlockedScopes: startupCleanup.blockedScopes }
+        : {}),
       projectRuntime,
       config: runtime.hosting,
       clock: systemClock,

@@ -47,9 +47,28 @@ type ServedWaiter = {
   readonly matches: (guest: ServedGuest) => boolean;
   readonly resolve: (guest: ServedGuest) => void;
 };
+type DiagnosticPhase =
+  | "production-rotate"
+  | "preview-quota-resume"
+  | "production-startup-reconcile"
+  | "production-rejected-destroy"
+  | "production-scope-retry";
 const servedWaiters = new Set<ServedWaiter>();
 const SERVED_EVENT_TIMEOUT_MS = 20_000;
+const PHASE_DEADLINE_MS = 120_000;
 const POSTGRES_CONNECT_TIMEOUT_MS = 15_000;
+
+async function withPhaseDeadline<T>(phase: DiagnosticPhase, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`credential wiring phase deadline exceeded: ${phase}`)), PHASE_DEADLINE_MS);
+  });
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 function findServed(projectId: string, scope: AppDatabaseScope, start: number): ServedGuest | undefined {
   return served.slice(start).find((guest) => guest.projectId === projectId && guest.scope === scope);
@@ -224,9 +243,10 @@ async function assertCredentialReplacement(
   expect((await current.query<{ ok: number }>("SELECT 1 AS ok")).rows[0]?.ok).toBe(1);
   await current.end();
   const old = new Client({ connectionString: originalUrl, connectionTimeoutMillis: POSTGRES_CONNECT_TIMEOUT_MS });
-  const oldAccepted = await old.connect().then(() => true, () => false);
-  expect(oldAccepted).toBe(false);
+  const oldFailure = await old.connect().then(() => undefined, (error: unknown) => error as { code?: string });
   await old.end().catch(() => {});
+  expect(oldFailure).toBeDefined();
+  expect(oldFailure?.code === "28P01" || oldFailure?.code === "28000").toBe(true);
 }
 
 function holdDestroy(projectId: string, scope: AppDatabaseScope): {
@@ -244,8 +264,8 @@ function holdDestroy(projectId: string, scope: AppDatabaseScope): {
   const blocked = new Promise<void>((resolve) => (unblock = resolve));
   let consumed = false;
   env!.hosting!.world.beforeDestroy = async (id) => {
-    const sandbox = env!.hosting!.world.sandboxes.get(id as never);
-    if (!consumed && sandbox?.spec.owner.projectId === projectId) {
+    const guest = served.find((candidate) => candidate.sandboxId === id);
+    if (!consumed && id === target.sandboxId && guest?.projectId === projectId && guest.scope === scope) {
       consumed = true;
       signal();
       await blocked;
@@ -328,7 +348,11 @@ async function startupReconcileCell(fixture: CredentialFixture, initialUrl: stri
 }
 
 async function createEnsureCell(fixture: CredentialFixture): Promise<void> {
-  const { projectId, token, initialUrl } = fixture;
+  const { projectId, token } = fixture;
+  const immediatelyPrevious = served.findLast((guest) =>
+    guest.projectId === projectId && guest.scope === "production" && env!.hosting!.world.sandboxes.has(guest.sandboxId as never),
+  );
+  if (immediatelyPrevious === undefined) throw new Error(`no active production guest before rejected-destroy cell: project=${projectId}`);
   env!.hosting!.world.failDestroy = true;
   await writePendingRotation(projectId, "production");
   const failed = await env!.hosting!.settle(api(env!.server, `/v1/projects/${projectId}/database`, token, "POST"));
@@ -342,61 +366,64 @@ async function createEnsureCell(fixture: CredentialFixture): Promise<void> {
   const retried = await env!.hosting!.settle(api(env!.server, `/v1/projects/${projectId}/database`, token, "POST"));
   expect(retried.status).toBe(200);
   await settleReplacement(projectId, "production", start);
-  await assertCredentialReplacement(projectId, "production", initialUrl, start);
+  await assertCredentialReplacement(projectId, "production", immediatelyPrevious.url, start);
 }
 
 test("production credential-write wiring covers rotate, quota resume, startup reconcile and rejected destroy", async () => {
   const fixture = await createGuest("production");
-  await rotateRouteCell(fixture);
+  await withPhaseDeadline("production-rotate", rotateRouteCell(fixture));
   const currentProduction = served.findLast((guest) =>
     guest.projectId === fixture.projectId && guest.scope === "production" && env!.hosting!.world.sandboxes.has(guest.sandboxId as never),
   );
   if (currentProduction === undefined) throw new Error("rotate did not serve a replacement production guest");
-  await startupReconcileCell(fixture, currentProduction.url);
+  await withPhaseDeadline("production-startup-reconcile", startupReconcileCell(fixture, currentProduction.url));
   const currentPreview = served.findLast((guest) =>
     guest.projectId === fixture.projectId && guest.scope === "preview" && env!.hosting!.world.sandboxes.has(guest.sandboxId as never),
   );
   if (currentPreview === undefined) throw new Error("production fixture did not keep its preview guest live");
-  await quotaResumeCell(fixture, currentPreview.url);
-  await createEnsureCell(fixture);
+  await withPhaseDeadline("preview-quota-resume", quotaResumeCell(fixture, currentPreview.url));
+  await withPhaseDeadline("production-rejected-destroy", createEnsureCell(fixture));
 });
 
 test("failed startup database reconciliation retries only that scope on a later cleanup pump", async () => {
-  const fixture = await createGuest("production");
-  const previewBefore = served.findLast((guest) => guest.projectId === fixture.projectId && guest.scope === "preview");
-  const productionBefore = served.findLast((guest) => guest.projectId === fixture.projectId && guest.scope === "production");
-  if (previewBefore === undefined || productionBefore === undefined) throw new Error("both startup scopes must be live");
-  await writePendingRotation(fixture.projectId, "production");
-  await writePendingRotation(fixture.projectId, "preview");
-  writes.length = 0;
-  const previewStart = served.length;
-  const productionStart = served.length;
-  let productionAttempted = false;
-  const supervisor = env!.hosting!.supervisor;
-  const withMaintenance = async <T>(
-    projectId: string,
-    scope: AppDatabaseScope,
-    operation: () => Promise<T>,
-  ): Promise<T> => {
-    if (scope === "production" && !productionAttempted) {
-      productionAttempted = true;
-      throw new Error("production startup cleanup is pending");
-    }
-    return supervisor.withCredentialMaintenance(projectId, scope, operation);
-  };
-  const first = await runtime!.reconcileBeforeHosting(withMaintenance);
-  expect(first).toBe("ready");
-  expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "production")).toHaveLength(0);
-  expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "preview")).toMatchObject([{ alive: false }]);
+  const phase = (async () => {
+    const fixture = await createGuest("production");
+    const previewBefore = served.findLast((guest) => guest.projectId === fixture.projectId && guest.scope === "preview");
+    const productionBefore = served.findLast((guest) => guest.projectId === fixture.projectId && guest.scope === "production");
+    if (previewBefore === undefined || productionBefore === undefined) throw new Error("both startup scopes must be live");
+    await writePendingRotation(fixture.projectId, "production");
+    await writePendingRotation(fixture.projectId, "preview");
+    writes.length = 0;
+    const previewStart = served.length;
+    const productionStart = served.length;
+    let productionAttempted = false;
+    const supervisor = env!.hosting!.supervisor;
+    const withMaintenance = async <T>(
+      projectId: string,
+      scope: AppDatabaseScope,
+      operation: () => Promise<T>,
+    ): Promise<T> => {
+      if (scope === "production" && !productionAttempted) {
+        productionAttempted = true;
+        throw new Error("production startup cleanup is pending");
+      }
+      return supervisor.withCredentialMaintenance(projectId, scope, operation);
+    };
+    const first = await runtime!.reconcileBeforeHosting(withMaintenance);
+    expect(first).toBe("ready");
+    expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "production")).toHaveLength(0);
+    expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "preview")).toMatchObject([{ alive: false }]);
 
-  // Direct startup reconciliation does not depend on a managed-store notification here: the raw SQL staging above
-  // intentionally bypasses that test seam. A later pump must retry only the failed production scope.
-  supervisor.kick(fixture.projectId);
-  await settleReplacement(fixture.projectId, "preview", previewStart);
-  await assertCredentialReplacement(fixture.projectId, "preview", previewBefore.url, previewStart);
+    // Direct startup reconciliation does not depend on a managed-store notification here: the raw SQL staging above
+    // intentionally bypasses that test seam. A later pump must retry only the failed production scope.
+    supervisor.kick(fixture.projectId);
+    await settleReplacement(fixture.projectId, "preview", previewStart);
+    await assertCredentialReplacement(fixture.projectId, "preview", previewBefore.url, previewStart);
 
-  await settleReplacement(fixture.projectId, "production", productionStart);
-  await assertCredentialReplacement(fixture.projectId, "production", productionBefore.url, productionStart);
-  expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "production")).toMatchObject([{ alive: false }]);
+    await settleReplacement(fixture.projectId, "production", productionStart);
+    await assertCredentialReplacement(fixture.projectId, "production", productionBefore.url, productionStart);
+    expect(writes.filter((write) => write.projectId === fixture.projectId && write.scope === "production")).toMatchObject([{ alive: false }]);
+  })();
+  await withPhaseDeadline("production-scope-retry", phase);
 });
 
