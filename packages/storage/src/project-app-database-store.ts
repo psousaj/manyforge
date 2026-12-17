@@ -39,15 +39,16 @@ export type ProjectAppDatabaseStoreOptions = {
   /** Trusted epoch-millisecond clock; defaults to `Date.now`. */
   readonly clock?: () => number;
 };
-export type AppDatabaseChangeListener = (projectId: string, scope: AppDatabaseScope) => void;
-export type AppDatabaseStateTransitionListener = (row: AppDatabaseRow) => void;
+
+/** Called with the row after a committed lifecycle change (state or suspension), never with anything secret in a form this store returns. */
+export type AppDatabaseStateListener = (row: AppDatabaseRow) => void;
 
 export function isAppDatabaseScope(value: unknown): value is AppDatabaseScope {
   return typeof value === "string" && (APP_DATABASE_SCOPES as readonly string[]).includes(value);
 }
 
 function assertScope(scope: unknown): asserts scope is AppDatabaseScope {
-  if (!isAppDatabaseScope(scope)) throw new RangeError("scope must be production or preview");
+  if (!isAppDatabaseScope(scope)) throw new RangeError("scope must be production");
 }
 
 function assertReason(reason: unknown): asserts reason is AppDatabaseFailureReason {
@@ -62,58 +63,34 @@ function assertBytes(value: number, name: string, min: number): void {
 
 /**
  * Control-plane state of the per-project app databases (ADR 0014), the intent side of the provisioner: it stores names, lifecycle and the
- * sealed password, never talks to PostgreSQL and never sees a plaintext secret. Rows are never deleted (migration 0018). The status writes
- * are compare-and-set on the current state and return whether they applied, so a stale writer cannot overwrite what a newer one recorded.
- *
- * `secret_version` moves exactly when the password does (rotation), so anything that cached the password (a running instance's environment,
- * the log redactor) can tell it went stale.
+ * sealed password, never talks to PostgreSQL and never sees a plaintext secret. A row is deleted only after its database and role were
+ * dropped (`remove`). The status writes are compare-and-set on the current state and return whether they applied, so a stale writer cannot
+ * overwrite what a newer one recorded. The password never changes after the row is created.
  */
 export class ProjectAppDatabaseStore {
   readonly #db: StorageDb;
   readonly #clock: () => number;
-  readonly #listeners = new Set<AppDatabaseChangeListener>();
-  readonly #stateTransitionListeners = new Set<AppDatabaseStateTransitionListener>();
+  readonly #listeners = new Set<AppDatabaseStateListener>();
 
   constructor(db: StorageDb, options: ProjectAppDatabaseStoreOptions = {}) {
     this.#db = db;
     this.#clock = options.clock ?? Date.now;
   }
 
-  /** Subscribe to durable intent/version changes; callbacks run synchronously after the write commits. */
-  onChange(listener: AppDatabaseChangeListener): () => void {
+  /** Observes committed lifecycle changes (for the operator's log). A listener that throws cannot undo or fail the change. */
+  onStateTransition(listener: AppDatabaseStateListener): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
 
-  /** Subscribe only to committed lifecycle/version transitions, including silent quota-resume preparation. */
-  onStateTransition(listener: AppDatabaseStateTransitionListener): () => void {
-    this.#stateTransitionListeners.add(listener);
-    return () => this.#stateTransitionListeners.delete(listener);
-  }
-
-  #notify(
-    projectId: string,
-    scope: AppDatabaseScope,
-    options: { readonly stateTransition?: boolean } = {},
-  ): void {
-    if (options.stateTransition !== false) this.#notifyStateTransition(projectId, scope);
-    for (const listener of this.#listeners) {
-      try {
-        listener(projectId, scope);
-      } catch {
-        // A notification consumer cannot turn a committed database write into an apparent failure.
-      }
-    }
-  }
-
-  #notifyStateTransition(projectId: string, scope: AppDatabaseScope): void {
+  #changed(projectId: string, scope: AppDatabaseScope): void {
     const row = this.get(projectId, scope);
     if (row === undefined) return;
-    for (const listener of this.#stateTransitionListeners) {
+    for (const listener of this.#listeners) {
       try {
         listener(row);
       } catch {
-        // Logging/observation cannot turn a committed state transition into an apparent failure.
+        // Observation cannot turn a committed change into an apparent failure.
       }
     }
   }
@@ -138,16 +115,6 @@ export class ProjectAppDatabaseStore {
       .from(projectAppDatabases)
       .where(and(eq(projectAppDatabases.projectId, projectId), eq(projectAppDatabases.scope, scope)))
       .get();
-  }
-
-  /** The project's rows, `production` first. */
-  list(projectId: string): AppDatabaseRow[] {
-    return this.#db
-      .select()
-      .from(projectAppDatabases)
-      .where(eq(projectAppDatabases.projectId, projectId))
-      .orderBy(sql`CASE ${projectAppDatabases.scope} WHEN 'production' THEN 0 ELSE 1 END`)
-      .all();
   }
 
   /** Every live row (not a tombstone), oldest first. */
@@ -214,7 +181,7 @@ export class ProjectAppDatabaseStore {
       },
       { behavior: "immediate" },
     );
-    if (result.ok && result.created) this.#notify(projectId, scope);
+    if (result.ok && result.created) this.#changed(projectId, scope);
     return result;
   }
 
@@ -225,7 +192,7 @@ export class ProjectAppDatabaseStore {
     set: Partial<typeof projectAppDatabases.$inferInsert>,
   ): boolean {
     assertScope(scope);
-    const changed = (
+    const changed =
       this.#db
         .update(projectAppDatabases)
         .set({ ...set, updatedAt: this.#stamp() })
@@ -238,9 +205,8 @@ export class ProjectAppDatabaseStore {
           ),
         )
         .returning({ projectId: projectAppDatabases.projectId })
-        .all().length > 0
-    );
-    if (changed) this.#notify(projectId, scope);
+        .all().length > 0;
+    if (changed) this.#changed(projectId, scope);
     return changed;
   }
 
@@ -251,35 +217,12 @@ export class ProjectAppDatabaseStore {
 
   /** `provisioning` -> `ready`. False when the row is anything else (a `suspended` row is resumed, never provisioned). */
   markReady(projectId: string, scope: AppDatabaseScope): boolean {
-    return this.#transition(projectId, scope, ["provisioning"], {
-      state: "ready",
-      failureReason: null,
-      suspendedState: null,
-      suspendedFailureReason: null,
-    });
+    return this.#transition(projectId, scope, ["provisioning"], { state: "ready", failureReason: null });
   }
 
-  /** Starts quota resumption in a non-ready state without notifying managed-environment readers. */
-  beginResume(projectId: string, scope: AppDatabaseScope): boolean {
-    assertScope(scope);
-    const changed = this.#db.update(projectAppDatabases)
-      .set({
-        state: "provisioning",
-        failureReason: null,
-        // Keep the previous suspension lifecycle as a durable "must re-suspend unless verified ready" marker.
-        quotaSuspended: false,
-        updatedAt: this.#stamp(),
-      })
-      .where(and(
-        eq(projectAppDatabases.projectId, projectId),
-        eq(projectAppDatabases.scope, scope),
-        eq(projectAppDatabases.state, "suspended"),
-        eq(projectAppDatabases.quotaSuspended, true),
-        isNull(projectAppDatabases.deletedAt),
-      ))
-      .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
-    if (changed) this.#notifyStateTransition(projectId, scope);
-    return changed;
+  /** `ready` -> `provisioning`: the durable record that the database is being emptied and converged again. False when not `ready`. */
+  markResetting(projectId: string, scope: AppDatabaseScope): boolean {
+    return this.#transition(projectId, scope, ["ready"], { state: "provisioning", failureReason: null });
   }
 
   /**
@@ -291,50 +234,10 @@ export class ProjectAppDatabaseStore {
     return this.#transition(projectId, scope, ["provisioning"], { state: "failed", failureReason: reason });
   }
 
-  /**
-   * Starts a rotation: stores the new sealed password, moves `secret_version` up by one and sets the row back to `provisioning` (the
-   * provisioner applies the password to PostgreSQL and verifies a login before it is `ready` again). Only from `ready` or `failed`: a run in
-   * flight (`provisioning`) or a quota suspension (`suspended`, whose role must stay closed) is refused. Returns the new row, or
-   * `undefined` when nothing applied.
-   */
-  beginRotation(projectId: string, scope: AppDatabaseScope, next: { readonly passwordEnc: string; readonly keyVersion: number }): AppDatabaseRow | undefined {
-    assertScope(scope);
-    const row = this.#db
-      .update(projectAppDatabases)
-      .set({
-        state: "provisioning",
-        failureReason: null,
-        passwordEnc: next.passwordEnc,
-        keyVersion: next.keyVersion,
-        secretVersion: sql`${projectAppDatabases.secretVersion} + 1`,
-        updatedAt: this.#stamp(),
-      })
-      .where(
-        and(
-          eq(projectAppDatabases.projectId, projectId),
-          eq(projectAppDatabases.scope, scope),
-          inArray(projectAppDatabases.state, ["ready", "failed"]),
-          eq(projectAppDatabases.quotaSuspended, false),
-          isNull(projectAppDatabases.deletedAt),
-        ),
-      )
-      .returning()
-      .get();
-    if (row !== undefined) this.#notify(projectId, scope);
-    return row;
-  }
-
   /** Persists quota suspension regardless of lifecycle state. The role is closed by the watcher under its scope lock. */
   suspend(projectId: string, scope: AppDatabaseScope): boolean {
     const changed = this.#db.update(projectAppDatabases)
-      .set({
-        state: "suspended",
-        suspendedState: projectAppDatabases.state,
-        suspendedFailureReason: projectAppDatabases.failureReason,
-        failureReason: null,
-        quotaSuspended: true,
-        updatedAt: this.#stamp(),
-      })
+      .set({ state: "suspended", failureReason: null, quotaSuspended: true, updatedAt: this.#stamp() })
       .where(and(
         eq(projectAppDatabases.projectId, projectId),
         eq(projectAppDatabases.scope, scope),
@@ -343,21 +246,26 @@ export class ProjectAppDatabaseStore {
         isNull(projectAppDatabases.deletedAt),
       ))
       .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
-    if (changed) this.#notify(projectId, scope);
+    if (changed) this.#changed(projectId, scope);
     return changed;
+  }
+
+  /** Deletes the row once its PostgreSQL database and role are gone. False when there is none. */
+  remove(projectId: string, scope: AppDatabaseScope): boolean {
+    assertScope(scope);
+    return (
+      this.#db
+        .delete(projectAppDatabases)
+        .where(and(eq(projectAppDatabases.projectId, projectId), eq(projectAppDatabases.scope, scope)))
+        .returning({ projectId: projectAppDatabases.projectId })
+        .all().length > 0
+    );
   }
 
   /** Clears only a persisted quota suspension after the operator's higher quota was verified against current size. */
   resume(projectId: string, scope: AppDatabaseScope): boolean {
     const changed = this.#db.update(projectAppDatabases)
-      .set({
-        state: sql`coalesce(${projectAppDatabases.suspendedState}, 'ready')`,
-        failureReason: projectAppDatabases.suspendedFailureReason,
-        suspendedState: null,
-        suspendedFailureReason: null,
-        quotaSuspended: false,
-        updatedAt: this.#stamp(),
-      })
+      .set({ state: "ready", failureReason: null, quotaSuspended: false, updatedAt: this.#stamp() })
       .where(and(
         eq(projectAppDatabases.projectId, projectId),
         eq(projectAppDatabases.scope, scope),
@@ -366,7 +274,7 @@ export class ProjectAppDatabaseStore {
         isNull(projectAppDatabases.deletedAt),
       ))
       .returning({ projectId: projectAppDatabases.projectId }).all().length > 0;
-    if (changed) this.#notify(projectId, scope);
+    if (changed) this.#changed(projectId, scope);
     return changed;
   }
 
@@ -389,14 +297,12 @@ export class ProjectAppDatabaseStore {
   setQuota(projectId: string, scope: AppDatabaseScope, quotaBytes: number): AppDatabaseRow | undefined {
     assertScope(scope);
     assertBytes(quotaBytes, "quotaBytes", 1024 * 1024);
-    const row = this.#db
+    return this.#db
       .update(projectAppDatabases)
       .set({ quotaBytes, updatedAt: this.#stamp() })
       .where(and(eq(projectAppDatabases.projectId, projectId), eq(projectAppDatabases.scope, scope), isNull(projectAppDatabases.deletedAt)))
-        .returning()
-        .get();
-    if (row !== undefined) this.#notify(projectId, scope, { stateTransition: false });
-    return row;
+      .returning()
+      .get();
   }
 
   /** What the live rows add up to: how many, their quotas (the number a new database must fit under) and the sizes last measured. */

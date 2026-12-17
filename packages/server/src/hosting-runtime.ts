@@ -17,9 +17,7 @@ import {
   createSupervisor,
   httpHealthProbe,
   systemClock,
-  startupCleanupGate,
   type ManagedEnvSource,
-  type ManagedReadinessOutcome,
   type ReconcileReport,
   type Supervisor,
 } from "@manyforge/hosting";
@@ -30,7 +28,6 @@ import {
   PreviewStore,
   ProjectEnvStore,
   ProjectRuntimeStore,
-  PreviewIntentStore,
   ReleaseStore,
   RolloutStore,
   RuntimeInstanceStore,
@@ -44,7 +41,7 @@ export type HostingRuntime = {
   readonly backend: HostingBackend;
   readonly supervisor: Supervisor;
   /** Recreates what SQLite says should run. Resolves with the report; never rejects (a failure is logged and reported). */
-  reconcile(managedCredentialsReady?: Promise<ManagedReadinessOutcome>): Promise<ReconcileReport | undefined>;
+  reconcile(managedCredentialsReady?: Promise<unknown>): Promise<ReconcileReport | undefined>;
   /** Stops the supervisor's timers, waits for a reconcile in flight, then closes the adapter (VMs end with it). */
   close(): Promise<void>;
 };
@@ -57,8 +54,6 @@ export type HostingRuntimeInput = {
   readonly envBox: SecretBox;
   /** The app database's `DATABASE_URL` (ADR 0014); absent means no managed variable. */
   readonly managed?: ManagedEnvSource;
-  /** Retries per-scope managed startup failures after each pump confirms startup cleanup. */
-  readonly afterCleanupPump?: () => Promise<void>;
   readonly log?: (line: string) => void;
 };
 
@@ -166,9 +161,7 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
 
   const hooks = createRuntimeHooks();
   const adapter = await openAdapter(input, hooks);
-  const cleanupObligations = adapter.reconciliation.cleanupObligations;
   const instances = new RuntimeInstanceStore(storage.db);
-  const startupCleanup = startupCleanupGate(cleanupObligations, (deploymentId) => instances.get(deploymentId));
   const layout: HostLayout = config.hostLayout ?? "nested";
   const rollouts = new RolloutStore(storage.db);
   const projectRuntime = new ProjectRuntimeStore(storage.db);
@@ -185,14 +178,8 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       rollouts,
       releases: new ReleaseStore(storage.db),
       previews: new PreviewStore(storage.db),
-      previewIntents: new PreviewIntentStore(storage.db),
       env: new ProjectEnvStore(storage.db, input.envBox),
       ...(input.managed !== undefined ? { managed: input.managed } : {}),
-      ...(input.afterCleanupPump !== undefined ? { afterCleanupPump: input.afterCleanupPump } : {}),
-      ...(startupCleanup.unknown ? { startupCleanupUnknown: true } : {}),
-      ...(startupCleanup.blockedScopes.length > 0
-        ? { startupCleanupBlockedScopes: startupCleanup.blockedScopes }
-        : {}),
       projectRuntime,
       config: runtime.hosting,
       clock: systemClock,

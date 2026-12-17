@@ -27,16 +27,14 @@ export type AppDatabaseProvisionFailureReason = AppDatabaseFailureReason;
 export type AppDatabaseProvisionError =
   | { readonly code: "invalid_project_id" }
   | { readonly code: "project_not_found" }
-  /** The database is suspended (quota). It is opened by raising the quota, never by provisioning. Nothing was changed. */
+  /** The database is suspended (quota). It is opened by an operator raising the quota, never by provisioning. Nothing was changed. */
   | { readonly code: "suspended" }
   /** Another run held the database's lock for longer than the wait bound. Not recorded on the row. */
   | { readonly code: "lock_timeout" }
-  /** A rotation was refused because a provisioning run is in flight for the database. Nothing was changed; try again. */
+  /** A different operation (provision, reset, drop) is in flight for the database. Nothing was changed; try again. */
   | { readonly code: "busy" }
   /** Capacity has not been verified; no PostgreSQL object was allocated and the durable intent remains retryable. */
   | { readonly code: "capacity_unavailable" }
-  /** The PostgreSQL volume is below its free-space floor; no missing database was allocated. */
-  | { readonly code: "disk_capacity_unavailable" }
   /** The admin role is unsafe (a superuser, BYPASSRLS, a privileged membership, a `SET ROLE` session, ...). Nothing was changed. */
   | { readonly code: "admin_role_unsafe" }
   /** PostgreSQL older than 16. Nothing was changed. */
@@ -87,10 +85,6 @@ export type AppDatabaseProvisionerOptions = {
   readonly loginProbe?: (connectionString: string) => Promise<boolean>;
   /** New role/database allocations fail closed until the live PostgreSQL capacity check is healthy. */
   readonly capacityReady?: () => boolean;
-  /** Free-disk floor gate, checked only when the database itself must be allocated. */
-  readonly databaseAllocationReady?: () => boolean;
-  /** Test seam at the exact verifier mutation boundary; production leaves this unset. */
-  readonly onVerifierWrite?: (projectId: string, scope: AppDatabaseScope) => void | Promise<void>;
 };
 
 /** Stage failure: carries only a fixed code and, for diagnostics, PostgreSQL's SQLSTATE. */
@@ -104,7 +98,6 @@ class StageError extends Error {
     super(reason);
   }
 }
-class DiskCapacityError extends Error {}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -126,11 +119,12 @@ export function appDatabaseMarker(projectId: string, scope: AppDatabaseScope, ro
 }
 
 /**
- * Creates and converges each project's app databases (ADR 0014): per scope one login role and the database it owns. It follows the auth and
+ * Creates and converges a project's app database (ADR 0014): one login role and the database it owns. It follows the auth and
  * data provisioners' rules: admin preflight, intent row first (the sealed password is stored before PostgreSQL is touched), an advisory lock
  * in its own namespace with a bounded wait, compare-and-set status, `template0`, SCRAM verifiers (the plaintext never reaches PostgreSQL),
- * and refusal of dirty pre-existing state. **Nothing here ever drops a database or a role.** The last step is a real login through the gate's
- * address, so a database is `ready` only if a tenant can actually use it.
+ * and refusal of dirty pre-existing state. **A database and its role are dropped only by `drop` (an operator removing the database) and, for
+ * the database alone, by `reset` (the one-time wipe when the project first goes live); both refuse anything that is not provably ours.**
+ * The last step of provisioning is a real login through the gate's address, so a database is `ready` only if a tenant can actually use it.
  *
  * Runs are serialised inside one process, so a provisioner never holds more than one admin connection for them; a second is left for the
  * quota watcher. That is the "2 admin" in the startup connection requirement.
@@ -145,10 +139,8 @@ export class AppDatabaseProvisioner {
   readonly #lockWaitMs: number;
   readonly #probe: (connectionString: string) => Promise<boolean>;
   readonly #capacityReady: () => boolean;
-  readonly #databaseAllocationReady: () => boolean;
-  readonly #onVerifierWrite: AppDatabaseProvisionerOptions["onVerifierWrite"];
   readonly #pool: Pool;
-  readonly #inflight = new Map<string, { readonly operation: "provision" | "rotate"; readonly promise: Promise<AppDatabaseProvisionResult> }>();
+  readonly #inflight = new Map<string, { readonly operation: "provision" | "reset" | "drop"; readonly promise: Promise<AppDatabaseProvisionResult> }>();
   #queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: AppDatabaseProvisionerOptions) {
@@ -169,8 +161,6 @@ export class AppDatabaseProvisioner {
     this.#lockWaitMs = lockWaitMs;
     this.#probe = options.loginProbe ?? loginWorks;
     this.#capacityReady = options.capacityReady ?? (() => true);
-    this.#databaseAllocationReady = options.databaseAllocationReady ?? (() => true);
-    this.#onVerifierWrite = options.onVerifierWrite;
     this.#pool = new Pool({
       // The search path is pinned (and verified per connection) before anything else runs.
       connectionString: trustedConnectionString(this.#databaseUrl),
@@ -188,7 +178,7 @@ export class AppDatabaseProvisioner {
     await this.#pool.end();
   }
 
-  /** Runs quota control under exactly the same PostgreSQL advisory lock as provisioning and password rotation. */
+  /** Runs quota control under exactly the same PostgreSQL advisory lock as provisioning, reset and drop. */
   async withScopeLock<T>(projectId: string, scope: AppDatabaseScope, work: (client: PoolClient) => Promise<T>): Promise<T> {
     deriveAppDatabaseNames(projectId, scope);
     const session: AdminSession = { client: await acquireTrusted(this.#pool, true), broken: false };
@@ -256,7 +246,7 @@ export class AppDatabaseProvisioner {
   #shared(
     projectId: string,
     scope: AppDatabaseScope,
-    operation: "provision" | "rotate",
+    operation: "provision" | "reset" | "drop",
     work: () => Promise<AppDatabaseProvisionResult>,
   ): Promise<AppDatabaseProvisionResult> {
     const key = this.#key(projectId, scope);
@@ -306,86 +296,95 @@ export class AppDatabaseProvisioner {
     );
   }
 
-  /** Reserves durable quota intents before any PostgreSQL I/O. */
-  reserveBoth(projectId: string): boolean {
-    for (const scope of ["production", "preview"] as const) {
-      const names = deriveAppDatabaseNames(projectId, scope);
-      const intent = this.#store.ensureIntent(projectId, scope, () => ({
-        dbName: names.database,
-        roleName: names.role,
-        passwordEnc: this.#crypto.seal(randomBytes(32).toString("base64url"), { projectId, scope }),
-        keyVersion: this.#crypto.keyVersion,
-        quotaBytes: this.#quotaBytes,
-      }));
-      if (!intent.ok) return false;
-    }
-    return true;
-  }
-
-  /** Both scopes, production first (a failure of one does not stop the other). */
-  async ensureBoth(projectId: string): Promise<Readonly<Record<AppDatabaseScope, AppDatabaseProvisionResult>>> {
-    const production = await this.ensureProvisioned(projectId, "production");
-    const preview = await this.ensureProvisioned(projectId, "preview");
-    return { production, preview };
+  /** Reserves the durable quota intent before any PostgreSQL I/O. False when the project does not exist. */
+  reserve(projectId: string): boolean {
+    const names = deriveAppDatabaseNames(projectId, "production");
+    return this.#store.ensureIntent(projectId, "production", () => ({
+      dbName: names.database,
+      roleName: names.role,
+      passwordEnc: this.#crypto.seal(randomBytes(32).toString("base64url"), { projectId, scope: "production" }),
+      keyVersion: this.#crypto.keyVersion,
+      quotaBytes: this.#quotaBytes,
+    })).ok;
   }
 
   /**
-   * Gives the database a new password: seals a fresh one, stores it (`secret_version` moves up by one and the row is `provisioning` again), then
-   * applies it to PostgreSQL and verifies a login. Intent first, like every change here: if the run fails or the process dies, the stored password
-   * is the one the next run (or `reconcile()`) applies. Only a `ready` or `failed` database can be rotated.
+   * Empties the project's database for its go-live: the database is dropped and created again by the same convergence a new one gets (same
+   * name, owner, ACL and settings; the role and its password are kept), then a tenant login is proven. The row is `provisioning` for the
+   * duration, so a crash leaves it for `reconcile()` (which converges, never wipes) and no workload is given the credential meanwhile. Only a
+   * `ready` database is reset; one that does not exist is `project_not_found` (nothing to wipe) and a suspended one is refused.
    */
-  rotate(projectId: string, scope: AppDatabaseScope): Promise<AppDatabaseProvisionResult> {
+  reset(projectId: string): Promise<AppDatabaseProvisionResult> {
     let names: AppDatabaseNames;
     try {
-      names = deriveAppDatabaseNames(projectId, scope);
+      names = deriveAppDatabaseNames(projectId, "production");
     } catch (error) {
       if (error instanceof InvalidProjectIdError) return Promise.resolve({ ok: false, error: { code: "invalid_project_id" } });
       throw error;
     }
-    const observed = this.#store.get(projectId, scope);
-    if (observed === undefined || observed.deletedAt !== null) return Promise.resolve({ ok: false, error: { code: "project_not_found" } });
-    if (observed.quotaSuspended || observed.state === "suspended") return Promise.resolve({ ok: false, error: { code: "suspended" } });
-    return this.#shared(projectId, scope, "rotate", () =>
+    return this.#shared(projectId, "production", "reset", () =>
+      this.#serial(async (): Promise<AppDatabaseProvisionResult> => {
+        const observed = this.#store.get(projectId, "production");
+        if (observed === undefined || observed.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
+        if (observed.quotaSuspended || observed.state === "suspended") return { ok: false, error: { code: "suspended" } };
+        const unsafe = await this.#preflight();
+        if (unsafe !== undefined) return { ok: false, error: unsafe };
+        // `ready` -> `provisioning` is the durable record that the wipe started; a row already `provisioning` or `failed` is re-driven the same way.
+        if (observed.state === "ready") this.#store.markResetting(projectId, "production");
+        else if (observed.state === "failed") this.#store.markProvisioning(projectId, "production");
+        const row = this.#store.get(projectId, "production");
+        if (row === undefined) return { ok: false, error: { code: "project_not_found" } };
+        return this.#drive(row, names, true);
+      }),
+    );
+  }
+
+  /**
+   * Drops the project's database and role, then deletes the row. The row is first fenced off (suspended, so no workload is handed the
+   * credential and nothing re-provisions it); a crash or failure leaves that and a repeated call finishes. Refuses any role or database that
+   * is not provably this project's (marker, owner), and does nothing to the quota or to other databases.
+   */
+  drop(projectId: string): Promise<AppDatabaseProvisionResult> {
+    let names: AppDatabaseNames;
+    try {
+      names = deriveAppDatabaseNames(projectId, "production");
+    } catch (error) {
+      if (error instanceof InvalidProjectIdError) return Promise.resolve({ ok: false, error: { code: "invalid_project_id" } });
+      throw error;
+    }
+    return this.#shared(projectId, "production", "drop", () =>
       this.#serial(async (): Promise<AppDatabaseProvisionResult> => {
         let session: AdminSession | undefined;
         let locked = false;
-        let handedOff = false;
-        const lockKey = `manyforge-appdb:${projectId}:${scope}`;
+        const lockKey = `manyforge-appdb:${projectId}:production`;
+        const observed = this.#store.get(projectId, "production");
+        if (observed === undefined || observed.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
         try {
           try {
             session = { client: await acquireTrusted(this.#pool, true), broken: false };
-          } catch (error) {
+          } catch {
             return { ok: false, error: { code: "provisioning_failed", reason: "postgres_unreachable" } };
           }
           locked = await this.#acquireLock(session, lockKey);
-          const current = this.#store.get(projectId, scope);
-          if (current === undefined || current.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
-          if (current.quotaSuspended || current.state === "suspended") return { ok: false, error: { code: "suspended" } };
-          if (current.state === "provisioning") return { ok: false, error: { code: "busy" } };
-          let unsafe: AppDatabaseProvisionError | undefined;
-          try {
-            const failure = await checkAdminRole(session.client);
-            if (failure !== undefined) unsafe = { code: failure };
-          } catch {
-            unsafe = { code: "provisioning_failed", reason: "postgres_unreachable" };
-          }
+          // Everything below runs on a fresh read: another process may have changed the row while this one waited for the lock.
+          const row = this.#store.get(projectId, "production");
+          if (row === undefined || row.deletedAt !== null) return { ok: false, error: { code: "project_not_found" } };
+          const unsafe = await this.#preflight();
           if (unsafe !== undefined) return { ok: false, error: unsafe };
-          // Persist rotation intent only after the advisory lock has excluded quota enforcement and every other writer.
-          const row = this.#store.beginRotation(projectId, scope, {
-            passwordEnc: this.#crypto.seal(randomBytes(32).toString("base64url"), { projectId, scope }),
-            keyVersion: this.#crypto.keyVersion,
-          });
-          if (row === undefined) return { ok: false, error: { code: "busy" } };
-          handedOff = true;
-          return await this.#drive(row, names, session, true, true);
+          this.#store.suspend(projectId, "production");
+          await this.#dropDatabase(session, row, names, true);
+          if (!this.#store.remove(projectId, "production")) return { ok: false, error: { code: "project_not_found" } };
+          return { ok: true, projectId, scope: "production", alreadyReady: false };
         } catch (error) {
           if (error instanceof StageError && error.reason === "lock_timeout") {
-            this.#onFailure?.({ projectId, scope, reason: "lock_timeout" });
+            this.#onFailure?.({ projectId, scope: "production", reason: "lock_timeout" });
             return { ok: false, error: { code: "lock_timeout" } };
           }
-          return { ok: false, error: { code: "provisioning_failed", reason: "postgres_unreachable" } };
+          const reason = error instanceof StageError ? error.reason : "database_failed";
+          this.#onFailure?.({ projectId, scope: "production", reason, ...(error instanceof StageError && error.sqlState !== undefined ? { code: error.sqlState } : {}) });
+          return { ok: false, error: { code: "provisioning_failed", reason: reason === "lock_timeout" ? "database_failed" : reason } };
         } finally {
-          if (session !== undefined && !handedOff) {
+          if (session !== undefined) {
             if (locked) {
               try {
                 await session.client.query(
@@ -404,25 +403,12 @@ export class AppDatabaseProvisioner {
   }
 
   /** Re-drives every row that is provisioning or failed (never a suspended one). */
-  async reconcile(
-    withMaintenance?: <T>(projectId: string, scope: AppDatabaseScope, operation: () => Promise<T>) => Promise<T>,
-    only?: readonly { readonly projectId: string; readonly scope: AppDatabaseScope }[],
-  ): Promise<AppDatabaseReconcileReport> {
-    const selected = only === undefined ? undefined : new Set(only.map(({ projectId, scope }) => `${projectId}/${scope}`));
-    const rows = this.#store.listNeedingReconcile().filter((row) => selected === undefined || selected.has(`${row.projectId}/${row.scope}`));
+  async reconcile(): Promise<AppDatabaseReconcileReport> {
+    const rows = this.#store.listNeedingReconcile();
     const ready: { projectId: string; scope: AppDatabaseScope }[] = [];
     const failed: { projectId: string; scope: AppDatabaseScope; error: AppDatabaseProvisionError }[] = [];
     for (const row of rows) {
-      const run = () => this.#forced(row.projectId, row.scope);
-      let result: AppDatabaseProvisionResult;
-      try {
-        result = withMaintenance === undefined
-          ? await run()
-          : await withMaintenance(row.projectId, row.scope, run);
-      } catch {
-        // One scope's startup cleanup/gate failure must not starve other durable intents in this pass.
-        result = { ok: false, error: { code: "provisioning_failed", reason: "finalize_failed" } };
-      }
+      const result = await this.#forced(row.projectId, row.scope);
       if (result.ok) ready.push({ projectId: row.projectId, scope: row.scope });
       else failed.push({ projectId: row.projectId, scope: row.scope, error: result.error });
     }
@@ -441,30 +427,22 @@ export class AppDatabaseProvisioner {
     );
   }
 
-  async #drive(
-    row: AppDatabaseRow,
-    names: AppDatabaseNames,
-    heldSession?: AdminSession,
-    lockAlreadyHeld = false,
-    compromiseRecovery = false,
-  ): Promise<AppDatabaseProvisionResult> {
+  async #drive(row: AppDatabaseRow, names: AppDatabaseNames, dropFirst = false): Promise<AppDatabaseProvisionResult> {
     const { projectId, scope } = row;
     if (row.dbName !== names.database || row.roleName !== names.role) {
       // The CHECK constraints make this unreachable; refuse rather than act on foreign names.
       return this.#fail(projectId, scope, "database_failed");
     }
-    let session: AdminSession | undefined = heldSession;
+    let session: AdminSession | undefined;
     const lockKey = `manyforge-appdb:${projectId}:${scope}`;
-    let locked = lockAlreadyHeld;
+    let locked = false;
     try {
-      if (session === undefined) {
-        try {
-          session = { client: await acquireTrusted(this.#pool, true), broken: false };
-        } catch (error) {
-          throw new StageError("postgres_unreachable", errorCode(error));
-        }
+      try {
+        session = { client: await acquireTrusted(this.#pool, true), broken: false };
+      } catch (error) {
+        throw new StageError("postgres_unreachable", errorCode(error));
       }
-      if (!locked) locked = await this.#acquireLock(session, lockKey);
+      locked = await this.#acquireLock(session, lockKey);
 
       // Everything below runs on a fresh read: another process may have changed the row while this one waited for the lock.
       const fresh = this.#store.get(projectId, scope);
@@ -489,12 +467,7 @@ export class AppDatabaseProvisioner {
         throw new StageError("secrets_unreadable");
       }
 
-      // A persisted non-ready intent can be a rotation whose process died after the
-      // SQLite commit. The in-memory rotation flag is not durable, so drain any
-      // existing sessions whenever recovering an intent for an already-created role.
-      if ((compromiseRecovery || fresh.state !== "ready") && objects?.role_exists) {
-        await this.#closeRoleSessions(session, fresh, names);
-      }
+      if (dropFirst) await this.#dropDatabase(session, fresh, names, false);
       await this.#converge(session, projectId, names, password);
       let marked = false;
       try {
@@ -505,9 +478,6 @@ export class AppDatabaseProvisioner {
       if (!marked) throw new StageError("finalize_failed");
       return { ok: true, projectId, scope, alreadyReady: false };
     } catch (error) {
-      if (error instanceof DiskCapacityError) {
-        return { ok: false, error: { code: "disk_capacity_unavailable" } };
-      }
       const stage = error instanceof StageError ? error : new StageError("finalize_failed", errorCode(error));
       if (stage.reason === "lock_timeout") {
         this.#onFailure?.({ projectId, scope, reason: "lock_timeout" });
@@ -531,9 +501,17 @@ export class AppDatabaseProvisioner {
     }
   }
 
-  /** Disables new logins and drains every existing session before a compromise-recovery password change. */
-  async #closeRoleSessions(session: AdminSession, row: AppDatabaseRow, names: AppDatabaseNames): Promise<void> {
-    const { rows } = await session.client.query<{ marker: string | null; owner: string | null }>(
+  /**
+   * Drops the project's database (and, with `withRole`, its role). Only objects that are provably ours: the role carries this project's marker and
+   * owns the database. A role or database that is absent is already dropped (a repeated call after a crash); a database without its marked role
+   * is refused. New logins are closed first and `DROP DATABASE ... WITH (FORCE)` ends the sessions that remain. The admin may drop a database only
+   * as a member of the owner that inherits its privileges, so that grant exists for this statement only and is taken back whatever happens.
+   */
+  async #dropDatabase(session: AdminSession, row: AppDatabaseRow, names: AppDatabaseNames, withRole: boolean): Promise<void> {
+    const admin = session.client;
+    const role = quoteAppIdentifier(names.role);
+    const db = quoteAppIdentifier(names.database);
+    const { rows } = await admin.query<{ marker: string | null; owner: string | null }>(
       `SELECT pg_catalog.shobj_description(r.oid, 'pg_authid') AS marker,
               pg_catalog.pg_get_userbyid(d.datdba)::pg_catalog.text AS owner
          FROM pg_catalog.pg_roles r
@@ -541,29 +519,32 @@ export class AppDatabaseProvisioner {
         WHERE r.rolname::pg_catalog.text = $1::pg_catalog.text`,
       [names.role, names.database],
     );
-    if (
-      rows.length !== 1 ||
-      rows[0]?.marker !== appDatabaseMarker(row.projectId, row.scope, row.roleName) ||
-      (rows[0]?.owner !== null && rows[0]?.owner !== row.roleName)
-    ) {
+    const found = rows[0];
+    if (found === undefined) {
+      // No role: the database may only be absent too; anything else is somebody else's.
+      const present = await admin.query("SELECT 1 FROM pg_catalog.pg_database WHERE datname::pg_catalog.text = $1::pg_catalog.text", [names.database]);
+      if (present.rows.length > 0) throw new StageError("preexisting_state_unsafe");
+      return;
+    }
+    if (found.marker !== appDatabaseMarker(row.projectId, row.scope, row.roleName) || (found.owner !== null && found.owner !== names.role)) {
       throw new StageError("preexisting_state_unsafe");
     }
-    await session.client.query(`ALTER ROLE ${quoteAppIdentifier(names.role)} NOLOGIN`);
-    await session.client.query(
-      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
-      [names.role],
-    );
-    const state = await session.client.query<{ rolcanlogin: boolean }>(
-      "SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = $1",
-      [names.role],
-    );
-    const backends = await session.client.query<{ count: string }>(
-      "SELECT count(*)::text AS count FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
-      [names.role],
-    );
-    if (state.rows[0]?.rolcanlogin !== false || Number(backends.rows[0]?.count) !== 0) {
-      throw new StageError("roles_failed");
+    const stage = async <T>(work: () => Promise<T>): Promise<T> => {
+      try {
+        return await work();
+      } catch (error) {
+        throw error instanceof StageError ? error : new StageError("database_failed", errorCode(error));
+      }
+    };
+    await stage(() => admin.query(`ALTER ROLE ${role} NOLOGIN`));
+    try {
+      await stage(() => admin.query(`GRANT ${role} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE`));
+      await stage(() => admin.query(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`));
+    } finally {
+      // The role may be about to go; until then the admin holds nothing of it.
+      await this.#revokeSet(session, names.role);
     }
+    if (withRole) await stage(() => admin.query(`DROP ROLE IF EXISTS ${role}`));
   }
 
   /** Polls `pg_try_advisory_lock` so the wait has its own bound, independent of statement_timeout. */
@@ -603,8 +584,7 @@ export class AppDatabaseProvisioner {
     try {
       return await work();
     } catch (error) {
-      if (error instanceof StageError || error instanceof DiskCapacityError) throw error;
-      throw new StageError(reason, errorCode(error));
+      throw error instanceof StageError ? error : new StageError(reason, errorCode(error));
     }
   }
 
@@ -670,7 +650,6 @@ export class AppDatabaseProvisioner {
 
       // A CREATEROLE admin may not even name SUPERUSER, REPLICATION or BYPASSRLS in ALTER ROLE, so converge only the attributes it may
       // change and verify the rest below.
-      await this.#onVerifierWrite?.(projectId, names.scope);
       await admin.query(
         `ALTER ROLE ${role} LOGIN NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT ${ROLE_CONNECTION_LIMIT} VALID UNTIL 'infinity' PASSWORD '${verifier}'`,
       );
@@ -709,7 +688,6 @@ export class AppDatabaseProvisioner {
             [names.database],
           );
         if ((await lookup()).rows.length === 0) {
-          if (!this.#databaseAllocationReady()) throw new DiskCapacityError();
           try {
             await admin.query(`CREATE DATABASE ${db} OWNER ${role} TEMPLATE template0 ENCODING 'UTF8'`);
           } catch (error) {

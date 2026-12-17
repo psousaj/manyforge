@@ -46,15 +46,18 @@ Um token ausente, malformado, desconhecido ou revogado responde `401 unauthorize
 | `PUT /v1/projects/:id/auth` | projeto/admin | Corpo `{enabled}` |
 | `PUT /v1/projects/:id/auth/providers/:provider` | projeto/admin | `google` ou `github`; corpo `{clientId, clientSecret, enabled?}` |
 | `DELETE /v1/projects/:id/auth/providers/:provider` | projeto/admin | `204` |
-| `POST /v1/projects/:id/database` | projeto/admin | Idempotente: cria os bancos do projeto (produção e prévia) para um app dinâmico. `200 {production, preview}` (cada um `{name, state, url, sizeBytes, measurementStale, convergence, quotaBytes, quotaWarning, connectionLimit, envName}` ou `null`). A `url` vem com a senha mascarada (`:****@`); a senha nunca é devolvida. |
-| `GET /v1/projects/:id/database` | projeto/admin | Somente leitura. `200 {production, preview}`. Use para acompanhar a rotação. |
-| `POST /v1/projects/:id/database/rotate` | projeto/admin | Corpo `{scope}` (`production` ou `preview`). Troca a senha daquele banco e espera a reciclagem das instâncias. `200` quando todas adotaram a credencial nova; `202` com `state: "converging"` no topo (`Retry-After: 5`) quando a credencial já mudou mas alguma instância ainda usa a anterior; `504 app_database_provisioning_timeout` (`Retry-After: 5`) quando o servidor parou de esperar e a rotação pode continuar. Em `202`/`504`, faça polling de `GET .../database`; **nunca repita a rotação só para conferir o estado**. A senha nunca é devolvida. |
+| `POST /v1/projects/:id/database` | projeto/admin | Idempotente: cria o banco do projeto para um app dinâmico. Prévias e produção usam o mesmo banco. `200 {production}` (`{name, state, url, sizeBytes, measurementStale, quotaBytes, quotaWarning, connectionLimit, envName}` ou `null`). A `url` vem com a senha mascarada (`:****@`); a senha nunca é devolvida. |
+| `GET /v1/projects/:id/database` | projeto/admin | Somente leitura. `200 {production}`. |
+| `POST /v1/projects/:id/database/quota` | admin | Corpo `{quotaBytes}`. Troca a cota de armazenamento; aumentá-la acima do tamanho medido é a única forma de tirar o banco da suspensão por cota. |
+| `DELETE /v1/projects/:id/database` | admin | **Destrutiva**: apaga o banco e o papel. `204`; `404` se não existe. |
 
 `expectedCurrentDigest` é obrigatório: o digest no ar agora, ou `null` na primeira publicação. Se não coincidir, a resposta é `409 stale_current`.
 
+**Primeira publicação e banco do app.** Prévias e produção compartilham o banco do projeto. Na **primeira publicação** (o projeto nunca teve release), as prévias do projeto são paradas e o banco é **apagado antes de a produção subir**: ele é recriado vazio e o app cria o próprio esquema na inicialização. O que as prévias gravaram se perde. É **destrutivo e acontece uma única vez**: nenhuma publicação posterior, rollback ou mudança de variáveis mexe nos dados (rollback nunca apaga). Se o apagamento falhar, a publicação responde `503 app_database_reset_failed` (nada foi ao ar; publique de novo).
+
 **Apps dinâmicos.** Publicar ou voltar para um app dinâmico sobe a nova versão ao lado da atual, com as variáveis de `production`, e ela só assume depois de passar na verificação de saúde. A chamada espera até 45 s: terminou, `200` com `rolloutId`; ainda rodando, `202 {rolloutId, state}` (acompanhe em `GET .../rollouts/:rolloutId`). `409 health_check_failed` quer dizer que a versão no ar não mudou. Outros erros: `409 env_incomplete` (`details.missing`), `409 rollout_in_progress`, `503 runtime_capacity` e `503 runtime_unavailable`. `PATCH /v1/projects/:id/env` aceita `apply` (padrão `true` para `production`) para aplicar a mudança do mesmo jeito.
 
-**Bancos de app.** Em cada escopo, `state` é o ciclo de provisionamento (`provisioning`, `ready`, `failed`, `suspended`); `convergence` (`converged`, `converging`, `not_running`) é separado e diz se as instâncias em execução usam a versão atual da credencial. `measurementStale` indica que a última medição de tamanho falta ou tem mais de dez minutos. Uma rotação que responde `202`/`504` deve ser acompanhada por `GET .../database`, nunca repetindo a rotação; nenhuma resposta devolve a senha.
+**Bancos de app.** `state` é o ciclo de provisionamento (`provisioning`, `ready`, `failed`, `suspended`); `suspended` quer dizer acima da cota e só um operador reabre (nunca volta sozinho). `measurementStale` indica que a última medição de tamanho falta ou tem mais de dez minutos. Não há rotação de senha nem banco de prévia; nenhuma resposta devolve a senha.
 
 ### Exemplo: criar projeto, prévia e publicação
 

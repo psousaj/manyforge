@@ -1,23 +1,9 @@
 import { existsSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SandboxOwner, SandboxPurpose } from "@manyforge/sandbox";
-import {
-  DEFAULT_PROC_ROOT,
-  discoverBoxProcesses,
-  inspectProcessIdentity,
-  inspectProcessPid,
-  terminateProcesses,
-  type ProcessIdentity,
-} from "./procfs";
+import { DEFAULT_PROC_ROOT, findBoxProcesses, terminateProcesses } from "./procfs";
 import type { BoxliteBoxInfo, BoxliteRuntime } from "./sdk";
-import {
-  SANDBOX_ID,
-  type SandboxRecord,
-  type SandboxStateStore,
-  type StartupCleanupObligations,
-  type StartupCleanupOwner,
-  type UninspectableProcessObligation,
-} from "./state";
+import { SANDBOX_ID, type SandboxRecord, type SandboxStateStore } from "./state";
 
 export type SandboxAuditAction =
   | "reap_process"
@@ -46,7 +32,6 @@ export type ReconcileReport = {
   readonly removedCgroups: readonly string[];
   readonly removedSocketDirs: readonly string[];
   readonly failures: readonly string[];
-  readonly cleanupObligations: StartupCleanupObligations;
 };
 
 export type OwnerLiveness = (owner: SandboxOwner, purpose: SandboxPurpose) => boolean | Promise<boolean>;
@@ -62,33 +47,15 @@ export async function reapOrphanProcesses(options: {
   readonly homeDir: string;
   readonly procRoot?: string;
   readonly audit?: (event: SandboxAuditEvent) => void;
-}): Promise<{
-  readonly reaped: number[];
-  readonly survivors: number[];
-  readonly survivorIdentities: ProcessIdentity[];
-  readonly uninspectableProcesses: UninspectableProcessObligation[];
-  readonly unknown: boolean;
-}> {
+}): Promise<{ readonly reaped: number[]; readonly survivors: number[] }> {
   const root = options.procRoot ?? DEFAULT_PROC_ROOT;
-  const discovery = discoverBoxProcesses(options.homeDir, root);
-  const orphans = discovery.processes;
-  const survivors = orphans.length === 0 ? [] : await terminateProcesses(orphans, { graceMs: 1500, root });
+  const orphans = findBoxProcesses(options.homeDir, root);
+  if (orphans.length === 0) return { reaped: [], survivors: [] };
+  const survivors = await terminateProcesses(orphans, { graceMs: 1500, root });
   const survivorPids = new Set(survivors.map((survivor) => survivor.pid));
   const reaped = orphans.map((orphan) => orphan.pid).filter((pid) => !survivorPids.has(pid));
   for (const pid of reaped) options.audit?.({ action: "reap_process", subject: String(pid) });
-  const unresolvedPids = discovery.kind === "uninspectable" ? discovery.unresolvedPids : [];
-  return {
-    reaped,
-    survivors: [...new Set([...survivorPids, ...unresolvedPids])],
-    survivorIdentities: survivors,
-    uninspectableProcesses: unresolvedPids.map((pid) => ({ pid })),
-    unknown: discovery.kind === "uninspectable" && unresolvedPids.length === 0,
-  };
-}
-
-/** True only when every captured PID/start-time identity is now absent (or the PID was reused). */
-export function startupSurvivorsGone(identities: readonly ProcessIdentity[], root = DEFAULT_PROC_ROOT): boolean {
-  return identities.every((identity) => inspectProcessIdentity(identity, root) === "gone");
+  return { reaped, survivors: [...survivorPids] };
 }
 
 /** Per-box cgroup parents BoxLite creates with the jailer on (M0 F3: never removed by BoxLite). */
@@ -185,7 +152,6 @@ export type ReconcileContext = {
   readonly cgroupDirs: readonly string[];
   readonly socketDirs: readonly string[];
   readonly isOwnerLive: OwnerLiveness | undefined;
-  readonly procRoot?: string;
   readonly audit: (event: SandboxAuditEvent) => void;
 };
 
@@ -194,15 +160,11 @@ export type ReconcileContext = {
  * boxes without a trustworthy record are removed, records whose box is gone are dropped, destroys that were
  * interrupted are completed, sandboxes whose owner is no longer wanted are destroyed, and anything left
  * running is stopped (no sandbox may survive a controller restart in `running`). Cleanup failures are
-   * reported, not fatal. A destroying record with an observed process that survived the pre-SDK reaper remains durable.
-   * Returns the surviving records.
+ * reported, not fatal. Returns the surviving records.
  */
 export async function reconcileState(
   context: ReconcileContext,
-): Promise<{
-  readonly report: Omit<ReconcileReport, "reapedProcesses" | "survivingProcesses">;
-  readonly records: Map<string, SandboxRecord>;
-}> {
+): Promise<{ readonly report: Omit<ReconcileReport, "reapedProcesses" | "survivingProcesses">; readonly records: Map<string, SandboxRecord> }> {
   const { runtime, store, audit } = context;
   const removedUnownedBoxes: string[] = [];
   const removedGoneBoxes: string[] = [];
@@ -211,11 +173,6 @@ export async function reconcileState(
   const stoppedRunningBoxes: string[] = [];
   const markedStopped: string[] = [];
   const failures: string[] = [];
-  const sdkBoxIds = new Set<string>();
-  const processes = new Map<string, ProcessIdentity>();
-  const uninspectableProcesses = new Map<string, UninspectableProcessObligation>();
-  const attributedOwners = new Map<string, StartupCleanupOwner>();
-  let unknown = false;
   const candidateBoxIds = new Set<string>();
   const liveBoxIds = new Set<string>();
 
@@ -223,48 +180,24 @@ export async function reconcileState(
     failures.push(subject);
     audit({ action: "cleanup_failed", subject });
   };
-  const attribute = (record: SandboxRecord): void => {
-    const owner = { ...record.spec.owner, purpose: record.spec.purpose };
-    attributedOwners.set(`${owner.projectId}:${owner.deploymentId}:${owner.purpose}`, owner);
-  };
-  const observeProcesses = (record: SandboxRecord): boolean => {
-    let unresolved = false;
-    for (const identity of record.observedProcesses ?? []) {
-      if (inspectProcessIdentity(identity, context.procRoot) === "gone") continue;
-      processes.set(`${identity.pid}:${identity.startTicks}`, identity);
-      attribute(record);
-      unresolved = true;
-    }
-    if (record.uninspectableProcess !== undefined) {
-      const { pid, sdkBoxId } = record.uninspectableProcess;
-      if (inspectProcessPid(pid, context.procRoot) === "gone") {
-        delete record.uninspectableProcess;
-      } else {
-        uninspectableProcesses.set(`${pid}:${sdkBoxId ?? ""}`, record.uninspectableProcess);
-        attribute(record);
-        unresolved = true;
-      }
-    }
-    return unresolved;
-  };
-  const removeBox = async (box: BoxliteBoxInfo, record?: SandboxRecord): Promise<boolean> => {
+  const removeBox = async (box: BoxliteBoxInfo): Promise<boolean> => {
     candidateBoxIds.add(box.id);
     try {
       await runtime.remove(box.id, true);
       return true;
     } catch {
       if ((await runtime.getInfo(box.id).catch(() => box)) === null) return true;
-      sdkBoxIds.add(box.id);
-      if (record !== undefined) attribute(record);
       fail(box.id);
       return false;
     }
   };
 
   const { records, corrupt } = store.load();
-  // Keep corrupt state files: they may be the only durable evidence of an SDK box and its process.
-  unknown = corrupt.length > 0;
-  for (const id of corrupt) audit({ action: "cleanup_failed", subject: id });
+  for (const id of corrupt) {
+    store.remove(id);
+    removedCorruptRecords.push(id);
+    audit({ action: "remove_corrupt_record", subject: id });
+  }
 
   const boxes = await runtime.listInfo();
   const survivingIds = new Set<string>();
@@ -279,17 +212,12 @@ export async function reconcileState(
       continue;
     }
     if (record.lifecycle === "destroying") {
-      const removed = await removeBox(box, record);
-      const processSurvives = observeProcesses(record);
-      if (removed && !processSurvives) {
+      if (await removeBox(box)) {
         removedGoneBoxes.push(record.id);
         audit({ action: "remove_gone_box", subject: record.id });
         store.remove(record.id);
         records.delete(record.id);
-      } else {
-        fail(record.id);
-        liveBoxIds.add(box.id);
-      }
+      } else liveBoxIds.add(box.id);
       continue;
     }
     if (record.boxId === undefined) {
@@ -297,7 +225,7 @@ export async function reconcileState(
       record.boxId = box.id;
     }
     if (context.isOwnerLive && !(await context.isOwnerLive(record.spec.owner, record.spec.purpose))) {
-      if (await removeBox(box, record)) {
+      if (await removeBox(box)) {
         removedGoneBoxes.push(record.id);
         audit({ action: "remove_gone_box", subject: record.id });
         store.remove(record.id);
@@ -314,9 +242,6 @@ export async function reconcileState(
         stoppedRunningBoxes.push(record.id);
         audit({ action: "stop_running_box", subject: record.id });
       } catch {
-        // Keep a known-owner obligation scoped; the runtime record still reserves its capacity.
-        sdkBoxIds.add(box.id);
-        attribute(record);
         fail(box.id);
       }
     }
@@ -332,11 +257,6 @@ export async function reconcileState(
   for (const record of [...records.values()]) {
     if (survivingIds.has(record.id)) continue;
     // No surviving box: creation never finished, the box is gone, or its removal failed (kept as a record).
-    if (record.lifecycle === "destroying" &&
-      observeProcesses(record)) {
-      fail(record.id);
-      continue;
-    }
     if (failures.includes(record.boxId ?? "")) continue;
     store.remove(record.id);
     records.delete(record.id);
@@ -363,13 +283,6 @@ export async function reconcileState(
       removedCgroups,
       removedSocketDirs,
       failures,
-      cleanupObligations: {
-        sdkBoxIds: [...sdkBoxIds],
-        processes: [...processes.values()],
-        uninspectableProcesses: [...uninspectableProcesses.values()],
-        attributedOwners: [...attributedOwners.values()],
-        unknown,
-      },
     },
     records,
   };

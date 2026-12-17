@@ -17,7 +17,6 @@ import {
   PreviewStore,
   ProjectEnvStore,
   ProjectRuntimeStore,
-  PreviewIntentStore,
   ReleaseStore,
   RolloutStore,
   RuntimeInstanceStore,
@@ -29,7 +28,6 @@ import { FakeWorld, type FakeWorldOptions } from "./fake-world";
 import { hostingConfig, type HostingConfig } from "../config";
 import { createSupervisor, type Supervisor } from "../supervisor";
 import type { ManagedEnvSource } from "../managed-env";
-import type { HostingEvent, HostingRuntime } from "../types";
 
 const enc = new TextEncoder();
 const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
@@ -50,7 +48,6 @@ export type Harness = {
   readonly artifacts: Pick<AnyArtifactStore, "lookup" | "open">;
   readonly releases: ReleaseStore;
   readonly previews: PreviewStore;
-  readonly previewIntents: PreviewIntentStore;
   readonly env: ProjectEnvStore;
   readonly instances: RuntimeInstanceStore;
   readonly rollouts: RolloutStore;
@@ -58,7 +55,7 @@ export type Harness = {
   readonly projectRuntime: ProjectRuntimeStore;
   config: HostingConfig;
   readonly dir: string;
-  readonly events: HostingEvent[];
+  readonly events: Array<{ event: string; instanceId?: string; detail?: string | number }>;
   supervisor: Supervisor;
   /** A supervisor over the same database and store but a fresh fake runtime hooks object: a controller restart. */
   restart(overrides?: Partial<HostingConfig>): Supervisor;
@@ -78,12 +75,6 @@ export async function harness(
     readonly hosts?: boolean;
     /** The platform-managed variables (the app database's `DATABASE_URL`); absent means none. */
     readonly managed?: ManagedEnvSource;
-    readonly startupCleanupUnknown?: boolean;
-    readonly startupCleanupBlockedScopes?: readonly string[];
-    /** Test-only adapter injection for cross-layer startup cleanup regressions. */
-    readonly runtime?: HostingRuntime;
-    readonly afterCleanupPump?: () => Promise<void>;
-    readonly onEvent?: (event: HostingEvent) => void;
   } = {},
 ): Promise<Harness> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-hosting-")));
@@ -105,7 +96,6 @@ export async function harness(
   };
   const releases = new ReleaseStore(storage.db, { clock: clockFn });
   const previews = new PreviewStore(storage.db, { clock: clockFn });
-  const previewIntents = new PreviewIntentStore(storage.db, { clock: clockFn });
   const env = new ProjectEnvStore(storage.db, createSecretBox({ masterKey: randomBytes(32), info: ENV_HKDF_INFO }), { clock: clockFn });
   const instances = new RuntimeInstanceStore(storage.db, { clock: clockFn });
   const rollouts = new RolloutStore(storage.db, { clock: clockFn });
@@ -120,7 +110,7 @@ export async function harness(
 
   function build(): Supervisor {
     return createSupervisor({
-      runtime: options.runtime ?? world.runtime,
+      runtime: world.runtime,
       hooks: world.hooks,
       artifacts,
       runtimes,
@@ -128,25 +118,16 @@ export async function harness(
       rollouts,
       releases,
       previews,
-      previewIntents,
       env,
       projectRuntime,
       config,
       clock,
       probe: world.probe,
       host: world.host,
-      ...(options.startupCleanupUnknown === true ? { startupCleanupUnknown: true } : {}),
-      ...(options.startupCleanupBlockedScopes !== undefined
-        ? { startupCleanupBlockedScopes: options.startupCleanupBlockedScopes }
-        : {}),
       ...(options.managed !== undefined ? { managed: options.managed } : {}),
-      ...(options.afterCleanupPump !== undefined ? { afterCleanupPump: options.afterCleanupPump } : {}),
       ...(options.hosts === false ? {} : { hosts: { site: (id: string) => `${id}.sites.test`, preview: (id: string) => `${id}.previews.test` } }),
       newId: (prefix) => `${prefix}_${(++idCounter).toString(16).padStart(6, "0")}`,
-       onEvent: (event) => {
-         events.push(event);
-         options.onEvent?.(event);
-       },
+      onEvent: (event) => events.push(event),
     });
   }
 
@@ -157,7 +138,6 @@ export async function harness(
     artifacts,
     releases,
     previews,
-    previewIntents,
     env,
     instances,
     rollouts,

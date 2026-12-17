@@ -21,7 +21,7 @@ describe("app database password sealing", () => {
   test("a ciphertext opens only for its own project, scope and key version", () => {
     const sealed = crypto.seal("p".repeat(40), { projectId: ID, scope: "production" });
     expect(() => crypto.open(sealed, { projectId: OTHER, scope: "production", keyVersion: 1 })).toThrow(CryptoError);
-    expect(() => crypto.open(sealed, { projectId: ID, scope: "preview", keyVersion: 1 })).toThrow(CryptoError);
+    expect(() => crypto.open(sealed, { projectId: ID, scope: "preview" as never, keyVersion: 1 })).toThrow(CryptoError);
     expect(() => crypto.open(sealed, { projectId: ID, scope: "production", keyVersion: 2 })).toThrow(CryptoError);
   });
 
@@ -41,7 +41,6 @@ describe("app database password sealing", () => {
   test("the info is fixed forever and the column names the scope", () => {
     expect(APP_DATABASE_HKDF_INFO).toBe("mf-appdb-v1");
     expect(appDatabasePasswordColumn("production")).toBe("project_app_databases.password_enc:production");
-    expect(appDatabasePasswordColumn("preview")).toBe("project_app_databases.password_enc:preview");
     // A value sealed by hand with exactly that info and context opens (the format is the shared box's).
     const aad = contextAad({ projectId: ID, column: "project_app_databases.password_enc:production", keyVersion: 1 });
     const byHand = createSecretBox({ masterKey: key, info: "mf-appdb-v1" }).seal("x".repeat(30), aad);
@@ -50,10 +49,10 @@ describe("app database password sealing", () => {
 
   test("a key version is carried by the envelope", () => {
     const v2 = createAppDatabaseCrypto({ masterKey: key, keyVersion: 2 });
-    const sealed = v2.seal("p".repeat(40), { projectId: ID, scope: "preview" });
+    const sealed = v2.seal("p".repeat(40), { projectId: ID, scope: "production" });
     expect(sealed.startsWith("mfe1.2.")).toBe(true);
     expect(v2.keyVersion).toBe(2);
-    expect(() => crypto.open(sealed, { projectId: ID, scope: "preview", keyVersion: 2 })).toThrow(CryptoError);
+    expect(() => crypto.open(sealed, { projectId: ID, scope: "production", keyVersion: 2 })).toThrow(CryptoError);
   });
 
   test("a short master key is refused", () => {

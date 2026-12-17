@@ -46,21 +46,11 @@ export class FakeWorld {
   readonly probes: Array<{ port: number; path: string; host: string }> = [];
   /** One entry per `serve` call: `ok`, `exit:<code>` (the process dies before it is ready) or `timeout`. */
   serveScript: string[] = [];
-  /** Simulates process identities captured by adapter startup reconciliation. */
-  startupSurvivorsRemain = false;
   /** When set, `create` rejects with this code. */
   failCreate: "capacity_exhausted" | "unavailable_runtime" | undefined;
-  /** One-shot create refusal, used to model capacity that becomes available on a later reconciliation pass. */
-  failNextCreate: "capacity_exhausted" | "unavailable_runtime" | undefined;
-  failDestroy = false;
-  beforeDestroy: ((id: SandboxId) => Promise<void>) | undefined;
   failDeliver = false;
   /** Called after `serve` succeeded, with the new process (lets a test make it healthy or sick). */
   onServed: ((id: SandboxId) => void) | undefined;
-  afterProbe: (() => void) | undefined;
-  /** Async barriers for deterministic lock-order and credential-race tests. */
-  beforeCreate: ((spec: SandboxCreateSpec) => Promise<void>) | undefined;
-  beforeServe: ((id: SandboxId, request: ServeRequest) => Promise<void>) | undefined;
   /**
    * Schedules the adapter's lifetime stop (`maxLifetimeSeconds` after `create`) on the test's clock; the harness sets it.
    * Without it a sandbox lives forever. At the deadline the VM halts (a served process ends with exit code 137) and,
@@ -83,15 +73,8 @@ export class FakeWorld {
   }
 
   readonly runtime: HostingRuntime = {
-    recheckStartupCleanup: async () => !this.startupSurvivorsRemain,
     create: async (spec: SandboxCreateSpec): Promise<SandboxInfo> => {
-      await this.beforeCreate?.(spec);
       if (this.failCreate !== undefined) throw new SandboxError({ code: this.failCreate });
-      if (this.failNextCreate !== undefined) {
-        const code = this.failNextCreate;
-        this.failNextCreate = undefined;
-        throw new SandboxError({ code });
-      }
       const id = `sbx_${this.#nextId++}`;
       this.created.push(spec);
       const sandbox: Sandbox = { id, spec, state: "created", files: [], served: undefined, health: "default", expired: false };
@@ -117,8 +100,6 @@ export class FakeWorld {
       return this.#info(id);
     },
     destroy: async (id) => {
-      await this.beforeDestroy?.(id);
-      if (this.failDestroy) throw new SandboxError({ code: "unavailable_runtime" });
       const sandbox = this.sandboxes.get(id);
       if (sandbox === undefined) return;
       if (sandbox.served?.alive === true) this.#die(sandbox, 137);
@@ -131,7 +112,6 @@ export class FakeWorld {
         .filter((info) => filter?.purpose === undefined || info.spec.purpose === filter.purpose);
     },
     serve: async (id, request) => {
-      await this.beforeServe?.(id, request);
       const sandbox = this.#require(id);
       if (sandbox.expired) throw new SandboxError({ code: "timeout" });
       this.serveCalls.push({ id, request, at: this.now() });
@@ -166,14 +146,10 @@ export class FakeWorld {
     this.probes.push({ port: target.port, path: request.path, host: request.hostHeader });
     for (const sandbox of this.sandboxes.values()) {
       if (sandbox.served?.alive === true && sandbox.served.endpoint.port === target.port) {
-        const result = this.healthScript.length > 0
-          ? this.healthScript.shift()
-          : sandbox.health === "default" ? this.defaultHealth : sandbox.health;
-        this.afterProbe?.();
-        return result;
+        if (this.healthScript.length > 0) return this.healthScript.shift();
+        return sandbox.health === "default" ? this.defaultHealth : sandbox.health;
       }
     }
-    this.afterProbe?.();
     return undefined;
   };
 

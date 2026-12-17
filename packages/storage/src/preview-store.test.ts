@@ -76,8 +76,8 @@ describe("PreviewStore", () => {
         { id: "rin_legacy_lost", preview_generation_id: ownedGenerationId },
         { id: "rin_legacy_owned", preview_generation_id: ownedGenerationId },
       ]);
-      expect(sqlite.query<{ preview_generation_id: number }, []>("SELECT preview_generation_id FROM preview_runtime_intents").all())
-        .toEqual([{ preview_generation_id: ownedGenerationId }]);
+      // The retry rows went through 0022's backfill without error; migration 0024 then removed the table (the retry machinery is gone).
+      expect(sqlite.query("SELECT name FROM sqlite_master WHERE name = 'managed_preview_retries'").all()).toEqual([]);
       expect(() => sqlite.query(
         "INSERT INTO previews (id_hash, project_id, digest, created_at, expires_at, slug) VALUES (?, ?, ?, 6000, 7000, ?)",
       ).run(hashPreviewId("historical-owned"), second, DIGEST, "historical-owned")).toThrow(/reserved/);

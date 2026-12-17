@@ -16,9 +16,6 @@ export type DeliverFile = {
  * adapter's method, structurally compatible). Tenant code runs only behind this; there is no host fallback.
  */
 export type HostingRuntime = Pick<SandboxRuntime, "create" | "start" | "stop" | "destroy" | "serve" | "list"> & {
-  recheckStartupCleanup?(): Promise<boolean>;
-  /** @deprecated Use `recheckStartupCleanup`. */
-  reverifyStartupSurvivors?(): Promise<boolean>;
   deliverArtifact(
     id: SandboxId,
     files: readonly DeliverFile[],
@@ -122,6 +119,8 @@ export type RolloutFailure =
       readonly ok: false;
       readonly reason: "unknown_runtime" | "artifact_not_found" | "rollout_in_progress" | "closed" | "no_production";
     }
+  /** The project's first release needs its database emptied (docs/app-databases.md) and that failed: nothing went live; publishing again retries it. */
+  | { readonly ok: false; readonly reason: "database_reset_failed"; readonly rolloutId: string }
   | {
       readonly ok: false;
       /** The candidate never became healthy: the old release and its instance are untouched. */
@@ -130,14 +129,7 @@ export type RolloutFailure =
     };
 
 export type RolloutOutcome =
-  | {
-      readonly ok: true;
-      readonly changed: boolean;
-      readonly release: CurrentRelease | undefined;
-      readonly rolloutId: string | undefined;
-      /** The release is committed and routed; cleanup of the previous instance remains retryable. */
-      readonly cleanupPending?: true;
-    }
+  | { readonly ok: true; readonly changed: boolean; readonly release: CurrentRelease | undefined; readonly rolloutId: string | undefined }
   | RolloutFailure;
 
 export type InstanceStatusView = {
@@ -147,8 +139,6 @@ export type InstanceStatusView = {
   readonly digest: string;
   readonly status: string;
   readonly envRevision: number;
-  /** Managed credential generation injected at creation (zero when no managed environment exists). */
-  readonly managedVersion: number;
   /** Exits seen in the last 15 minutes. */
   readonly recentExits: number;
   readonly expiresAt: number;
@@ -165,8 +155,6 @@ export type SupervisorStatus = {
   };
   readonly unfinishedRollouts: readonly { readonly id: string; readonly projectId: string; readonly kind: string; readonly status: string }[];
   readonly reconciled: boolean;
-  /** Startup leftovers have not yet been confirmed absent; credential writers remain blocked while true. */
-  readonly startupCleanup: { readonly blocked: boolean };
 };
 
 export type ReconcileReport = {
@@ -179,9 +167,6 @@ export type ReconcileReport = {
   readonly previewsRecreated: readonly string[];
   readonly previewsPaused: readonly string[];
 };
-
-/** Outcome of the platform database-capacity/readiness gate supplied by server startup. */
-export type ManagedReadinessOutcome = "ready" | "unavailable" | "cancelled";
 
 export type RolloutTerminalOutcome = "completed" | "failed" | "abandoned";
 export type HostingEvent = {

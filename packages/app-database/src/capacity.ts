@@ -1,10 +1,10 @@
 import { DEFAULT_TOTAL_QUOTA_BYTES } from "./limits";
 
 /**
- * Why reservation refuses a new database (ADR 0014): configured quota ceiling, aggregate measured-usage estimate,
- * or the physical data-volume free-space floor. All answer `409 app_database_capacity` with distinct reasons.
+ * Why a new database is refused at creation (ADR 0014): the configured quotas would exceed the total (`total`), or the
+ * measured data-volume usage already leaves no room for the new quota (`disk`). Both answer `409 app_database_capacity`.
  */
-export type AppDatabaseCapacityRefusal = "total" | "measured_usage" | "disk_floor";
+export type AppDatabaseCapacityRefusal = "total" | "disk";
 
 export type AppDatabaseCapacityInput = {
   /** The quotas of the live databases, summed (the store's `totals().quotaBytes`). */
@@ -22,9 +22,9 @@ export type AppDatabaseCapacityInput = {
 };
 
 /**
- * The capacity gate for reserving a new database. Aggregate measured usage is an estimate against the configured quota
- * budget; the physical free-space floor is independent and is rechecked at allocation time. An empty result permits
- * reservation subject to that later allocation check.
+ * The capacity gate for a new database. The `total` check is deterministic (configured quotas only); the `disk` check is
+ * the data-volume free-space floor: the sizes last measured by the quota watcher plus the new quota must still fit the
+ * total. An empty result means the database may be created.
  */
 export function checkProvisionCapacity(input: AppDatabaseCapacityInput): AppDatabaseCapacityRefusal | undefined {
   if (!Number.isSafeInteger(input.currentQuotaBytes) || input.currentQuotaBytes < 0) {
@@ -35,7 +35,7 @@ export function checkProvisionCapacity(input: AppDatabaseCapacityInput): AppData
   }
   const total = input.totalQuotaBytes ?? DEFAULT_TOTAL_QUOTA_BYTES;
   if (input.currentQuotaBytes + input.newQuotaBytes > total) return "total";
-  if (input.currentSizeBytes !== undefined && input.currentSizeBytes + input.newQuotaBytes > total) return "measured_usage";
+  if (input.currentSizeBytes !== undefined && input.currentSizeBytes + input.newQuotaBytes > total) return "disk";
   if (input.freeDiskBytes !== undefined || input.freeDiskFloorBytes !== undefined) {
     if (
       !Number.isSafeInteger(input.freeDiskBytes) ||
@@ -45,7 +45,7 @@ export function checkProvisionCapacity(input: AppDatabaseCapacityInput): AppData
     ) {
       throw new RangeError("freeDiskBytes and freeDiskFloorBytes must be non-negative safe integers");
     }
-    if ((input.freeDiskBytes as number) < (input.freeDiskFloorBytes as number)) return "disk_floor";
+    if ((input.freeDiskBytes as number) < (input.freeDiskFloorBytes as number)) return "disk";
   }
   return undefined;
 }

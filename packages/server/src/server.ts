@@ -79,7 +79,7 @@ import { DomainReconciler } from "./domains/reconciler";
 import { DomainService } from "./domains/service";
 import { ProviderError, type DomainProvider } from "./domains/provider";
 import type { TxtVerifier } from "./domains/txt-verifier";
-import { systemClock, type Clock, type ManagedEnvSource, type ManagedReadinessOutcome, type Supervisor } from "@manyforge/hosting";
+import { systemClock, type Clock, type ManagedEnvSource } from "@manyforge/hosting";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
 export { DEFAULT_ARTIFACT_LIMITS };
@@ -506,12 +506,6 @@ export type StartOptions = TuningOptions & {
   readonly print?: (text: string) => void;
   /** Tests only: replaces the public-DNS TXT lookup of custom domains. */
   readonly txtVerifier?: TxtVerifier;
-  /** Test-only observer/injection points for exercising startServer's runtime wiring without KVM or PostgreSQL. */
-  readonly appDatabaseRuntimeForTest?: (runtime: AppDatabaseRuntime) => void;
-  readonly startHostingRuntimeForTest?: (
-    input: import("./hosting-runtime").HostingRuntimeInput,
-  ) => Promise<import("./hosting-runtime").HostingRuntime>;
-  readonly skipRuntimePreflightForTest?: boolean;
 };
 
 async function prepareDataRoot(dataRoot: string): Promise<string> {
@@ -672,38 +666,14 @@ const APP_DATABASE_ENV_NAME = "DATABASE_URL";
 /** Read-only mount of the PostgreSQL data volume. Only statfs is called; the platform never reads database files. */
 const APP_DATABASE_DATA_VOLUME_PATH = "/run/manyforge-pgdata";
 
-export type AppDatabaseRuntime = {
+type AppDatabaseRuntime = {
   readonly admin: AppDatabaseAdmin;
   readonly managed: ManagedEnvSource;
-  readonly reconcileBeforeHosting: (
-    withMaintenance?: <T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>,
-  ) => Promise<ManagedReadinessOutcome>;
+  readonly reconcileBeforeHosting: () => Promise<void>;
   readonly startQuotaWatcher: () => void;
   readonly setCapacityWatch: (watch: CapacityWatch) => void;
-  readonly setCredentialMaintenance: (
-    withMaintenance: <T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>,
-  ) => void;
-  readonly retryStartupReconciliation: (
-    withMaintenance?: <T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>,
-  ) => Promise<ManagedReadinessOutcome>;
   readonly close: () => Promise<void>;
 };
-
-/** Narrow injection points used by real-PostgreSQL construction tests; production callers omit this object. */
-export type AppDatabaseConstructionTestHooks = {
-  readonly gatePort?: number;
-  readonly databaseAllocationReady?: () => boolean;
-  readonly diskCapacity?: () => { readonly freeBytes: number; readonly floorBytes: number };
-  readonly onVerifierWrite?: (projectId: string, scope: "production" | "preview") => void | Promise<void>;
-};
-
-/** Shared production binding between quota resume and the supervisor's project/scope maintenance gate. */
-export function bindAppDatabaseCredentialMaintenance(
-  appDatabase: AppDatabaseRuntime,
-  supervisor: Pick<Supervisor, "withCredentialMaintenance">,
-): void {
-  appDatabase.setCredentialMaintenance(supervisor.withCredentialMaintenance.bind(supervisor));
-}
 
 /**
  * The platform side of the per-project app databases (ADR 0014): the provisioner over the auth admin URL (the unix
@@ -711,13 +681,12 @@ export function bindAppDatabaseCredentialMaintenance(
  * memory. Built only when both ManyForge Auth and `MANYFORGE_APP_DATABASE_ADDRESS` are configured, which is also when
  * the connection-capacity check already added the app databases' 18 connections.
  */
-export function startAppDatabase(
+function startAppDatabase(
   config: ServerConfig,
   auth: NonNullable<ServerConfig["auth"]>,
   appDatabase: NonNullable<ServerConfig["appDatabase"]>,
   secretsKey: NonNullable<ServerConfig["secretsKey"]>,
   storage: Storage,
-  testHooks: AppDatabaseConstructionTestHooks = {},
 ): AppDatabaseRuntime {
   const crypto = createAppDatabaseCrypto({ masterKey: secretsKey.masterKey });
   const store = new ProjectAppDatabaseStore(storage.db);
@@ -726,17 +695,8 @@ export function startAppDatabase(
     config: { databaseUrl: auth.databaseUrl },
     store,
     crypto,
-    gate: { address: appDatabase.address, port: testHooks.gatePort ?? appDatabase.port },
+    gate: { address: appDatabase.address, port: appDatabase.port },
     capacityReady: () => capacityWatch?.state() === "ok",
-    databaseAllocationReady: testHooks.databaseAllocationReady ?? (() => {
-      try {
-        const fs = statfsSync(APP_DATABASE_DATA_VOLUME_PATH);
-        return Number(fs.bavail) * Number(fs.bsize) >= config.runtime!.hosting.minFreeDiskBytes;
-      } catch {
-        return false;
-      }
-    }),
-    ...(testHooks.onVerifierWrite !== undefined ? { onVerifierWrite: testHooks.onVerifierWrite } : {}),
     onFailure: (report) =>
       console.error(`manyforge-appdb: provisioning failed (${report.reason}${report.code !== undefined ? ` ${report.code}` : ""})`),
   });
@@ -744,40 +704,31 @@ export function startAppDatabase(
     store,
     pool: provisioner.adminPool,
     withScopeLock: (projectId, scope, work) => provisioner.withScopeLock(projectId, scope, work),
-    onResumeProvisioning: async (projectId, scope) => (await provisioner.ensureProvisioned(projectId, scope)).ok,
     onError: () => console.error("manyforge-appdb: quota check failed"),
     onMeasurementFailure: (row) =>
       console.error(`manyforge-appdb: ALERT quota measurement stale for ${row.projectId}/${row.scope}`),
+    onSuspended: (row) =>
+      console.error(`manyforge-appdb: ALERT database over quota, suspended: ${row.projectId}/${row.scope} (an operator must raise the quota)`),
   });
   let capacityWatch: CapacityWatch | undefined;
-  let managedReconciliation: Promise<ManagedReadinessOutcome> | undefined;
-  let managedReconciliationOutcome: ManagedReadinessOutcome | "pending" = "pending";
-  let credentialMaintenance:
-    | (<T>(projectId: string, scope: "production" | "preview", operation: () => Promise<T>) => Promise<T>)
-    | undefined;
-  const pendingStartupReconciliation = new Map<string, { readonly projectId: string; readonly scope: "production" | "preview" }>();
   // The password never leaves the supervisor's frame: it is handed to the guest process and fed to the log redactor, nothing stores or returns it.
+  // A project has one database: previews and production receive the same credentials, whichever scope asks.
   const managed: ManagedEnvSource = {
-    readiness() {
-      if (capacityWatch?.state() === "insufficient") return "unavailable";
-      return managedReconciliationOutcome;
-    },
-    hasIntent(projectId, scope) {
-      const row = store.get(projectId, scope);
-      return row !== undefined && row.deletedAt === null;
-    },
-    forScope(projectId, scope) {
-      const connection = provisioner.connectionFor(projectId, scope);
+    forScope(projectId) {
+      const connection = provisioner.connectionFor(projectId, "production");
       if (connection === undefined) return undefined;
       return {
         values: Object.freeze({ [APP_DATABASE_ENV_NAME]: connection.url }),
-        version: connection.secretVersion,
         extraSecrets: Object.freeze({ DATABASE_PASSWORD: connection.password }),
         privateAddresses: Object.freeze([appDatabase.address]),
       };
     },
-    subscribe(listener) {
-      return store.onChange(() => listener());
+    // The one-time wipe before a project's first release goes live (docs/app-databases.md): no database means nothing to empty.
+    async resetForGoLive(projectId) {
+      const row = store.get(projectId, "production");
+      if (row === undefined || row.deletedAt !== null) return true;
+      const result = await provisioner.reset(projectId);
+      return result.ok;
     },
   };
   return {
@@ -786,85 +737,23 @@ export function startAppDatabase(
       provisioner,
       envName: APP_DATABASE_ENV_NAME,
       setQuota: (projectId, scope, quotaBytes) => quotaWatcher.setQuota(projectId, scope, quotaBytes),
-      setQuotaWithOutcome: (projectId, scope, quotaBytes) => quotaWatcher.setQuotaWithOutcome(projectId, scope, quotaBytes),
       applyQuota: (projectId, scope) => quotaWatcher.applyQuota(projectId, scope),
-      applyQuotaWithOutcome: (projectId, scope) => quotaWatcher.applyQuotaWithOutcome(projectId, scope),
-      quotaApplyUsesMaintenance: true,
-      diskCapacity: testHooks.diskCapacity ?? (() => {
+      diskCapacity: () => {
         const fs = statfsSync(APP_DATABASE_DATA_VOLUME_PATH);
         return { freeBytes: Number(fs.bavail) * Number(fs.bsize), floorBytes: config.runtime!.hosting.minFreeDiskBytes };
-      }),
+      },
       capacityState: () => capacityWatch?.state() ?? "pending",
     },
     managed,
-    reconcileBeforeHosting: (withMaintenance) => {
-      if (managedReconciliation !== undefined) return managedReconciliation;
-      if (capacityWatch === undefined) return Promise.resolve("unavailable");
-      managedReconciliation = capacityWatch.waitForReady().then(async (availability): Promise<ManagedReadinessOutcome> => {
-        managedReconciliationOutcome = availability === "ready" ? "pending" : availability;
-        if (availability !== "ready") {
-          console.error(`manyforge-appdb: startup reconciliation not run (${availability})`);
-          return availability;
-        }
-        try {
-          credentialMaintenance = withMaintenance ?? credentialMaintenance;
-          const report = await provisioner.reconcile(credentialMaintenance);
-          pendingStartupReconciliation.clear();
-          for (const failed of report.failed) {
-            const key = `${failed.projectId}/${failed.scope}`;
-            pendingStartupReconciliation.set(key, { projectId: failed.projectId, scope: failed.scope });
-          }
-          if (report.attempted > 0) {
-            console.error(`manyforge-appdb: reconciled ${report.attempted} database(s), ${report.failed.length} failed`);
-          }
-          managedReconciliationOutcome = "ready";
-          return "ready";
-        } catch (error) {
-          for (const row of store.listNeedingReconcile()) {
-            pendingStartupReconciliation.set(`${row.projectId}/${row.scope}`, { projectId: row.projectId, scope: row.scope });
-          }
-          // The capacity gate is ready; an individual durable intent remains gated by its missing per-scope snapshot.
-          managedReconciliationOutcome = "ready";
-          console.error(`manyforge-appdb: startup reconciliation failed (${error instanceof Error ? error.name : "error"})`);
-          return "ready";
-        }
-      }).finally(() => {
-        managedReconciliation = undefined;
-      });
-      return managedReconciliation;
-    },
-    retryStartupReconciliation: async (withMaintenance): Promise<ManagedReadinessOutcome> => {
-      if (withMaintenance !== undefined) credentialMaintenance = withMaintenance;
-      if (pendingStartupReconciliation.size === 0) return managedReconciliationOutcome === "pending" ? "ready" : managedReconciliationOutcome;
-      if (capacityWatch === undefined) return "unavailable";
-      if (managedReconciliation !== undefined) return managedReconciliation;
-      const targets = [...pendingStartupReconciliation.values()];
-      const retry = provisioner.reconcile(credentialMaintenance, targets).then((report): ManagedReadinessOutcome => {
-        const stillFailed = new Set(report.failed.map((row) => `${row.projectId}/${row.scope}`));
-        for (const target of targets) {
-          const key = `${target.projectId}/${target.scope}`;
-          if (!stillFailed.has(key)) pendingStartupReconciliation.delete(key);
-        }
-        for (const failed of report.failed) {
-          pendingStartupReconciliation.set(`${failed.projectId}/${failed.scope}`, { projectId: failed.projectId, scope: failed.scope });
-        }
-        return "ready";
-      }).catch((error: unknown): ManagedReadinessOutcome => {
-        console.error(`manyforge-appdb: startup reconciliation retry failed (${error instanceof Error ? error.name : "error"})`);
-        return "ready";
-      }).finally(() => {
-        managedReconciliation = undefined;
-      });
-      managedReconciliation = retry;
-      return retry;
+    reconcileBeforeHosting: async () => {
+      const report = await provisioner.reconcile();
+      if (report.attempted > 0) {
+        console.error(`manyforge-appdb: reconciled ${report.attempted} database(s), ${report.failed.length} failed`);
+      }
     },
     startQuotaWatcher: () => quotaWatcher.start(),
     setCapacityWatch: (watch) => {
       capacityWatch = watch;
-    },
-    setCredentialMaintenance: (withMaintenance) => {
-      credentialMaintenance = withMaintenance;
-      quotaWatcher.setCredentialMaintenance(withMaintenance);
     },
     close: async () => {
       try {
@@ -881,22 +770,12 @@ const APP_DATABASE_LOG_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const APP_DATABASE_LOG_STATES = new Set(["ready", "suspended", "failed", "provisioning"]);
 
 /** Formats only fixed lifecycle fields; secret material and tenant configuration are never interpolated. */
-export function appDatabaseStateLogLine(
-  row: Pick<AppDatabaseRow, "projectId" | "scope" | "state" | "secretVersion">,
-): string | undefined {
-  if (
-    !APP_DATABASE_LOG_ID.test(row.projectId) ||
-    (row.scope !== "production" && row.scope !== "preview") ||
-    !APP_DATABASE_LOG_STATES.has(row.state) ||
-    !Number.isSafeInteger(row.secretVersion) ||
-    row.secretVersion < 1
-  ) {
-    return undefined;
-  }
-  return `manyforge-appdb: database ${row.projectId}/${row.scope} state=${row.state} version=${row.secretVersion}`;
+export function appDatabaseStateLogLine(row: Pick<AppDatabaseRow, "projectId" | "scope" | "state">): string | undefined {
+  if (!APP_DATABASE_LOG_ID.test(row.projectId) || row.scope !== "production" || !APP_DATABASE_LOG_STATES.has(row.state)) return undefined;
+  return `manyforge-appdb: database ${row.projectId}/${row.scope} state=${row.state}`;
 }
 
-/** Logs only committed lifecycle/version transitions; other store changes remain invisible to this observer. */
+/** Logs only committed lifecycle transitions. */
 export function subscribeAppDatabaseStateLogs(
   store: Pick<ProjectAppDatabaseStore, "onStateTransition">,
   log: (line: string) => void = (line) => console.error(line),
@@ -928,7 +807,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
   const limits = options.limits ?? DEFAULT_ARTIFACT_LIMITS;
   const storeRoot = await prepareDataRoot(config.dataRoot);
   // Static and disabled modes never reach this: no BoxLite module is loaded, no directory or lock is created.
-  if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && options.skipRuntimePreflightForTest !== true) {
+  if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined) {
     runtimePreflight(config.runtime, { dataRoot: config.dataRoot });
   }
   const storage = openStorage(join(config.dataRoot, "manyforge.db"));
@@ -955,35 +834,20 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
           ? startAppDatabase(config, config.auth, config.appDatabase, config.secretsKey, storage)
           : undefined;
       appDatabaseRuntime = appDatabase;
-      if (appDatabaseRuntime !== undefined) options.appDatabaseRuntimeForTest?.(appDatabaseRuntime);
     }
     if (config.auth !== undefined) authRuntime = await startAuth(config, config.auth, storage, (projectId) => domainsService?.primaryOrigin(projectId));
     if (authRuntime !== undefined) appDatabaseRuntime?.setCapacityWatch(authRuntime.capacity);
     if (config.mode === ARTIFACT_HOSTING_MODE && config.runtime !== undefined && envBox !== undefined) {
       // Opens the adapter (its lock, the SDK, KVM) before anything is bound: a failure here is a refusal to start.
-      const input: import("./hosting-runtime").HostingRuntimeInput = {
+      const { startHostingRuntime } = await import("./hosting-runtime");
+      hostingRuntime = await startHostingRuntime({
         config,
         runtime: config.runtime,
         storage,
         artifacts,
         envBox,
         ...(appDatabaseRuntime !== undefined ? { managed: appDatabaseRuntime.managed } : {}),
-        ...(appDatabaseRuntime !== undefined
-          ? {
-              afterCleanupPump: () =>
-                appDatabaseRuntime!.retryStartupReconciliation(
-                  hostingRuntime!.supervisor.withCredentialMaintenance.bind(hostingRuntime!.supervisor),
-                ).then(() => undefined),
-            }
-          : {}),
-      };
-      if (options.startHostingRuntimeForTest !== undefined) {
-        hostingRuntime = await options.startHostingRuntimeForTest(input);
-      } else {
-        const { startHostingRuntime } = await import("./hosting-runtime");
-        hostingRuntime = await startHostingRuntime(input);
-      }
-      if (appDatabaseRuntime !== undefined) bindAppDatabaseCredentialMaintenance(appDatabaseRuntime, hostingRuntime.supervisor);
+      });
     }
     if (config.auth !== undefined && config.dataEnabled === true && authRuntime !== undefined) {
       dataRuntime = startData(config.auth, storage, authRuntime.capacity);
@@ -1078,11 +942,8 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
     domainReconciler?.start();
     // The BoxLite adapter's controller lock is already held. Start the listener first; recover PostgreSQL intents in the
     // background, and gate only workloads that declare DATABASE_URL while unrelated dynamic hosting reconciles immediately.
-    const managedCredentialsReady = appDatabaseRuntime?.reconcileBeforeHosting(
-      hostingRuntime?.supervisor.withCredentialMaintenance.bind(hostingRuntime.supervisor),
-    ).catch((error: unknown): ManagedReadinessOutcome => {
+    const managedCredentialsReady = appDatabaseRuntime?.reconcileBeforeHosting().catch((error: unknown) => {
       console.error(`manyforge-appdb: startup reconciliation failed (${error instanceof Error ? error.name : "error"})`);
-      return "unavailable";
     });
     if (hostingRuntime !== undefined) void hostingRuntime.reconcile(managedCredentialsReady);
     const adminToken = server.tokens.createAdminTokenIfNone();

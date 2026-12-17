@@ -33,7 +33,7 @@ function make(options: Partial<ConstructorParameters<typeof AppDatabaseProvision
 }
 const project = () => new DeploymentStore(storage.db).createProject({ at: "2026-01-01T00:00:00.000Z" }).id;
 
-function readyRow(projectId: string, scope: "production" | "preview", password = "p".repeat(43)) {
+function readyRow(projectId: string, scope: "production", password = "p".repeat(43)) {
   const names = deriveAppDatabaseNames(projectId, scope);
   store.ensureIntent(projectId, scope, () => ({
     dbName: names.database,
@@ -63,7 +63,8 @@ describe("what needs no PostgreSQL", () => {
   test("a project id that is not canonical is refused before anything is stored", async () => {
     const p = make();
     expect(await p.ensureProvisioned("prj_nope", "production")).toEqual({ ok: false, error: { code: "invalid_project_id" } });
-    expect(await p.rotate("prj_nope", "production")).toEqual({ ok: false, error: { code: "invalid_project_id" } });
+    expect(await p.reset("prj_nope")).toEqual({ ok: false, error: { code: "invalid_project_id" } });
+    expect(await p.drop("prj_nope")).toEqual({ ok: false, error: { code: "invalid_project_id" } });
     expect(store.listAll()).toEqual([]);
   });
 
@@ -73,62 +74,29 @@ describe("what needs no PostgreSQL", () => {
     expect(await make().ensureProvisioned(id, "production")).toEqual({ ok: true, projectId: id, scope: "production", alreadyReady: true });
   });
 
-  test("a suspended database is refused for provisioning and rotation", async () => {
+  test("a suspended database is refused for provisioning and for the go-live reset", async () => {
     const id = project();
     readyRow(id, "production");
     store.suspend(id, "production");
     expect(await make().ensureProvisioned(id, "production")).toEqual({ ok: false, error: { code: "suspended" } });
-    expect(await make().rotate(id, "production")).toEqual({ ok: false, error: { code: "suspended" } });
+    expect(await make().reset(id)).toEqual({ ok: false, error: { code: "suspended" } });
+    expect(store.get(id, "production")?.state).toBe("suspended");
   });
 
-  test("startup reconcile invokes maintenance per unfinished credential scope before PostgreSQL work", async () => {
+  test("resetting or dropping a database that does not exist is project_not_found", async () => {
     const id = project();
-    const names = deriveAppDatabaseNames(id, "production");
-    store.ensureIntent(id, "production", () => ({
-      dbName: names.database,
-      roleName: names.role,
-      passwordEnc: crypto.seal("p".repeat(43), { projectId: id, scope: "production" }),
-      keyVersion: crypto.keyVersion,
-      quotaBytes: 1024 ** 3,
-    }));
-    const entered: string[] = [];
-    const report = await make().reconcile(async (projectId, scope, operation) => {
-      entered.push(`${projectId}/${scope}`);
-      return operation();
-    });
-
-    expect(entered).toEqual([`${id}/production`]);
-    expect(report.attempted).toBe(1);
-    expect(report.failed).toHaveLength(1);
+    expect(await make().reset(id)).toEqual({ ok: false, error: { code: "project_not_found" } });
+    expect(await make().drop(id)).toEqual({ ok: false, error: { code: "project_not_found" } });
   });
 
-  test("startup reconcile continues other scopes when one scope's maintenance gate rejects", async () => {
+  test("an unreachable PostgreSQL leaves a ready database ready: the reset fails before recording anything", async () => {
     const id = project();
-    for (const scope of ["production", "preview"] as const) {
-      const names = deriveAppDatabaseNames(id, scope);
-      store.ensureIntent(id, scope, () => ({
-        dbName: names.database,
-        roleName: names.role,
-        passwordEnc: crypto.seal("p".repeat(43), { projectId: id, scope }),
-        keyVersion: crypto.keyVersion,
-        quotaBytes: 1024 ** 3,
-      }));
-    }
-    const entered: string[] = [];
-    const report = await make().reconcile(async (_projectId, scope, operation) => {
-      entered.push(scope);
-      if (scope === "production") throw new Error("startup cleanup pending");
-      return operation();
-    });
-
-    expect(entered).toHaveLength(2);
-    expect(new Set(entered)).toEqual(new Set(["production", "preview"]));
-    expect(report.attempted).toBe(2);
-    expect(new Set(report.failed.map((entry) => entry.scope))).toEqual(new Set(["production", "preview"]));
-  });
-
-  test("rotating a database that does not exist is project_not_found", async () => {
-    expect(await make().rotate(project(), "production")).toEqual({ ok: false, error: { code: "project_not_found" } });
+    readyRow(id, "production");
+    expect(await make().reset(id)).toEqual({ ok: false, error: { code: "provisioning_failed", reason: "postgres_unreachable" } });
+    expect(store.get(id, "production")?.state).toBe("ready");
+    // The drop fails the same way and must not remove the row it could not drop.
+    expect(await make().drop(id)).toEqual({ ok: false, error: { code: "provisioning_failed", reason: "postgres_unreachable" } });
+    expect(store.get(id, "production")).toBeDefined();
   });
 
   test("an unreachable PostgreSQL is a fixed code, and no row is created for a project that does not exist", async () => {
@@ -144,7 +112,7 @@ describe("what needs no PostgreSQL", () => {
 });
 
 describe("connectionFor", () => {
-  test("builds the workload's URL for a ready database, with the version that tells a stale password", () => {
+  test("builds the workload's URL for a ready database, and only while it is ready", () => {
     const id = project();
     const password = randomBytes(32).toString("base64url");
     const names = readyRow(id, "production", password);
@@ -156,19 +124,19 @@ describe("connectionFor", () => {
       database: names.database,
       role: names.role,
     });
-    store.beginRotation(id, "production", { passwordEnc: crypto.seal("n".repeat(43), { projectId: id, scope: "production" }), keyVersion: crypto.keyVersion });
-    expect(make().connectionFor(id, "production")).toBeUndefined(); // provisioning again: not usable until the new password is applied
+    // Being emptied for go-live (provisioning again): no workload is handed the credential until the reset is verified.
+    store.markResetting(id, "production");
+    expect(make().connectionFor(id, "production")).toBeUndefined();
     store.markReady(id, "production");
-    expect(make().connectionFor(id, "production")).toMatchObject({ secretVersion: 2, password: "n".repeat(43) });
+    expect(make().connectionFor(id, "production")).toMatchObject({ secretVersion: 1, password });
   });
 
-  test("only ready databases have a connection, and the scopes are independent", () => {
+  test("only ready databases have a connection", () => {
     const id = project();
-    readyRow(id, "production");
     const p = make();
-    expect(p.connectionFor(id, "preview")).toBeUndefined();
-    store.ensureIntent(id, "preview", () => ({ ...(() => { const n = deriveAppDatabaseNames(id, "preview"); return { dbName: n.database, roleName: n.role }; })(), passwordEnc: crypto.seal("q".repeat(43), { projectId: id, scope: "preview" }), keyVersion: 1, quotaBytes: 1024 ** 3 }));
-    expect(p.connectionFor(id, "preview")).toBeUndefined(); // provisioning
+    expect(p.connectionFor(id, "production")).toBeUndefined();
+    readyRow(id, "production");
+    expect(p.connectionFor(id, "production")).toBeDefined();
     store.suspend(id, "production");
     expect(p.connectionFor(id, "production")).toBeUndefined();
   });
@@ -186,7 +154,6 @@ describe("connectionFor", () => {
 describe("provenance marker", () => {
   test("names the project, the scope and the role, so a role made for another database is not ours", () => {
     expect(appDatabaseMarker("prj_a", "production", "mfp_x")).toBe("manyforge-appdb:v1:prj_a:production:mfp_x");
-    expect(appDatabaseMarker("prj_a", "preview", "mfp_x")).not.toBe(appDatabaseMarker("prj_a", "production", "mfp_x"));
     expect(appDatabaseMarker("prj_b", "production", "mfp_x")).not.toBe(appDatabaseMarker("prj_a", "production", "mfp_x"));
   });
 });

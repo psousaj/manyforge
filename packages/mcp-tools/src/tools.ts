@@ -85,15 +85,13 @@ const authConfigShape = {
   callbackUrls: z.object({ google: z.string(), github: z.string() }).describe("Redirect URI to register with each provider"),
 };
 
-const APP_DATABASE_STATE = z.enum(["provisioning", "ready", "failed", "suspended"]).describe("The provisioning lifecycle: provisioning (being created), ready (usable), failed (provisioning failed; failureReason), suspended (over its quota, an operator must raise it). Workload adoption of the credential is reported separately in convergence");
-const APP_DATABASE_SCOPE = z.enum(["production", "preview"]);
+const APP_DATABASE_STATE = z.enum(["provisioning", "ready", "failed", "suspended"]).describe("The provisioning lifecycle: provisioning (being created), ready (usable), failed (provisioning failed; failureReason), suspended (over its quota, an operator must raise it)");
 const APP_DATABASE_SCOPE_VIEW = z.object({
-  name: z.string().describe("The PostgreSQL database name (mfp_<id> for production, mfp_<id>_pv for preview)"),
+  name: z.string().describe("The PostgreSQL database name (mfp_<id>); production and previews use this one database"),
   state: APP_DATABASE_STATE,
   url: z.string().describe("The connection URL with the password redacted (:****@): give the app nothing else, it reads DATABASE_URL itself"),
   sizeBytes: z.number().int().nullable().describe("Size last measured by the quota watcher; null until it runs"),
   measurementStale: z.boolean().describe("Whether the last size measurement is missing or older than ten minutes"),
-  convergence: z.enum(["converged", "converging", "not_running"]).describe("Separate from state: converged means every running workload uses the current credential version, converging means some still use an older one, not_running means no workload is running"),
   quotaBytes: z.number().int(),
   quotaWarning: z.boolean().describe("True when the last measured size is at least 80% of the quota"),
   connectionLimit: z.number().int().describe("The role's connection limit; keep the app's pool at most 4"),
@@ -101,9 +99,7 @@ const APP_DATABASE_SCOPE_VIEW = z.object({
 });
 const appDatabaseShape = {
   projectId: z.string(),
-  state: z.literal("converging").optional().describe("Present only on a 202 after rotate_database_password: the credential changed but running workloads have not all adopted it. Wait Retry-After, then poll get_database; do not rotate again just to check status"),
-  production: APP_DATABASE_SCOPE_VIEW.nullable().describe("null when the production database was never created"),
-  preview: APP_DATABASE_SCOPE_VIEW.nullable().describe("null when the preview database was never created"),
+  production: APP_DATABASE_SCOPE_VIEW.nullable().describe("The project's database (previews use it too); null when it was never created"),
 };
 
 const DOMAIN_HOSTNAME = z
@@ -443,7 +439,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "publish",
       title: "Publish release",
       description:
-        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (see get_releases; null for the first publish); a mismatch fails with 409 stale_current (details.current is the live digest) instead of overwriting a newer release. A digest with no live preview in this project that was never published fails with 409 digest_not_publishable: create_preview first. DIRECT: direct: true skips ONLY that preview requirement, so any artifact this project uploaded can go straight to production with no preview and no approval step. The normal flow is preview, owner approval, publish: set direct only when the owner or customer explicitly asked to go straight to production, or for an operator hotfix; never to save a step. Everything else still applies to a direct publish (expected_current_digest, the health gate and environment checks below, 404 artifact_not_found for a digest this project did not upload), and release history marks it source: \"direct\". Publishing the digest that is already live succeeds with changed: false. DYNAMIC APPS: the new release is started beside the live one with the production environment and must pass its health check before it takes over; the old one keeps serving until then and is never touched by a failure. The call waits up to 45 s. A finished rollout returns the release plus rolloutId; still running returns pending: true with rolloutId (follow it with get_rollout). Failures: 409 health_check_failed (details.rolloutId; the live release is unchanged: read get_logs and get_rollout, fix the app, upload and publish again), 409 env_incomplete (details.missing: set those variables with update_env in the production scope first), 409 rollout_in_progress (another rollout of the project is running: wait, then retry), 503 runtime_capacity (no room for another instance: retry later), 503 runtime_unavailable.",
+        "Make an exact, previously previewed artifact digest the live production site (nothing is rebuilt). This changes what the public sees: call it only after the customer approved the preview of that digest. expected_current_digest must be the digest that is live now (see get_releases; null for the first publish); a mismatch fails with 409 stale_current (details.current is the live digest) instead of overwriting a newer release. A digest with no live preview in this project that was never published fails with 409 digest_not_publishable: create_preview first. DIRECT: direct: true skips ONLY that preview requirement, so any artifact this project uploaded can go straight to production with no preview and no approval step. The normal flow is preview, owner approval, publish: set direct only when the owner or customer explicitly asked to go straight to production, or for an operator hotfix; never to save a step. Everything else still applies to a direct publish (expected_current_digest, the health gate and environment checks below, 404 artifact_not_found for a digest this project did not upload), and release history marks it source: \"direct\". Publishing the digest that is already live succeeds with changed: false. DATABASE: if the project has an app database (create_database) and this is its FIRST release, the publish stops the project's previews and WIPES the database (dropped and created again, empty) before the production instance starts: a one-time, irreversible step, so the app must create its schema at boot and anything previews wrote is gone. Later publishes, rollbacks and env changes never touch the data. DYNAMIC APPS: the new release is started beside the live one with the production environment and must pass its health check before it takes over; the old one keeps serving until then and is never touched by a failure. The call waits up to 45 s. A finished rollout returns the release plus rolloutId; still running returns pending: true with rolloutId (follow it with get_rollout). Failures: 409 health_check_failed (details.rolloutId; the live release is unchanged: read get_logs and get_rollout, fix the app, upload and publish again), 409 env_incomplete (details.missing: set those variables with update_env in the production scope first), 409 rollout_in_progress (another rollout of the project is running: wait, then retry), 503 runtime_capacity (no room for another instance: retry later), 503 app_database_reset_failed (the first release's database wipe failed: nothing went live, publish again), 503 runtime_unavailable.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         digest: DIGEST,
@@ -560,7 +556,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       outputSchema: {
         projectId: z.string().optional(),
         databases: z
-          .object({ production: APP_DATABASE_SCOPE_VIEW.nullable(), preview: APP_DATABASE_SCOPE_VIEW.nullable() })
+          .object({ production: APP_DATABASE_SCOPE_VIEW.nullable() })
           .nullable()
           .optional(),
         egress: z.enum(["none", "public_internet"]).optional(),
@@ -717,7 +713,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_database",
       title: "Create app database",
       description:
-        "Provision the project's app databases (production and preview) for a dynamic app that keeps state. Idempotent: repeating it returns the same databases. The app receives DATABASE_URL in its environment (it reads process.env.DATABASE_URL, runs its migrations at boot, and keeps its connection pool at most 4); previews have their own database, never the production one. The password is never returned (the url is redacted). Call this before deploy_preview or publish of an app that needs a database. Errors: env_name_conflict (the project already set DATABASE_URL itself: unset it with update_env first), app_database_capacity (the server's 10 GiB budget is exhausted), app_database_provisioning_failed/timeout, app_database_unavailable.",
+        "Provision the project's app database for a dynamic app that keeps state. Idempotent: repeating it returns the same database. The app receives DATABASE_URL in its environment, in production AND in previews (it reads process.env.DATABASE_URL, runs its migrations at boot, and keeps its connection pool at most 4): previews read and write the same data as production. DESTRUCTIVE ONE-TIME STEP: when the project's FIRST release goes live (the first publish), its previews are stopped and the database is wiped (dropped and created again, empty) before production starts, so anything previews wrote is gone and the app must create its schema at boot; no later publish, rollback or env change touches the data. The password is never returned (the url is redacted). Call this before deploy_preview or publish of an app that needs a database. Errors: env_name_conflict (the project already set DATABASE_URL itself: unset it with update_env first), app_database_capacity (the server's 10 GiB budget is exhausted), app_database_provisioning_failed/timeout, app_database_unavailable.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID }),
       outputSchema: appDatabaseShape,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -727,21 +723,11 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "get_database",
       title: "Get app database",
       description:
-        "Read-only. The project's app databases per scope (production and preview): name, provisioning state (provisioning, ready, failed, suspended), the redacted URL, the size last measured and whether it is stale (measurementStale), the quota and its 80% warning, the connection limit and the environment variable name. `convergence` is separate from `state`: converged means every running workload uses the current credential version, converging means some still use an older one, not_running means nothing is running. Never a password. Use it to check readiness before deploying and to poll after a password rotation (after Retry-After); do not rotate again just to check status.",
+        "Read-only. The project's app database (production; previews use the same one): name, provisioning state (provisioning, ready, failed, suspended), the redacted URL, the size last measured and whether it is stale (measurementStale), the quota and its 80% warning, the connection limit and the environment variable name. Never a password. Use it to check readiness before deploying; suspended means it is over its quota and an operator must raise it.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID }),
       outputSchema: appDatabaseShape,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       run: async ({ project_id }) => ({ projectId: project_id, ...(await client.getDatabase(project_id)) }),
-    }),
-    defineTool({
-      name: "rotate_database_password",
-      title: "Rotate database password",
-      description:
-        "DESTRUCTIVE to running workloads: replaces one scope's database password with a fresh random one (the old one stops working) and waits for production recycling or preview restarts. 200 means the running workloads adopted it. 202 carries top-level state: converging: the credential already changed but at least one workload still uses the old one; wait Retry-After, then poll get_database (read-only) until the scope's convergence is converged or not_running. 504 app_database_provisioning_timeout means the server stopped waiting and the rotation may still be running: do not rotate again, poll get_database after Retry-After. Each scope's state is the provisioning lifecycle; convergence says whether running workloads use the current credential version. The password is never returned. Call it when a credential leaked, or on a schedule. Errors: app_database_provisioning_failed, app_database_busy.",
-      inputSchema: z.strictObject({ project_id: PROJECT_ID, scope: APP_DATABASE_SCOPE.describe("Which scope's password to rotate") }),
-      outputSchema: appDatabaseShape,
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      run: async ({ project_id, scope }) => ({ projectId: project_id, ...(await client.rotateDatabasePassword(project_id, scope)) }),
     }),
     defineTool({
       name: "add_domain",

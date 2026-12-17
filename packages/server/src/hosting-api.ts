@@ -23,7 +23,7 @@ const LOG_LINE_OVERHEAD_BYTES = 48;
 export type HostingBackend = {
   readonly supervisor: Pick<
     Supervisor,
-    "previewCreated" | "previewDeleted" | "restartPreview" | "publish" | "rollback" | "applyEnv" | "recycleProduction" | "converge" | "withCredentialMaintenance" | "routeFor" | "stateOf" | "logs" | "status" | "recheckStartupCleanup"
+    "previewCreated" | "previewDeleted" | "restartPreview" | "publish" | "rollback" | "applyEnv" | "routeFor" | "stateOf" | "logs" | "status"
   >;
   readonly rollouts: Pick<RolloutStore, "get" | "unfinishedFor" | "list" | "events">;
   readonly projectRuntime: Pick<ProjectRuntimeStore, "egress">;
@@ -133,6 +133,13 @@ export function rolloutFailure(failure: RolloutFailure, extra: Record<string, un
       return runtimeUnavailable();
     case "no_production":
       return new ApiError(409, "no_production", "this project has no dynamic production release to apply to");
+    case "database_reset_failed":
+      return new ApiError(
+        503,
+        "app_database_reset_failed",
+        "the project's database could not be emptied for its first release, so nothing went live; publish again to retry",
+        { details: { rolloutId: failure.rolloutId, ...extra }, headers: retryAfter(5) },
+      );
     case "health_gate_failed":
     case "provision_failed":
       return new ApiError(

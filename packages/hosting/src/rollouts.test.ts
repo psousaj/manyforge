@@ -9,60 +9,8 @@ afterEach(() => h.cleanup());
 const pointer = (projectId: string) => h.releases.current(projectId)?.digest;
 const rolloutsOf = (projectId: string) => h.rollouts.list(projectId);
 const instancesOf = (projectId: string) => h.instances.list(projectId);
-const terminalEventsFor = (rolloutId: string) => h.events.filter((event) => event.event === "rollout_finished" && event.rolloutId === rolloutId);
 
 describe("publish", () => {
-  test("one project actor serializes a publish and a competing rollout across an async create", async () => {
-    h = await harness();
-    const projectId = h.project();
-    const firstDigest = await published(h, projectId, "actor-v1");
-    const secondDigest = await published(h, projectId, "actor-v2");
-    let entered!: () => void;
-    let release!: () => void;
-    const atCreate = new Promise<void>((resolve) => (entered = resolve));
-    const continueCreate = new Promise<void>((resolve) => (release = resolve));
-    h.world.beforeCreate = async () => {
-      entered();
-      await continueCreate;
-    };
-
-    const first = h.supervisor.publish({ projectId, digest: firstDigest, expectedCurrentDigest: null });
-    await atCreate;
-    const second = h.supervisor.publish({ projectId, digest: secondDigest, expectedCurrentDigest: firstDigest });
-    await Promise.resolve();
-
-    expect(h.rollouts.list(projectId)).toHaveLength(1);
-    expect(pointer(projectId)).toBeUndefined();
-    release();
-    const outcomes = await h.clock.until(Promise.all([first, second]));
-
-    expect(outcomes.map((outcome) => outcome.ok)).toEqual([true, true]);
-    expect(pointer(projectId)).toBe(secondDigest);
-    expect(h.rollouts.list(projectId).map((rollout) => rollout.status)).toEqual(["completed", "completed"]);
-    expect(h.world.sandboxes.size).toBe(1);
-  });
-
-  test("a managed credential missing after admission never creates or routes a rollout candidate", async () => {
-    let reads = 0;
-    h = await harness({ managed: {
-      hasIntent: () => true,
-      forScope: () => {
-        if (++reads > 1) return undefined;
-        return { values: { DATABASE_URL: "postgres://managed" }, version: 1, extraSecrets: {}, privateAddresses: [] };
-      },
-    } });
-    const projectId = h.project();
-    const digest = await published(h, projectId, "managed", { env: { required: ["DATABASE_URL"] } });
-
-    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }));
-
-    expect(outcome).toMatchObject({ ok: false });
-    expect(h.world.created).toHaveLength(0);
-    expect(instancesOf(projectId)).toHaveLength(0);
-    expect(pointer(projectId)).toBeUndefined();
-    expect(route(h, projectId)).toMatchObject({ ok: false });
-  });
-
   test("the first publish of a dynamic artifact: candidate, gate, pointer, route", async () => {
     h = await harness();
     const project = h.project();
@@ -75,9 +23,6 @@ describe("publish", () => {
     const rollout = rolloutsOf(project)[0]!;
     expect(rollout).toMatchObject({ kind: "publish", status: "completed", targetDigest: digest, fromDigest: null });
     expect(h.rollouts.events(rollout.id).map((e) => e.event)).toEqual(["admitted", "candidate_started", "health_gate_passed", "route_pending", "switched", "promoted", "drained", "completed"]);
-    expect(terminalEventsFor(rollout.id)).toEqual([
-      { event: "rollout_finished", projectId: project, rolloutId: rollout.id, outcome: "completed" },
-    ]);
     expect(h.instances.get(rollout.candidateInstanceId!)).toMatchObject({ kind: "production", status: "ready", envRevision: 0 });
   });
 
@@ -107,39 +52,6 @@ describe("publish", () => {
     expect(h.world.sandboxes.size).toBe(1);
   });
 
-  test("a post-promotion destroy rejection remains a successful rollout with cleanup pending", async () => {
-    h = await harness();
-    const { projectId, digest: v1 } = await liveProduction(h, "cleanup-v1");
-    const oldRoute = route(h, projectId);
-    if (!oldRoute.ok) throw new Error("initial production route missing");
-    const oldSandbox = [...h.world.sandboxes.values()].find((sandbox) => sandbox.spec.owner.deploymentId === oldRoute.instanceId);
-    if (oldSandbox === undefined) throw new Error("initial production sandbox missing");
-    const v2 = await published(h, projectId, "cleanup-v2");
-    let entered!: () => void;
-    let release!: () => void;
-    const atDestroy = new Promise<void>((resolve) => (entered = resolve));
-    const barrier = new Promise<void>((resolve) => (release = resolve));
-    h.world.beforeDestroy = async (id) => {
-      if (id === oldSandbox.id) {
-        entered();
-        await barrier;
-      }
-    };
-
-    const publishing = h.supervisor.publish({ projectId, digest: v2, expectedCurrentDigest: v1 });
-    await h.clock.until(atDestroy);
-    h.world.failDestroy = true;
-    release();
-    const outcome = await h.clock.until(publishing);
-
-    expect(outcome).toMatchObject({ ok: true, cleanupPending: true });
-    expect(pointer(projectId)).toBe(v2);
-    const currentRoute = route(h, projectId);
-    expect(currentRoute).toMatchObject({ ok: true, liveDigest: v2 });
-    expect(h.rollouts.list(projectId)[0]).toMatchObject({ status: "completed" });
-    expect(h.world.sandboxes.has(oldSandbox.id)).toBe(true);
-  });
-
   test("a failed health gate leaves the pointer, the route and the old instance untouched; the candidate is destroyed", async () => {
     h = await harness();
     const { projectId, digest: v1 } = await liveProduction(h, "v1", { health: { path: "/healthz", timeoutSeconds: 5 } });
@@ -159,9 +71,6 @@ describe("publish", () => {
     const rollout = rolloutsOf(projectId)[0]!;
     expect(rollout).toMatchObject({ status: "failed", failureReason: "health_gate_failed" });
     expect(h.instances.get(rollout.candidateInstanceId!)).toMatchObject({ status: "failed", failureReason: "health_gate_failed" });
-    expect(terminalEventsFor(rollout.id)).toEqual([
-      { event: "rollout_finished", projectId, rolloutId: rollout.id, outcome: "failed" },
-    ]);
     expect(h.supervisor.status().unfinishedRollouts).toEqual([]);
   });
 
@@ -175,22 +84,6 @@ describe("publish", () => {
     expect(pointer(projectId)).toBe(v1);
     expect(route(h, projectId)).toMatchObject({ ok: true });
     expect(h.world.sandboxes.size).toBe(1);
-  });
-
-  test("a capacity refusal after rollout admission emits one abandoned terminal event", async () => {
-    h = await harness();
-    const projectId = h.project();
-    const digest = await published(h, projectId, "capacity-refusal");
-    h.world.failNextCreate = "capacity_exhausted";
-
-    const outcome = await h.clock.until(h.supervisor.publish({ projectId, digest, expectedCurrentDigest: null }));
-
-    expect(outcome).toMatchObject({ ok: false, reason: "provision_failed" });
-    const rollout = rolloutsOf(projectId)[0]!;
-    expect(rollout.status).toBe("failed");
-    expect(terminalEventsFor(rollout.id)).toEqual([
-      { event: "rollout_finished", projectId, rolloutId: rollout.id, outcome: "abandoned" },
-    ]);
   });
 
   test("stale_current at admission: the caller's expectation is wrong, nothing starts", async () => {
@@ -219,9 +112,6 @@ describe("publish", () => {
     expect(h.releases.history(projectId).map((e) => e.digest)).toEqual([v3, v1]);
     const failed = rolloutsOf(projectId)[0]!;
     expect(failed).toMatchObject({ status: "failed", failureReason: "stale_current" });
-    expect(terminalEventsFor(failed.id)).toEqual([
-      { event: "rollout_finished", projectId, rolloutId: failed.id, outcome: "failed" },
-    ]);
     expect(h.instances.get(failed.candidateInstanceId!)?.status).toBe("destroyed");
     expect(h.world.sandboxes.size).toBe(1); // the v1 production instance; the candidate is gone
   });
@@ -481,7 +371,7 @@ describe("environment", () => {
 });
 
 describe("recycle", () => {
-  test("production is replaced after 6 days 23 hours by a health-gated recycle rollout", { timeout: 20_000 }, async () => {
+  test("production is replaced after 6 days 23 hours by a health-gated recycle rollout", async () => {
     h = await harness();
     const { projectId, digest } = await liveProduction(h);
     const first = (route(h, projectId) as { instanceId: string }).instanceId;
@@ -499,7 +389,7 @@ describe("recycle", () => {
     expect(pointer(projectId)).toBe(digest);
   });
 
-  test("a recycle that cannot run (runtime full) is retried later and the old instance keeps serving", { timeout: 20_000 }, async () => {
+  test("a recycle that cannot run (runtime full) is retried later and the old instance keeps serving", async () => {
     h = await harness();
     const { projectId } = await liveProduction(h);
     const other = await liveProduction(h); // a second production fills the runtime (2 of 2)

@@ -360,25 +360,25 @@ raise SystemExit(1)
   [[ "$pipeline_status" == 0 && "$matched" == "ready $expected_kind" ]]
 }
 wait_appdb_state() {
-  local since=$1 expected_project=$2 expected_scope=$3 expected_state=$4 expected_version=$5 matched pipeline_status
+  local since=$1 expected_project=$2 expected_scope=$3 expected_state=$4 matched pipeline_status
   set +o pipefail
   matched="$(timeout 120 docker logs --follow --since "$since" "$MANYFORGE_CONTAINER" 2>&1 |
     python3 -c '
 import re,sys
-project,scope,state,version=sys.argv[1:]
+project,scope,state=sys.argv[1:]
 pattern=re.compile(
     r"^manyforge-appdb: database "+re.escape(project)+r"/"+re.escape(scope)
-    +r" state="+re.escape(state)+r" version="+re.escape(version)+r"$"
+    +r" state="+re.escape(state)+r"$"
 )
 for line in sys.stdin:
     if pattern.fullmatch(line.rstrip("\r\n")):
-        print("state="+state+" version="+version)
+        print("state="+state)
         raise SystemExit(0)
 raise SystemExit(1)
-' "$expected_project" "$expected_scope" "$expected_state" "$expected_version")"
+' "$expected_project" "$expected_scope" "$expected_state")"
   pipeline_status=$?
   set -o pipefail
-  [[ "$pipeline_status" == 0 && "$matched" == "state=$expected_state version=$expected_version" ]]
+  [[ "$pipeline_status" == 0 && "$matched" == "state=$expected_state" ]]
 }
 wait_rollout_finished() {
   local since=$1 expected_project=$2 expected_rollout=$3 matched pipeline_status
@@ -456,9 +456,6 @@ PY
   printf '{"digest":"%s","ttlSeconds":3600}\n' "$digest" >"$WORK/preview-create.json"
   status="$(api POST "/v1/projects/$id/previews" "$WORK/preview-create.json" "$preview_file")"
   [[ "$status" == 201 ]] || fail "dynamic preview creation returned HTTP $status"
-  printf '{"digest":"%s","expectedCurrentDigest":null}\n' "$digest" >"$WORK/publish.json"
-  status="$(api POST "/v1/projects/$id/publish" "$WORK/publish.json" "$WORK/publish-result.json")"
-  [[ "$status" == 200 || "$status" == 202 ]] || fail "dynamic publish returned HTTP $status"
   cp "$preview_file" "$WORK/preview-${id}.saved.json"
   echo "$digest"
 }
@@ -472,6 +469,80 @@ api_project_create() {
   new_project "$file"
   id="$(project_id "$file")"; token="$(json_value "$file" token)"
   printf '%s\n%s\n' "$id" "$token"
+}
+
+# Creates a preview of a digest of project A and writes the API answer to $2.
+create_preview_of() {
+  local digest=$1 out=$2 status
+  printf '{"digest":"%s","ttlSeconds":3600}\n' "$digest" >"$WORK/preview-create.json"
+  status="$(api POST "/v1/projects/$A_ID/previews" "$WORK/preview-create.json" "$out")"
+  [[ "$status" == 201 ]] || fail "preview creation returned HTTP $status"
+}
+# Exchanges a preview's one-time access code for the gateway cookie. Sets preview_host and PREVIEW_COOKIE_HEADER.
+open_preview_session() {
+  local saved=$1 preview_access preview_path code_status
+  api GET "/v1/projects/$A_ID/previews/$(json_value "$saved" previewId)" "" "$WORK/preview-read.json" >/dev/null ||
+    fail "read-only preview status failed"
+  preview_access="$(json_value "$WORK/preview-read.json" accessUrl)"
+  preview_host="$(python3 - "$preview_access" <<'PY'
+import sys,urllib.parse
+print(urllib.parse.urlsplit(sys.argv[1]).hostname)
+PY
+)"
+  preview_path="$(python3 - "$preview_access" <<'PY'
+import sys,urllib.parse
+u=urllib.parse.urlsplit(sys.argv[1]);print(u.path+("?"+u.query if u.query else ""))
+PY
+)"
+  # The response headers (curl -D) carry Set-Cookie; keep the jar private.
+  PREVIEW_JAR="$WORK/preview.cookies"
+  : >"$PREVIEW_JAR"; chmod 0600 "$PREVIEW_JAR"
+  code_status="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -D "$PREVIEW_JAR" \
+    -H "Host: $preview_host" "http://127.0.0.1:$HOST_PORT$preview_path")" || fail "preview access-code exchange failed"
+  [[ "$code_status" == 303 ]] || fail "preview access-code exchange returned HTTP $code_status"
+  PREVIEW_COOKIE_HEADER="$WORK/preview-cookie.header"
+  python3 - "$PREVIEW_JAR" "$PREVIEW_COOKIE_HEADER" <<'PY2' || fail "preview access cookie was not issued"
+import sys
+pairs=[]
+for line in open(sys.argv[1], encoding="latin-1"):
+    if line.lower().startswith("set-cookie:"):
+        pairs.append(line.split(":",1)[1].strip().split(";",1)[0])
+if not pairs: raise SystemExit(1)
+open(sys.argv[2],"w").write("Cookie: "+"; ".join(pairs)+"\n")
+PY2
+  chmod 0600 "$PREVIEW_COOKIE_HEADER"
+}
+# The number of rows the fixture counts, read through a Host header ($1) and an optional cookie header file ($2).
+fixture_count() {
+  local host=$1 jar=${2:-} cookie_args=()
+  [[ -n "$jar" ]] && cookie_args=(-H "@$jar")
+  curl -fsS --max-time 10 "${cookie_args[@]}" -H "Host: $host" "http://127.0.0.1:$HOST_PORT/count" |
+    python3 -c 'import json,sys;print(json.load(sys.stdin)["count"])'
+}
+# Builds a distinct variant of the fixture, uploads it to project A and prints its digest.
+upload_variant() {
+  local tag=$1 status
+  cp "$WORK/fixture/source.mjs" "$WORK/fixture/$tag.mjs"
+  printf '\n// distinct appdb host-validation candidate: %s\n' "$tag" >>"$WORK/fixture/$tag.mjs"
+  bun build "$WORK/fixture/$tag.mjs" --target=bun --outfile "$WORK/$tag.entry.mjs" >/dev/null 2>&1 ||
+    fail "$tag candidate bundling failed"
+  python3 - "$WORK/fixture/.manyforge/runtime.json" "$WORK/$tag.entry.mjs" "$WORK/$tag.bin" <<'PY'
+import hashlib,json,pathlib,sys
+descriptor=pathlib.Path(sys.argv[1]).read_bytes()
+body=pathlib.Path(sys.argv[2]).read_bytes()
+files=[(".manyforge/runtime.json",descriptor),("server/entry.mjs",body)]
+files.sort(key=lambda item:item[0].encode())
+manifest={"version":1,"entries":[{"path":p,"size":len(b),"sha256":hashlib.sha256(b).hexdigest()} for p,b in files]}
+head=json.dumps(manifest,separators=(",",":")).encode()
+with open(sys.argv[3],"wb") as f:
+ f.write(len(head).to_bytes(4,"big"));f.write(head)
+ for _,content in files:f.write(content)
+PY
+  status="$(curl -sS --max-time 90 -o "$WORK/$tag-upload.json" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:$HOST_PORT/v1/projects/$A_ID/artifacts" -H "@$WORK/project-a.headers" \
+    -H 'Content-Type: application/vnd.manyforge.artifact.v1' --data-binary "@$WORK/$tag.bin")"
+  [[ "$status" == 201 || "$status" == 200 ]] || fail "$tag candidate upload returned HTTP $status"
+  json_value "$WORK/$tag-upload.json" digest
 }
 
 # Build and upload fixture app for each tenant; database provisioning is operator-authorized.
@@ -497,59 +568,47 @@ headers_for "$WORK/project-a.headers" "$A_TOKEN"
 headers_for "$WORK/project-b.headers" "$B_TOKEN"
 first_guest_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 A_DIGEST="$(create_dynamic "$A_ID" "$WORK/project-a.headers")"
-record S1-provision-and-deploy pass
+record S1-provision-and-preview pass
 
-# Derive the site and preview identities from API values. Probe each scope and enforce database-name isolation.
+# Previews and production share the project's one database (mfp_<h>). Before the first publish only the preview runs.
 site_a="prj-${A_ID#prj_}.$SITE_BASE"
-preview_file="$WORK/preview-${A_ID}.saved.json"
-api GET "/v1/projects/$A_ID/previews/$(json_value "$preview_file" previewId)" "" "$WORK/preview-read.json" >/dev/null ||
-  fail "read-only preview status failed"
-preview_a="$(json_value "$WORK/preview-read.json" accessUrl)"
 db_a="mfp_${A_ID#prj_}"; db_a="${db_a//-/}"
 db_b="mfp_${B_ID#prj_}"; db_b="${db_b//-/}"
-preview_host="$(python3 - "$preview_a" <<'PY'
-import sys,urllib.parse
-print(urllib.parse.urlsplit(sys.argv[1]).hostname)
-PY
-)"
-preview_path="$(python3 - "$preview_a" <<'PY'
-import sys,urllib.parse
-u=urllib.parse.urlsplit(sys.argv[1]);print(u.path+("?"+u.query if u.query else ""))
-PY
-)"
-# Exchange the preview access code once for the gateway cookie (303 + Set-Cookie); keep the jar private.
-PREVIEW_JAR="$WORK/preview.cookies"
-: >"$PREVIEW_JAR"; chmod 0600 "$PREVIEW_JAR"
-code_status="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -D "$PREVIEW_JAR" \
-  -H "Host: $preview_host" "http://127.0.0.1:$HOST_PORT$preview_path")" || fail "preview access-code exchange failed"
-[[ "$code_status" == 303 ]] || fail "preview access-code exchange returned HTTP $code_status"
-PREVIEW_COOKIE_HEADER="$WORK/preview-cookie.header"
-python3 - "$PREVIEW_JAR" "$PREVIEW_COOKIE_HEADER" <<'PY2'
-import sys
-# The response headers (curl -D) carry Set-Cookie; keep only name=value of each cookie.
-pairs=[]
-for line in open(sys.argv[1], encoding="latin-1"):
-    if line.lower().startswith("set-cookie:"):
-        pairs.append(line.split(":",1)[1].strip().split(";",1)[0])
-if not pairs: raise SystemExit(1)
-open(sys.argv[2],"w").write("Cookie: "+"; ".join(pairs)+"\n")
-PY2
-[[ $? == 0 ]] || fail "preview access cookie was not issued"
-chmod 0600 "$PREVIEW_COOKIE_HEADER"
-wait_runtime_ready "$first_guest_started" "$A_ID" production || fail "production ready event was not logged"
+open_preview_session "$WORK/preview-${A_ID}.saved.json"
 wait_runtime_ready "$first_guest_started" "$A_ID" preview || fail "preview ready event was not logged"
+verify_guest "$preview_host" "/whoami" "$db_a" "$WORK/whoami-preview.json" "$PREVIEW_COOKIE_HEADER" ||
+  fail "preview guest did not report the project's one database"
+cross_preview="$(curl -fsS --max-time 10 -H "@$PREVIEW_COOKIE_HEADER" -H "Host: $preview_host" "http://127.0.0.1:$HOST_PORT/probe?db=$db_b")" ||
+  fail "preview cross-project probe failed"
+python3 -c 'import json,sys;v=json.loads(sys.argv[1]);raise SystemExit(0 if v.get("connected") is False else 1)' "$cross_preview" ||
+  fail "project A preview role connected to project B database"
+# The preview writes a row into the shared database.
+curl -fsS --max-time 30 -X POST "http://127.0.0.1:$HOST_PORT/fill?count=1" -H "@$PREVIEW_COOKIE_HEADER" -H "Host: $preview_host" \
+  >"$WORK/preview-fill.json" || fail "preview could not write its row"
+[[ "$(fixture_count "$preview_host" "$PREVIEW_COOKIE_HEADER")" == 1 ]] || fail "the preview's row was not visible to the preview"
+
+# The project's FIRST publish stops its previews and empties the database before production starts.
+printf '{"digest":"%s","expectedCurrentDigest":null}\n' "$A_DIGEST" >"$WORK/publish.json"
+first_publish_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+status="$(api POST "/v1/projects/$A_ID/publish" "$WORK/publish.json" "$WORK/publish-result.json" 180)"
+[[ "$status" == 200 || "$status" == 202 ]] || fail "first publish returned HTTP $status"
+wait_runtime_ready "$first_publish_started" "$A_ID" production || fail "production ready event was not logged"
 verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-production.json" ||
-  fail "production guest did not report its own database"
-verify_guest "$preview_host" "/whoami" "${db_a}_pv" "$WORK/whoami-preview.json" "$PREVIEW_COOKIE_HEADER" ||
-  fail "preview guest did not report its isolated preview database"
-cross="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/probe?db=${db_a}_pv")" ||
-  fail "production cross-scope probe failed"
-python3 -c 'import json,sys;v=json.loads(sys.argv[1]);raise SystemExit(0 if v.get("connected") is False else 1)' "$cross" ||
-  fail "production role connected to preview database"
+  fail "production guest did not report the project's one database"
+first_count="$(fixture_count "$site_a")"
+[[ "$first_count" == 0 ]] || fail "the first publish did not empty the database (production saw $first_count rows)"
+record S1-first-publish-wipes pass
+
+# Isolation is unchanged by the wipe: the role reaches only its own database, never another project's, the maintenance
+# database, or PostgreSQL directly.
 cross_project="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/probe?db=$db_b")" ||
   fail "cross-project probe failed"
 python3 -c 'import json,sys;v=json.loads(sys.argv[1]);raise SystemExit(0 if v.get("connected") is False else 1)' "$cross_project" ||
   fail "project A role connected to project B database"
+maintenance="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/probe?db=postgres")" ||
+  fail "maintenance database probe failed"
+python3 -c 'import json,sys;v=json.loads(sys.argv[1]);raise SystemExit(0 if v.get("connected") is False else 1)' "$maintenance" ||
+  fail "project A role connected to the maintenance database"
 direct="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/direct")" ||
   fail "direct PostgreSQL reachability probe failed"
 python3 -c 'import json,sys;v=json.loads(sys.argv[1]);raise SystemExit(0 if v.get("connected") is False else 1)' "$direct" ||
@@ -576,8 +635,7 @@ status="$(api POST "/v1/projects/$C_ID/publish" "$WORK/static-publish.json" "$WO
   fail "third-project static site did not serve"
 record S1-isolation-and-static pass
 
-# Rotation: capture the old credential privately via a fixture-only bearer-protected endpoint,
-# then prove PostgreSQL rejects it (28P01) through the tenant-facing gate.
+# Capture the credential privately through a fixture-only bearer-protected endpoint, for the secret scan at the end.
 curl -fsS --max-time 10 -H "Host: $site_a" -H "X-MF-Validation: $FIXTURE_TOKEN" \
   -o "$WORK/old-credential.json" "http://127.0.0.1:$HOST_PORT/__validation/credential" ||
   fail "could not retrieve fixture credential privately"
@@ -592,48 +650,45 @@ print(urllib.parse.urlsplit(pathlib.Path(sys.argv[1]).read_text()).password or "
 PY
 )"
 [[ -n "$old_password" ]] || fail "fixture credential was malformed"
-printf '{"scope":"production"}' >"$WORK/rotate.json"
-rotation_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-rotate_t0=$SECONDS
-# KNOWN PRODUCT GAP: actor wait and guest destruction are not inside the rotation HTTP deadline; allow 180 s and record it.
-status="$(api POST "/v1/projects/$A_ID/database/rotate" "$WORK/rotate.json" "$WORK/rotate-result.json" 180)"
-record S2-rotate-http-seconds "$((SECONDS - rotate_t0))"
-[[ "$status" == 200 || "$status" == 202 ]] || fail "credential rotation returned HTTP $status"
 db_container="${PROJECT}-postgres-1"
-docker run --rm --name "${PROJECT}-postgres-client" --network "${PROJECT}-tenantdb" \
-  --user 999:999 --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --memory 64m --pids-limit 32 -e PGPASSWORD="$old_password" --entrypoint /usr/bin/psql "$PG_IMAGE" \
-  "host=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["gate_tenant"])' "$ADDRESSES") port=5432 dbname=$db_a user=$db_a sslmode=disable" -c 'select 1' \
-  >"$WORK/old-auth.out" 2>&1 && fail "old password still authenticated" || :
-# psql prints the server message for connection failures, not the SQLSTATE; this message is exactly 28P01.
-if ! grep -q 'password authentication failed' "$WORK/old-auth.out"; then
-  sed -n '1,3p' "$WORK/old-auth.out" | sed -E 's#postgres(ql)?://[^[:space:]]*#<url-masked>#g' >&2
-  fail "old credential was not rejected with an authentication failure (28P01)"
-fi
-wait_runtime_ready "$rotation_started" "$A_ID" production || fail "rotated production ready event was not logged"
-verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-rotated.json" ||
-  fail "rotated production guest did not recover"
-wait_appdb_state "$rotation_started" "$A_ID" production ready 2 ||
-  fail "rotated database ready event for secret version 2 was not logged"
-api GET "/v1/projects/$A_ID/database" "" "$WORK/database-read.json" 5 >/dev/null ||
-  fail "could not confirm rotated database state"
-python3 - "$WORK/database-read.json" <<'PY' || fail "rotated database was not ready and converged"
+
+# S2: a LATER publish never touches the data. Production writes a row, a distinct release goes live, the row is still there.
+curl -fsS --max-time 30 -X POST "http://127.0.0.1:$HOST_PORT/fill?count=1" -H "Host: $site_a" \
+  >"$WORK/production-fill.json" || fail "production could not write its row"
+[[ "$(fixture_count "$site_a")" == 1 ]] || fail "the production row was not visible to production"
+later_digest="$(upload_variant later)"
+printf '{"digest":"%s","expectedCurrentDigest":"%s","direct":true}\n' "$later_digest" "$A_DIGEST" >"$WORK/publish-later.json"
+later_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+status="$(api POST "/v1/projects/$A_ID/publish" "$WORK/publish-later.json" "$WORK/publish-later-result.json" 180)"
+[[ "$status" == 200 || "$status" == 202 ]] || fail "later publish returned HTTP $status"
+if [[ "$status" == 202 ]]; then
+  later_rollout="$(python3 - "$WORK/publish-later-result.json" <<'PY'
 import json,sys
-v=json.load(open(sys.argv[1])).get("production") or {}
-raise SystemExit(0 if v.get("state")=="ready" and v.get("convergence")=="converged" else 1)
+print(json.load(open(sys.argv[1])).get("rolloutId") or "")
 PY
-record S2-rotation pass
+)"
+  [[ -n "$later_rollout" ]] || fail "later publish queued without a rollout id"
+  wait_rollout_finished "$later_started" "$A_ID" "$later_rollout" || fail "later publish rollout terminal event was not logged"
+fi
+wait_runtime_ready "$later_started" "$A_ID" production || fail "later production ready event was not logged"
+verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-later.json" || fail "production after the later publish did not report its database"
+later_count="$(fixture_count "$site_a")"
+[[ "$later_count" == 1 ]] || fail "a later publish changed the database (production saw $later_count rows, expected 1)"
+A_DIGEST="$later_digest"
+record S2-later-publish-preserves-data pass
 
 # Quota is intentionally exercised through the public operator routes and guest writes.
 curl -fsS --max-time 30 -X POST "http://127.0.0.1:$HOST_PORT/fill?count=200" -H "Host: $site_a" \
   >"$WORK/fill.json" || fail "quota fixture could not insert its bounded test data"
 count_before="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/count" | python3 -c 'import json,sys;print(json.load(sys.stdin)["count"])')"
-printf '{"scope":"production","quotaBytes":1048576}' >"$WORK/quota-small.json"
+printf '{"quotaBytes":1048576}' >"$WORK/quota-small.json"
 quota_suspend_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 status="$(api POST "/v1/projects/$A_ID/database/quota" "$WORK/quota-small.json" "$WORK/quota-small-result.json")"
 [[ "$status" == 200 ]] || fail "small quota request returned HTTP $status"
-wait_appdb_state "$quota_suspend_started" "$A_ID" production suspended 2 ||
-  fail "quota suspension event for secret version 2 was not logged"
+wait_appdb_state "$quota_suspend_started" "$A_ID" production suspended ||
+  fail "quota suspension event was not logged"
+docker logs "$MANYFORGE_CONTAINER" 2>&1 | grep -q "manyforge-appdb: ALERT database over quota, suspended: $A_ID/production" ||
+  fail "the over-quota suspension alert was not logged"
 api GET "/v1/projects/$A_ID/database" "" "$WORK/database-read.json" 5 >/dev/null ||
   fail "could not confirm quota-suspended database state"
 python3 - "$WORK/database-read.json" <<'PY' || fail "database did not suspend at the small quota"
@@ -648,16 +703,30 @@ role="$db_a"
 state_sql="$(docker exec "$db_container" psql -h /run/manyforge-pg -U postgres -d postgres -Atqc \
   "SELECT rolcanlogin::text || ':' || (SELECT count(*) FROM pg_stat_activity WHERE usename='$role')::text FROM pg_roles WHERE rolname='$role'")"
 [[ "$state_sql" == "false:0" ]] || fail "quota suspension did not enforce NOLOGIN and drain sessions"
-printf '{"scope":"production","quotaBytes":16777216}' >"$WORK/quota-large.json"
+# Nothing resumes a suspended database by itself: only this operator action (raising the quota above the measured size) does.
+printf '{"quotaBytes":16777216}' >"$WORK/quota-large.json"
 quota_resume_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 status="$(api POST "/v1/projects/$A_ID/database/quota" "$WORK/quota-large.json" "$WORK/quota-large-result.json")"
-[[ "$status" == 200 || "$status" == 202 ]] || fail "quota raise did not resume database"
-wait_runtime_ready "$quota_resume_started" "$A_ID" production || fail "resumed production ready event was not logged"
+[[ "$status" == 200 ]] || fail "operator quota raise returned HTTP $status"
+wait_appdb_state "$quota_resume_started" "$A_ID" production ready ||
+  fail "the operator quota raise did not return the database to ready"
+# The app's pool reconnects on its next query; an operator would otherwise republish or restart it.
 verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-resumed.json" ||
-  fail "app did not recover after quota resume"
-count_after="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/count" | python3 -c 'import json,sys;print(json.load(sys.stdin)["count"])')"
+  fail "app did not recover after the operator lifted the quota suspension"
+count_after="$(fixture_count "$site_a")"
 [[ "$count_after" == "$count_before" ]] || fail "database contents changed across quota suspension/resume"
-record S3-quota-suspend-resume pass
+record S3-quota-suspend-manual-resume pass
+
+# A preview created after go-live uses the same database as production (and its rows).
+post_golive_preview_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+create_preview_of "$A_DIGEST" "$WORK/preview-${A_ID}.second.json"
+open_preview_session "$WORK/preview-${A_ID}.second.json"
+wait_runtime_ready "$post_golive_preview_started" "$A_ID" preview || fail "post-go-live preview ready event was not logged"
+verify_guest "$preview_host" "/whoami" "$db_a" "$WORK/whoami-preview-after-golive.json" "$PREVIEW_COOKIE_HEADER" ||
+  fail "post-go-live preview did not report the project's one database"
+[[ "$(fixture_count "$preview_host" "$PREVIEW_COOKIE_HEADER")" == "$count_before" ]] ||
+  fail "the post-go-live preview did not see production's rows"
+record S3-preview-shares-production-database pass
 
 # Restart only the disposable controller and wait on actual readiness, not a fixed process delay.
 restart_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
@@ -697,35 +766,15 @@ wait_runtime_ready "$restart_started" "$A_ID" production || fail "production rec
 wait_runtime_ready "$restart_started" "$A_ID" preview || fail "preview recovery ready event was not logged"
 verify_guest "$site_a" /whoami "$db_a" "$WORK/whoami-restarted-production.json" ||
   fail "production workload failed after controller restart"
-verify_guest "$preview_host" "/whoami" "${db_a}_pv" "$WORK/whoami-restarted-preview.json" "$PREVIEW_COOKIE_HEADER" ||
+verify_guest "$preview_host" "/whoami" "$db_a" "$WORK/whoami-restarted-preview.json" "$PREVIEW_COOKIE_HEADER" ||
   fail "preview workload failed after controller restart"
-count_restarted="$(curl -fsS --max-time 10 -H "Host: $site_a" "http://127.0.0.1:$HOST_PORT/count" | python3 -c 'import json,sys;print(json.load(sys.stdin)["count"])')"
+count_restarted="$(fixture_count "$site_a")"
 [[ "$count_restarted" == "$count_before" ]] || fail "production data changed across controller restart"
 record S4-controller-restart pass
 
 # S5 best-effort capacity pressure: with production and preview occupying both slots, submit a
 # distinct dynamic candidate. A capacity refusal must not move the current release pointer.
-cp "$WORK/fixture/source.mjs" "$WORK/fixture/pressure.mjs"
-printf '\n// distinct appdb host-validation pressure candidate\n' >>"$WORK/fixture/pressure.mjs"
-bun build "$WORK/fixture/pressure.mjs" --target=bun --outfile "$WORK/pressure.entry.mjs" >/dev/null 2>&1 ||
-  fail "pressure candidate bundling failed"
-python3 - "$WORK/fixture/.manyforge/runtime.json" "$WORK/pressure.entry.mjs" "$WORK/pressure.bin" <<'PY'
-import hashlib,json,pathlib,sys
-descriptor=pathlib.Path(sys.argv[1]).read_bytes()
-body=pathlib.Path(sys.argv[2]).read_bytes()
-files=[(".manyforge/runtime.json",descriptor),("server/entry.mjs",body)]
-files.sort(key=lambda item:item[0].encode())
-manifest={"version":1,"entries":[{"path":p,"size":len(b),"sha256":hashlib.sha256(b).hexdigest()} for p,b in files]}
-head=json.dumps(manifest,separators=(",",":")).encode()
-with open(sys.argv[3],"wb") as f:
- f.write(len(head).to_bytes(4,"big"));f.write(head)
- for _,content in files:f.write(content)
-PY
-status="$(curl -sS --max-time 90 -o "$WORK/pressure-upload.json" -w '%{http_code}' -X POST \
-  "http://127.0.0.1:$HOST_PORT/v1/projects/$A_ID/artifacts" -H "@$WORK/project-a.headers" \
-  -H 'Content-Type: application/vnd.manyforge.artifact.v1' --data-binary "@$WORK/pressure.bin")"
-[[ "$status" == 201 || "$status" == 200 ]] || fail "pressure candidate upload returned HTTP $status"
-pressure_digest="$(json_value "$WORK/pressure-upload.json" digest)"
+pressure_digest="$(upload_variant pressure)"
 printf '{"digest":"%s","expectedCurrentDigest":"%s","direct":true}\n' "$pressure_digest" "$A_DIGEST" >"$WORK/publish-pressure.json"
 pressure_publish_started="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 status="$(api POST "/v1/projects/$A_ID/publish" "$WORK/publish-pressure.json" "$WORK/publish-pressure-result.json")"
@@ -773,21 +822,8 @@ fi
 api GET "/v1/projects/$A_ID/logs?target=production&tail=1000" "" "$WORK/logs.json" >/dev/null ||
   fail "get_logs request failed"
 docker logs "$MANYFORGE_CONTAINER" >"$WORK/controller.log" 2>&1 || true
-curl -fsS --max-time 10 -H "Host: $site_a" -H "X-MF-Validation: $FIXTURE_TOKEN" \
-  -o "$WORK/new-credential.json" "http://127.0.0.1:$HOST_PORT/__validation/credential" ||
-  fail "could not privately capture the rotated fixture credential"
-python3 - "$WORK/new-credential.json" "$WORK/new-url" <<'PY'
-import json,pathlib,sys
-pathlib.Path(sys.argv[2]).write_text(json.load(open(sys.argv[1]))["url"])
-PY
-chmod 0600 "$WORK/new-url"
-new_password="$(python3 - "$WORK/new-url" <<'PY'
-import pathlib,sys,urllib.parse
-print(urllib.parse.urlsplit(pathlib.Path(sys.argv[1]).read_text()).password or "")
-PY
-)"
-printf '%s\n%s\n%s\n' "$old_password" "$new_password" "$PASSWORD" >"$WORK/scan-passwords"
-cat "$WORK/old-url" "$WORK/new-url" >"$WORK/scan-urls"
+printf '%s\n%s\n' "$old_password" "$PASSWORD" >"$WORK/scan-passwords"
+cp "$WORK/old-url" "$WORK/scan-urls"
 chmod 0600 "$WORK/scan-passwords" "$WORK/scan-urls"
 cat "$WORK/scan-passwords" "$WORK/scan-urls" >"$WORK/scan-values"
 chmod 0600 "$WORK/scan-values"

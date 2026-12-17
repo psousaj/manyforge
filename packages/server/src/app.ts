@@ -70,7 +70,7 @@ import {
   appDatabaseRedactedUrl,
   checkProvisionCapacity,
 } from "@manyforge/app-database";
-import type { AppDatabaseProvisioner, AppDatabaseProvisionError, AppDatabaseProvisionResult, AppDatabaseQuotaApplyOutcome } from "@manyforge/app-database";
+import type { AppDatabaseProvisioner, AppDatabaseProvisionError, AppDatabaseProvisionResult } from "@manyforge/app-database";
 import { Elysia } from "elysia";
 import type { ServerMode } from "./config";
 import { listClientViews } from "./oauth/views";
@@ -132,15 +132,11 @@ export type AuthAdmin = {
 
 /** The management API's side of per-project app databases (ADR 0014). Absent when the feature is not configured. */
 export type AppDatabaseAdmin = {
-  readonly store: Pick<ProjectAppDatabaseStore, "get" | "list" | "totals" | "setQuota">;
-  readonly provisioner: Pick<AppDatabaseProvisioner, "ensureBoth" | "ensureProvisioned" | "reserveBoth" | "rotate" | "defaultQuotaBytes" | "gate">;
+  readonly store: Pick<ProjectAppDatabaseStore, "get" | "totals" | "setQuota">;
+  readonly provisioner: Pick<AppDatabaseProvisioner, "ensureProvisioned" | "reserve" | "drop" | "defaultQuotaBytes" | "gate">;
   readonly setQuota: (projectId: string, scope: AppDatabaseScope, quotaBytes: number) => Promise<AppDatabaseRow | undefined>;
-  readonly setQuotaWithOutcome?: (projectId: string, scope: AppDatabaseScope, quotaBytes: number) => Promise<AppDatabaseQuotaApplyOutcome>;
-  /** Applies the most recently reserved quota under PostgreSQL's per-scope lock. */
+  /** Applies the most recently reserved quota under PostgreSQL's per-scope lock. This is also the only way a quota suspension is lifted. */
   readonly applyQuota?: (projectId: string, scope: AppDatabaseScope) => Promise<AppDatabaseRow | undefined>;
-  readonly applyQuotaWithOutcome?: (projectId: string, scope: AppDatabaseScope) => Promise<AppDatabaseQuotaApplyOutcome>;
-  /** True when the quota applier itself acquires supervisor maintenance for resume (the production watcher does). */
-  readonly quotaApplyUsesMaintenance?: boolean;
   readonly diskCapacity?: () => { readonly freeBytes: number; readonly floorBytes: number };
   /** Live capacity-watch state; allocations fail closed unless PostgreSQL's budget is verified. */
   readonly capacityState?: () => "pending" | "ok" | "insufficient";
@@ -497,7 +493,7 @@ export function createManagementApp(deps: ManagementDeps) {
   /** Serializes only the short, SQLite-backed global quota reservation; it is never held over PostgreSQL I/O. */
   let appDatabaseCapacityQueue: Promise<unknown> = Promise.resolve();
   const appDatabaseProjectQueues = new Map<string, Promise<unknown>>();
-  const appDatabaseCreates = new Map<string, Promise<Readonly<Record<AppDatabaseScope, AppDatabaseProvisionResult>>>>();
+  const appDatabaseCreates = new Map<string, Promise<AppDatabaseProvisionResult>>();
 
   function withAppDatabaseCapacityLock<T>(work: () => Promise<T>): Promise<T> {
     const run = appDatabaseCapacityQueue.then(work, work);
@@ -519,7 +515,7 @@ export function createManagementApp(deps: ManagementDeps) {
     return run;
   }
 
-  function createAppDatabasesWithinCapacity(admin: AppDatabaseAdmin, projectId: string): Promise<Readonly<Record<AppDatabaseScope, AppDatabaseProvisionResult>>> {
+  function createAppDatabaseWithinCapacity(admin: AppDatabaseAdmin, projectId: string): Promise<AppDatabaseProvisionResult> {
     const existing = appDatabaseCreates.get(projectId);
     if (existing !== undefined) return existing;
     const run = withAppDatabaseProjectLock(projectId, async () => {
@@ -533,10 +529,9 @@ export function createManagementApp(deps: ManagementDeps) {
           }
         }
         const totals = admin.store.totals();
-        const rows = admin.store.list(projectId);
-        const scopes = new Set(rows.filter((row) => row.deletedAt === null).map((row) => row.scope));
-        const missingScopes = (["production", "preview"] as const).filter((scope) => !scopes.has(scope)).length;
-        if (missingScopes > 0 && admin.capacityState?.() !== "ok") {
+        const existing = admin.store.get(projectId, "production");
+        const missing = existing === undefined || existing.deletedAt !== null;
+        if (missing && admin.capacityState?.() !== "ok") {
           throw new ApiError(409, "app_database_capacity", "PostgreSQL connection capacity has not been verified", {
             details: { reason: "postgres_connections" },
           });
@@ -550,47 +545,23 @@ export function createManagementApp(deps: ManagementDeps) {
           });
         }
         const refusal =
-          missingScopes === 0
+          !missing
             ? undefined
             : checkProvisionCapacity({
                 currentQuotaBytes: totals.quotaBytes,
-                newQuotaBytes: admin.provisioner.defaultQuotaBytes * missingScopes,
+                newQuotaBytes: admin.provisioner.defaultQuotaBytes,
                 currentSizeBytes: totals.sizeBytes,
                 ...(disk !== undefined ? { freeDiskBytes: disk.freeBytes, freeDiskFloorBytes: disk.floorBytes } : {}),
               });
         if (refusal !== undefined) {
-          const message = refusal === "disk_floor"
-            ? "the PostgreSQL data volume is below its free-space floor"
-            : refusal === "measured_usage"
-              ? "measured database usage leaves insufficient room under the total quota"
-              : "the database quota budget is exhausted; an operator can raise the total";
-          throw new ApiError(409, "app_database_capacity", message, {
+          throw new ApiError(409, "app_database_capacity", "the database quota budget is exhausted; an operator can raise the total", {
             details: { reason: refusal },
           });
         }
-        if (!admin.provisioner.reserveBoth(projectId)) throw notFound();
+        if (!admin.provisioner.reserve(projectId)) throw notFound();
       });
       // The SQLite rows reserve quota before releasing the global queue. PostgreSQL calls are serialized only per project.
-      const ensureScope = async (scope: AppDatabaseScope): Promise<AppDatabaseProvisionResult> => {
-        const ensure = async (): Promise<AppDatabaseProvisionResult> => {
-          const current = admin.store.get(projectId, scope);
-          if (current?.state === "ready" && !current.quotaSuspended) {
-            return { ok: true, projectId, scope, alreadyReady: true };
-          }
-          return admin.provisioner.ensureProvisioned(projectId, scope);
-        };
-        return deps.hosting === undefined
-          ? ensure()
-          : deps.hosting.supervisor.withCredentialMaintenance(projectId, scope, ensure, () => {
-              const current = admin.store.get(projectId, scope);
-              return current !== undefined && current.deletedAt === null &&
-                !current.quotaSuspended && current.state !== "suspended" &&
-                !(current.state === "ready" && !current.quotaSuspended);
-            });
-      };
-      const production = await ensureScope("production");
-      const preview = await ensureScope("preview");
-      return { production, preview };
+      return admin.provisioner.ensureProvisioned(projectId, "production");
     });
     appDatabaseCreates.set(projectId, run);
     run.then(
@@ -657,28 +628,19 @@ export function createManagementApp(deps: ManagementDeps) {
     return deps.appDatabase;
   }
 
-  /** The names the platform manages (the app database's `DATABASE_URL`) per scope, for `list_env` and `GET /env`. */
+  /** The names the platform manages (the app database's `DATABASE_URL`) per scope, for `list_env` and `GET /env`: previews and production both get it. */
   function managedEnvNames(projectId: string): Partial<Record<EnvScope, readonly string[]>> {
     const admin = deps.appDatabase;
     if (admin === undefined) return {};
+    const row = admin.store.get(projectId, "production");
+    if (row === undefined || row.deletedAt !== null) return {};
     const result: Partial<Record<EnvScope, readonly string[]>> = {};
-    for (const scope of ENV_SCOPES) {
-      const row = admin.store.get(projectId, scope);
-      if (row !== undefined && row.deletedAt === null) result[scope] = [admin.envName];
-    }
+    for (const scope of ENV_SCOPES) result[scope] = [admin.envName];
     return result;
   }
 
-  /** One scope of the project's app database as the API reports it: fixed fields and a redacted URL, never a password. */
+  /** The project's app database as the API reports it: fixed fields and a redacted URL, never a password. */
   function databaseScopeView(admin: AppDatabaseAdmin, row: AppDatabaseRow) {
-    const activeWorkloads = deps.hosting?.supervisor.status().instances.filter(
-      (instance) => instance.projectId === row.projectId && instance.kind === row.scope,
-    ) ?? [];
-    const convergence = activeWorkloads.length === 0
-      ? "not_running"
-      : activeWorkloads.some((instance) => instance.managedVersion !== row.secretVersion)
-        ? "converging"
-        : "converged";
     return {
       name: row.dbName,
       state: row.state,
@@ -689,7 +651,6 @@ export function createManagementApp(deps: ManagementDeps) {
       }),
       sizeBytes: row.sizeBytes,
       measurementStale: row.sizeCheckedAt === null || (deps.now ?? Date.now)() - row.sizeCheckedAt > 10 * 60_000,
-      convergence,
       quotaBytes: row.quotaBytes,
       quotaWarning: row.sizeBytes !== null && row.sizeBytes >= row.quotaBytes * QUOTA_WARN_RATIO,
       connectionLimit: ROLE_CONNECTION_LIMIT,
@@ -697,13 +658,10 @@ export function createManagementApp(deps: ManagementDeps) {
     };
   }
 
-  /** The project's databases, `production` and `preview`, or `null` for a scope that has none. */
+  /** The project's database under `production` (previews use it too), or `null` when it has none. */
   function databaseView(admin: AppDatabaseAdmin, projectId: string) {
-    const byScope = new Map<AppDatabaseScope, AppDatabaseRow>(admin.store.list(projectId).map((row) => [row.scope, row]));
-    return {
-      production: byScope.has("production") ? databaseScopeView(admin, byScope.get("production") as AppDatabaseRow) : null,
-      preview: byScope.has("preview") ? databaseScopeView(admin, byScope.get("preview") as AppDatabaseRow) : null,
-    };
+    const row = admin.store.get(projectId, "production");
+    return { production: row !== undefined && row.deletedAt === null ? databaseScopeView(admin, row) : null };
   }
 
   /** Fixed reason codes only: nothing from PostgreSQL or the request. */
@@ -719,10 +677,6 @@ export function createManagementApp(deps: ManagementDeps) {
           : "PostgreSQL capacity has not been verified; retry after the capacity check",
         {
           details: { reason: error.code === "suspended" ? "suspended" : "postgres_connections" },
-        });
-      case "disk_capacity_unavailable":
-        return new ApiError(409, "app_database_capacity", "the PostgreSQL data volume is below its free-space floor; retry after capacity is restored", {
-          details: { reason: "disk_floor" },
         });
       case "lock_timeout":
       case "busy":
@@ -965,7 +919,6 @@ export function createManagementApp(deps: ManagementDeps) {
       at: iso(release.at),
       siteUrl: siteUrl(release.projectId),
       rolloutId: outcome.rolloutId ?? null,
-      ...(outcome.cleanupPending === true ? { cleanupPending: true } : {}),
     });
   }
 
@@ -1438,7 +1391,6 @@ export function createManagementApp(deps: ManagementDeps) {
         const status = hosting.supervisor.status();
         return json(200, {
           reconciled: status.reconciled,
-          startupCleanup: status.startupCleanup,
           capacity: {
             instances: { used: status.capacity.used, max: status.capacity.max },
             memoryMiB: { used: status.capacity.memoryMiB, max: status.capacity.maxMemoryMiB },
@@ -1451,17 +1403,6 @@ export function createManagementApp(deps: ManagementDeps) {
           instances: status.instances.map((instance) => ({ projectId: instance.projectId, ...instanceView(instance) })),
           unfinishedRollouts: status.unfinishedRollouts.map((rollout) => ({ rolloutId: rollout.id, projectId: rollout.projectId, kind: rollout.kind, state: rollout.status })),
         });
-      },
-      { parse: "none" },
-    )
-
-    .post(
-      "/v1/runtime/startup-cleanup/recheck",
-      ({ request }) => {
-        if (authenticate(request).kind !== "admin") throw new ApiError(403, "forbidden", "an admin token is required");
-        const hosting = requireHosting();
-        hosting.supervisor.recheckStartupCleanup();
-        return json(202, { scheduled: true });
       },
       { parse: "none" },
     )
@@ -1495,7 +1436,8 @@ export function createManagementApp(deps: ManagementDeps) {
           view = await withAppDatabaseProjectLock(params.id, async () => {
             if (dbAdmin !== undefined) {
               const touchesManaged = [...Object.keys(change.set), ...change.unset].includes(dbAdmin.envName);
-              const hasDatabase = dbAdmin.store.list(params.id).some((row) => row.deletedAt === null);
+              const databaseRow = dbAdmin.store.get(params.id, "production");
+              const hasDatabase = databaseRow !== undefined && databaseRow.deletedAt === null;
               if (touchesManaged && hasDatabase) {
                 throw new ApiError(409, "env_name_managed", `${dbAdmin.envName} is managed by ManyForge while a database exists; it cannot be set or unset`);
               }
@@ -1671,14 +1613,13 @@ export function createManagementApp(deps: ManagementDeps) {
         authorizeProject(request, params.id);
         const admin = appDatabaseAdmin();
         const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS;
-        const result = await withDeadline(createAppDatabasesWithinCapacity(admin, params.id), timeoutMs);
+        const result = await withDeadline(createAppDatabaseWithinCapacity(admin, params.id), timeoutMs);
         if (result === TIMED_OUT) {
           throw new ApiError(504, "app_database_provisioning_timeout", "app database provisioning is still running; repeat the same request to wait for it", {
             headers: { "Retry-After": "5" },
           });
         }
-        const failed = [result.production, result.preview].find((scope) => !scope.ok);
-        if (failed !== undefined && !failed.ok) throw appDatabaseProvisionError(failed.error);
+        if (!result.ok) throw appDatabaseProvisionError(result.error);
         return json(200, databaseView(admin, params.id));
       },
       { parse: "none" },
@@ -1694,86 +1635,22 @@ export function createManagementApp(deps: ManagementDeps) {
       { parse: "none" },
     )
 
-    .post(
-      "/v1/projects/:id/database/rotate",
+    .delete(
+      "/v1/projects/:id/database",
       async ({ request, params }) => {
-        authorizeProject(request, params.id);
+        authenticateOperator(request);
         const admin = appDatabaseAdmin();
-        const body = await readJsonObject(request, ["scope"]);
-        if (body.scope !== "production" && body.scope !== "preview") {
-          throw new ApiError(400, "invalid_request", "scope must be production or preview");
-        }
-        const scope = body.scope as AppDatabaseScope;
+        if (!PROJECT_ID.test(params.id) || !projects.projectExists(params.id)) throw notFound();
         const timeoutMs = admin.provisionTimeoutMs ?? DEFAULT_APP_DATABASE_PROVISION_TIMEOUT_MS;
-        let resolveResult!: (result: AppDatabaseProvisionResult | typeof TIMED_OUT) => void;
-        let rejectResult!: (error: unknown) => void;
-        const resultPromise = new Promise<AppDatabaseProvisionResult | typeof TIMED_OUT>((resolve, reject) => {
-          resolveResult = resolve;
-          rejectResult = reject;
-        });
-        const runRotation = async (): Promise<AppDatabaseProvisionResult> => {
-          const current = admin.store.get(params.id, scope);
-          if (current === undefined || current.deletedAt !== null) {
-            const refused: AppDatabaseProvisionResult = { ok: false, error: { code: "project_not_found" } };
-            resolveResult(refused);
-            return refused;
-          }
-          if (current.quotaSuspended || current.state === "suspended") {
-            const refused: AppDatabaseProvisionResult = { ok: false, error: { code: "suspended" } };
-            resolveResult(refused);
-            return refused;
-          }
-          const operation = admin.provisioner.rotate(params.id, scope);
-          const bounded = await withDeadline(operation, timeoutMs);
-          resolveResult(bounded);
-          // A timed-out request does not release the project actor or permit a guest to start with an
-          // indeterminate credential. The API can answer, but maintenance remains held until PG settles.
-          return bounded === TIMED_OUT ? await operation : bounded;
-        };
-        const shouldMaintain = (): boolean => {
-          const current = admin.store.get(params.id, scope);
-          return current !== undefined && current.deletedAt === null &&
-            !current.quotaSuspended && current.state !== "suspended";
-        };
-        const maintenance = deps.hosting === undefined
-          ? runRotation()
-          : deps.hosting.supervisor.withCredentialMaintenance(params.id, scope, runRotation, shouldMaintain);
-        void maintenance.catch(rejectResult);
-        let completed: AppDatabaseProvisionResult | typeof TIMED_OUT;
-        try {
-          completed = await resultPromise;
-        } catch (error) {
-          deps.onInternalError(error);
-          throw new ApiError(503, "app_database_busy", "the credential maintenance operation could not start");
-        }
-        if (completed === TIMED_OUT) {
-          void maintenance.then(async (lateResult) => {
-            if (!lateResult.ok || deps.hosting === undefined) return;
-            try {
-              await deps.hosting.supervisor.converge(params.id, { scope });
-            } catch (error) {
-              deps.onInternalError(error);
-            }
-          }).catch((error: unknown) => deps.onInternalError(error));
-          throw new ApiError(504, "app_database_provisioning_timeout", "the rotation is still running; do not rotate again, poll GET /v1/projects/:id/database (read-only) after Retry-After", {
+        // Destructive and operator-only: the database and its role are dropped and cannot be recovered. A repeated call finishes an interrupted one.
+        const result = await withDeadline(withAppDatabaseProjectLock(params.id, () => admin.provisioner.drop(params.id)), timeoutMs);
+        if (result === TIMED_OUT) {
+          throw new ApiError(504, "app_database_provisioning_timeout", "dropping the database is still running; repeat the same request to finish it", {
             headers: { "Retry-After": "5" },
           });
         }
-        await maintenance;
-        if (!completed.ok) throw appDatabaseProvisionError(completed.error);
-        let converged = true;
-        if (deps.hosting !== undefined) {
-          try {
-            converged = (await deps.hosting.supervisor.converge(params.id, { scope })).converged;
-          } catch (error) {
-            deps.onInternalError(error);
-            converged = false;
-          }
-        }
-        const view = databaseView(admin, params.id);
-        return converged
-          ? json(200, view)
-          : json(202, { ...view, state: "converging" }, { "Retry-After": "5" });
+        if (!result.ok) throw appDatabaseProvisionError(result.error);
+        return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       },
       { parse: "none" },
     )
@@ -1784,11 +1661,11 @@ export function createManagementApp(deps: ManagementDeps) {
         authenticateOperator(request);
         const admin = appDatabaseAdmin();
         if (!PROJECT_ID.test(params.id) || !projects.projectExists(params.id)) throw notFound();
-        const body = await readJsonObject(request, ["scope", "quotaBytes"]);
-        if ((body.scope !== "production" && body.scope !== "preview") || !Number.isSafeInteger(body.quotaBytes) || (body.quotaBytes as number) < 1024 * 1024) {
-          throw new ApiError(400, "invalid_request", "scope must be production or preview and quotaBytes must be an integer of at least 1 MiB");
+        const body = await readJsonObject(request, ["quotaBytes"]);
+        if (!Number.isSafeInteger(body.quotaBytes) || (body.quotaBytes as number) < 1024 * 1024) {
+          throw new ApiError(400, "invalid_request", "quotaBytes must be an integer of at least 1 MiB");
         }
-        const scope = body.scope as AppDatabaseScope;
+        const scope: AppDatabaseScope = "production";
         const quotaBytes = body.quotaBytes as number;
         await withAppDatabaseCapacityLock(async () => {
           const current = admin.store.get(params.id, scope);
@@ -1801,40 +1678,8 @@ export function createManagementApp(deps: ManagementDeps) {
           }
           if (admin.store.setQuota(params.id, scope, quotaBytes) === undefined) throw notFound();
         });
-        const beforeResume = admin.store.get(params.id, scope);
-        const measuredOverQuota = beforeResume?.sizeBytes !== null &&
-          beforeResume?.sizeBytes !== undefined && beforeResume.sizeBytes >= quotaBytes;
-        const applyQuota = async (): Promise<AppDatabaseQuotaApplyOutcome> => {
-          const current = admin.store.get(params.id, scope);
-          const resumeAttempted = current?.quotaSuspended === true || current?.state === "suspended";
-          return admin.applyQuotaWithOutcome !== undefined
-            ? admin.applyQuotaWithOutcome(params.id, scope)
-            : admin.applyQuota !== undefined
-              ? { row: await admin.applyQuota(params.id, scope), resumeAttempted, resumeSucceeded: undefined }
-              : admin.setQuotaWithOutcome !== undefined
-                ? await admin.setQuotaWithOutcome(params.id, scope, quotaBytes)
-                : { row: await admin.setQuota(params.id, scope, quotaBytes), resumeAttempted, resumeSucceeded: undefined };
-        };
-        const quotaOutcome = !measuredOverQuota && deps.hosting !== undefined && admin.quotaApplyUsesMaintenance !== true
-          ? await deps.hosting.supervisor.withCredentialMaintenance(params.id, scope, applyQuota)
-          : await applyQuota();
-        const resumed = quotaOutcome.row;
-        if (quotaOutcome.resumeAttempted && quotaOutcome.resumeSucceeded === false) {
-          throw appDatabaseProvisionError({
-            code: "provisioning_failed",
-            reason: resumed?.failureReason ?? "finalize_failed",
-          });
-        }
-        if (resumed?.state === "failed" || (resumed !== undefined && resumed.state === "provisioning" && !resumed.quotaSuspended)) {
-          throw appDatabaseProvisionError({
-            code: "provisioning_failed",
-            reason: resumed.failureReason ?? "finalize_failed",
-          });
-        }
-        if (resumed?.state === "ready" && deps.hosting !== undefined) {
-          const convergence = await deps.hosting.supervisor.converge(params.id, { scope });
-          if (!convergence.converged) return json(202, { ...databaseView(admin, params.id), state: "converging" }, { "Retry-After": "5" });
-        }
+        if (admin.applyQuota !== undefined) await admin.applyQuota(params.id, scope);
+        else await admin.setQuota(params.id, scope, quotaBytes);
         return json(200, databaseView(admin, params.id));
       },
       { parse: "none" },

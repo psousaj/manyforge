@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  AppDatabaseQuotaWatcher,
   DEFAULT_DATABASE_QUOTA_BYTES,
   DEFAULT_TOTAL_QUOTA_BYTES,
   deriveAppDatabaseNames,
@@ -8,23 +7,18 @@ import {
 import {
   FAKE_APP_DATABASE_PASSWORD,
   api,
-  call,
   createProject,
   fakeAppDatabaseAdmin,
-  MGMT,
   setup,
   testEnvBox,
-  uploadInit,
   type Env,
 } from "./test-support";
-import { encodeArtifactUpload } from "./upload-format";
 
 const UNKNOWN_PROJECT = "prj_00000000-0000-4000-8000-000000000000";
 const GATE = "10.250.47.2";
 const DB_ROUTES: readonly [string, string, unknown?][] = [
   ["POST", "database"],
   ["GET", "database"],
-  ["POST", "database/rotate", { scope: "production" }],
 ];
 
 let envs: Env[] = [];
@@ -48,42 +42,6 @@ async function make(options: Parameters<typeof setup>[0] = {}): Promise<Env> {
 
 const db = (env: Env, id: string, token: string, method = "GET", body?: unknown, suffix = "") =>
   api(env.server, `/v1/projects/${id}/database${suffix}`, token, method, body);
-
-const MATRIX_RUNTIME = {
-  schema: 1,
-  kind: "elysia",
-  runtime: "bun-1.4.5",
-  entry: "server/entry.mjs",
-  health: { path: "/healthz", timeoutSeconds: 5 },
-  env: { required: ["DATABASE_URL"], optional: [] },
-};
-
-async function startMatrixGuest(env: Env & { hosting: NonNullable<Env["hosting"]> }, projectId: string, token: string, scope: "production" | "preview") {
-  const encoded = encodeArtifactUpload({
-    "index.html": "<!doctype html><title>managed verifier matrix</title>",
-    "server/entry.mjs": "export default {}",
-    ".manyforge/runtime.json": JSON.stringify(MATRIX_RUNTIME),
-  });
-  const uploaded = await call(env.server, MGMT, `/v1/projects/${projectId}/artifacts`, uploadInit(encoded, token));
-  expect(uploaded.status).toBe(201);
-  const previewReply = await env.hosting.settle(api(env.server, `/v1/projects/${projectId}/previews`, token, "POST", {
-    digest: encoded.digest,
-    ttlSeconds: scope === "preview" ? 1 : 3600,
-  }));
-  expect(previewReply.status).toBe(201);
-  const previewId = previewReply.json.previewId as string;
-  if (scope === "production") {
-    const published = await env.hosting.settle(api(env.server, `/v1/projects/${projectId}/publish`, token, "POST", {
-      digest: encoded.digest,
-      expectedCurrentDigest: null,
-    }));
-    expect(published.status).toBe(200);
-    const removed = await env.hosting.settle(api(env.server, `/v1/projects/${projectId}/previews/${previewId}`, token, "DELETE"));
-    expect(removed.status).toBe(204);
-  }
-  expect(env.hosting.world.sandboxes.size).toBeGreaterThan(0);
-  return { previewId };
-}
 
 async function provisioned(env: Env) {
   const project = await createProject(env);
@@ -125,7 +83,7 @@ describe("access control", () => {
       expect(new Set(replies.map((reply) => reply.text)).size).toBe(1);
     }
     // The foreign token provisioned nothing.
-    expect(env.appDatabase?.store.list(mine.id)).toEqual([]);
+    expect(env.appDatabase?.store.get(mine.id, "production")).toBeUndefined();
   });
 
   test("an admin token may provision any project's database", async () => {
@@ -133,22 +91,6 @@ describe("access control", () => {
     const project = await createProject(env);
     expect((await db(env, project.id, env.adminToken, "POST")).status).toBe(200);
     expect((await db(env, project.id, env.adminToken)).json.production.state).toBe("ready");
-  });
-
-  test("database creation applies each verifier inside scope maintenance", async () => {
-    const env = await make({ hosting: {} });
-    const project = await createProject(env);
-    const supervisor = env.hosting!.supervisor;
-    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
-    const scopes: string[] = [];
-    supervisor.withCredentialMaintenance = async (projectId, scope, operation) => {
-      scopes.push(`${projectId}/${scope}`);
-      return maintenance(projectId, scope, operation);
-    };
-
-    const reply = await db(env, project.id, project.token, "POST");
-    expect(reply.status).toBe(200);
-    expect(scopes).toEqual([`${project.id}/production`, `${project.id}/preview`]);
   });
 });
 
@@ -176,7 +118,7 @@ describe("provisioning", () => {
     expect(reply.status).toBe(409);
     expect(reply.json.error.code).toBe("app_database_capacity");
     expect(reply.json.error.details.reason).toBe("postgres_connections");
-    expect(env.appDatabase?.store.list(project.id)).toEqual([]);
+    expect(env.appDatabase?.store.get(project.id, "production")).toBeUndefined();
   });
 
   test("DATABASE_URL reservation is atomic against a concurrent environment update", async () => {
@@ -223,39 +165,39 @@ describe("provisioning", () => {
     expect((await slow).status).toBe(200);
   });
 
-  test("provisions both scopes, idempotently, with fixed fields and a redacted URL", async () => {
+  test("provisions one database, idempotently, with fixed fields and a redacted URL (previews use it too)", async () => {
     const env = await make();
     const project = await createProject(env);
     const first = await db(env, project.id, project.token, "POST");
     expect(first.status).toBe(200);
     const hex = project.id.slice(4).replaceAll("-", "");
-    for (const [scope, suffix] of [["production", ""], ["preview", "_pv"]] as const) {
-      const view = first.json[scope];
-      expect(view.name).toBe(`mfp_${hex}${suffix}`);
-      expect(view.state).toBe("ready");
-      expect(view.url).toBe(`postgres://mfp_${hex}${suffix}:****@${GATE}:5432/mfp_${hex}${suffix}?sslmode=disable`);
-      expect(view.quotaBytes).toBe(DEFAULT_DATABASE_QUOTA_BYTES);
-      expect(view.connectionLimit).toBe(5);
-      expect(view.envName).toBe("DATABASE_URL");
-      expect(view.sizeBytes).toBeNull();
-    }
+    expect(Object.keys(first.json)).toEqual(["production"]);
+    const view = first.json.production;
+    expect(view.name).toBe(`mfp_${hex}`);
+    expect(view.state).toBe("ready");
+    expect(view.url).toBe(`postgres://mfp_${hex}:****@${GATE}:5432/mfp_${hex}?sslmode=disable`);
+    expect(view.quotaBytes).toBe(DEFAULT_DATABASE_QUOTA_BYTES);
+    expect(view.connectionLimit).toBe(5);
+    expect(view.envName).toBe("DATABASE_URL");
+    expect(view.sizeBytes).toBeNull();
+    expect(view).not.toHaveProperty("convergence");
     // Idempotent: a repeat returns the same view and provisions nothing new.
     const second = await db(env, project.id, project.token, "POST");
     expect(second.json).toEqual(first.json);
-    expect(env.appDatabase?.store.list(project.id)).toHaveLength(2);
+    expect(env.appDatabase?.store.listAll()).toHaveLength(1);
 
     // GET returns the same shape.
     expect((await db(env, project.id, project.token)).json).toEqual(first.json);
-    // GET /env shows the managed name once a database exists.
+    // GET /env shows the managed name in both scopes once a database exists (previews get it too).
     const envList = await api(env.server, `/v1/projects/${project.id}/env`, project.token);
     expect(envList.status).toBe(200);
+    expect(envList.json.scopes).toHaveLength(2);
     for (const scope of envList.json.scopes) expect(scope.managed).toEqual(["DATABASE_URL"]);
   });
 
   test("create is refused at the total quota budget (409 app_database_capacity)", async () => {
     const env = await make();
-    const perProject = 2 * DEFAULT_DATABASE_QUOTA_BYTES; // two scopes
-    const projects = Math.floor(DEFAULT_TOTAL_QUOTA_BYTES / perProject); // 5
+    const projects = Math.floor(DEFAULT_TOTAL_QUOTA_BYTES / DEFAULT_DATABASE_QUOTA_BYTES); // 10
     for (let i = 0; i < projects; i++) {
       const project = await createProject(env);
       expect((await db(env, project.id, project.token, "POST")).status).toBe(200);
@@ -266,12 +208,13 @@ describe("provisioning", () => {
     expect(reply.json.error.code).toBe("app_database_capacity");
     expect(reply.json.error.details.reason).toBe("total");
     // Nothing was written for the refused project.
-    expect(env.appDatabase?.store.list(over.id)).toEqual([]);
+    expect(env.appDatabase?.store.get(over.id, "production")).toBeUndefined();
   });
 
-  test("create reserves quota for both scopes when the project has no database rows yet", async () => {
+  test("a reserved but not yet provisioned database counts against the budget", async () => {
     const env = await make();
-    for (let i = 0; i < 4; i++) {
+    const projects = Math.floor(DEFAULT_TOTAL_QUOTA_BYTES / DEFAULT_DATABASE_QUOTA_BYTES);
+    for (let i = 0; i < projects - 1; i++) {
       const project = await createProject(env);
       expect((await db(env, project.id, project.token, "POST")).status).toBe(200);
     }
@@ -288,12 +231,13 @@ describe("provisioning", () => {
     const reply = await db(env, target.id, target.token, "POST");
     expect(reply.status).toBe(409);
     expect(reply.json.error.details.reason).toBe("total");
-    expect(env.appDatabase!.store.list(target.id)).toEqual([]);
+    expect(env.appDatabase!.store.get(target.id, "production")).toBeUndefined();
   });
 
   test("concurrent creates cannot over-allocate the shared 10 GiB budget", async () => {
     const env = await make();
-    for (let i = 0; i < 4; i++) {
+    const projects = Math.floor(DEFAULT_TOTAL_QUOTA_BYTES / DEFAULT_DATABASE_QUOTA_BYTES);
+    for (let i = 0; i < projects - 1; i++) {
       const project = await createProject(env);
       expect((await db(env, project.id, project.token, "POST")).status).toBe(200);
     }
@@ -307,328 +251,28 @@ describe("provisioning", () => {
   test("only an admin can change a database quota and the updated quota is returned", async () => {
     const env = await make();
     const project = await provisioned(env);
-    const projectAttempt = await db(env, project.id, project.token, "POST", { scope: "production", quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 }, "/quota");
+    const projectAttempt = await db(env, project.id, project.token, "POST", { quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 }, "/quota");
     expect(projectAttempt.status).toBe(403);
     const updated = await db(
       env,
       project.id,
       env.adminToken,
       "POST",
-      { scope: "production", quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 },
+      { quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 },
       "/quota",
     );
     expect(updated.status).toBe(200);
     expect(updated.json.production.quotaBytes).toBe(DEFAULT_DATABASE_QUOTA_BYTES * 2);
   });
 
-  test("raising quota returns after the database has resumed", async () => {
-    const env = await make({
-      appDatabaseAdmin: (storage) => {
-        const admin = fakeAppDatabaseAdmin(storage);
-        return {
-          ...admin,
-          applyQuota: async (projectId, scope) => {
-            admin.store.resume(projectId, scope);
-            return admin.store.get(projectId, scope);
-          },
-        };
-      },
-    });
-    const project = await provisioned(env);
-    const store = env.appDatabase!.store;
-    expect(store.suspend(project.id, "production")).toBe(true);
-
-    const updated = await db(env, project.id, env.adminToken, "POST", {
-      scope: "production",
-      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2,
-    }, "/quota");
-
-    expect(updated.status).toBe(200);
-    expect(store.get(project.id, "production")?.quotaSuspended).toBe(false);
-  });
-
-  test("quota resume runs through supervisor credential maintenance", async () => {
-    let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
-    const env = await make({
-      hosting: {},
-      appDatabaseAdmin: (storage) => {
-        fake = fakeAppDatabaseAdmin(storage);
-        return {
-          ...fake,
-          applyQuota: async (projectId, scope) => {
-            fake.store.resume(projectId, scope);
-            return fake.store.get(projectId, scope);
-          },
-        };
-      },
-    });
-    const project = await provisioned(env);
-    fake.store.suspend(project.id, "production");
-    const supervisor = env.hosting!.supervisor;
-    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
-    let calls = 0;
-    supervisor.withCredentialMaintenance = async (projectId, scope, operation) => {
-      calls += 1;
-      return maintenance(projectId, scope, operation);
-    };
-
-    const reply = await db(env, project.id, env.adminToken, "POST", {
-      scope: "production",
-      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2,
-    }, "/quota");
-
-    expect(reply.status).toBe(200);
-    expect(calls).toBe(1);
-  });
-
-  test("known suspended rotation refusal is checked inside the actor before maintenance drains guests", async () => {
-    const env = await make({ hosting: {} });
-    const project = await provisioned(env);
-    env.appDatabase!.store.suspend(project.id, "production");
-    const supervisor = env.hosting!.supervisor;
-    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
-    let calls = 0;
-    supervisor.withCredentialMaintenance = async (projectId, scope, operation, shouldMaintain) => {
-      calls += 1;
-      return maintenance(projectId, scope, operation, shouldMaintain);
-    };
-
-    const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
-    expect(reply.status).toBe(409);
-    expect(calls).toBe(1);
-  });
-
-  test("ensure refuses a known suspended database before guest maintenance drains its scope", async () => {
-    const env = await make({ hosting: {} });
-    const project = await provisioned(env);
-    env.appDatabase!.store.suspend(project.id, "production");
-    const supervisor = env.hosting!.supervisor;
-    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
-    let calls = 0;
-    const maintenanceChecks: boolean[] = [];
-    supervisor.withCredentialMaintenance = async (projectId, scope, operation, shouldMaintain) => {
-      calls += 1;
-      return maintenance(projectId, scope, operation, shouldMaintain === undefined
-        ? undefined
-        : async () => {
-            const required = await shouldMaintain();
-            maintenanceChecks.push(required);
-            return required;
-          });
-    };
-
-    const reply = await db(env, project.id, project.token, "POST");
-
-    expect(reply.status).toBe(409);
-    expect(calls).toBe(2);
-    expect(maintenanceChecks).toEqual([false, false]);
-    expect(env.appDatabase!.store.get(project.id, "production")).toMatchObject({ state: "suspended", quotaSuspended: true });
-  });
-
-  test("a failed quota repair is reported, and a successful retry adopts the same durable credential version", async () => {
-    let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
-    let repairAttempts = 0;
-    const env = await make({
-      appDatabaseAdmin: (storage) => {
-        fake = fakeAppDatabaseAdmin(storage);
-        return {
-          ...fake,
-          applyQuota: async (projectId, scope) => {
-            repairAttempts++;
-            let row = fake.store.get(projectId, scope);
-            if (row?.state === "suspended") {
-              fake.store.resume(projectId, scope);
-              row = fake.store.get(projectId, scope);
-            }
-            if (repairAttempts === 1) {
-              fake.store.markFailed(projectId, scope, "login_probe_failed");
-              fake.store.suspend(projectId, scope);
-            } else {
-              if (row?.state === "failed") fake.store.markProvisioning(projectId, scope);
-              fake.store.markReady(projectId, scope);
-            }
-            return fake.store.get(projectId, scope);
-          },
-          applyQuotaWithOutcome: async (projectId, scope) => {
-            const row = await (async () => {
-              repairAttempts++;
-              let current = fake.store.get(projectId, scope);
-              if (current?.state === "suspended") {
-                fake.store.resume(projectId, scope);
-                current = fake.store.get(projectId, scope);
-              }
-              if (repairAttempts === 1) {
-                fake.store.markFailed(projectId, scope, "login_probe_failed");
-                fake.store.suspend(projectId, scope);
-              } else {
-                if (current?.state === "failed") fake.store.markProvisioning(projectId, scope);
-                fake.store.markReady(projectId, scope);
-              }
-              return fake.store.get(projectId, scope);
-            })();
-            return { row, resumeAttempted: true, resumeSucceeded: repairAttempts > 1 };
-          },
-        };
-      },
-    });
-    const project = await provisioned(env);
-    fake.store.beginRotation(project.id, "production", {
-      passwordEnc: fake.crypto.seal("repaired-password", { projectId: project.id, scope: "production" }),
-      keyVersion: fake.crypto.keyVersion,
-    });
-    fake.store.suspend(project.id, "production");
-    const desiredVersion = fake.store.get(project.id, "production")?.secretVersion;
-    const body = { scope: "production", quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2 };
-
-    const failed = await db(env, project.id, env.adminToken, "POST", body, "/quota");
-    const repaired = await db(env, project.id, env.adminToken, "POST", body, "/quota");
-
-    expect(failed.status).toBe(502);
-    expect(failed.json.error.code).toBe("app_database_provisioning_failed");
-    expect(repaired.status).toBe(200);
-    expect(fake.store.get(project.id, "production")?.secretVersion).toBe(desiredVersion);
-    expect(repairAttempts).toBe(2);
-  });
-
-  test.each([
-    ["failed login probe", false, 502, "suspended"],
-    ["successful login probe", true, 200, "ready"],
-  ] as const)("real quota watcher + HTTP handler: %s resumes with the correct response", async (_label, succeeds, status, finalState) => {
-    const versions: Record<"production" | "preview", number> = { production: 1, preview: 1 };
-    let fake!: ReturnType<typeof fakeAppDatabaseAdmin>;
-    const env = await setup({
-      mode: "artifact-hosting",
-      appDatabaseAdmin: (storage) => {
-        fake = fakeAppDatabaseAdmin(storage);
-        fake.onVerifierWrite = (_projectId, scope) => { versions[scope] += 1; };
-        return fake;
-      },
-      hosting: {
-        managed: {
-          readiness: () => "ready",
-          hasIntent: () => true,
-          forScope: (_projectId, scope) => ({
-            values: { DATABASE_URL: `postgres://tenant@10.250.47.2/app?scope=${scope}&credentialVersion=${versions[scope]}` },
-            version: versions[scope],
-            extraSecrets: {},
-            privateAddresses: ["10.250.47.2"],
-          }),
-        },
-      },
-    });
-    envs.push(env);
-    const project = await provisioned(env);
-    const hostedEnvMatchesVersion: boolean[] = [];
-    env.hosting!.world.beforeServe = async (_id, request) => {
-      const url = new URL(request.env?.DATABASE_URL ?? "postgres://invalid");
-      const scope = url.searchParams.get("scope") as "production" | "preview";
-      hostedEnvMatchesVersion.push(Number(url.searchParams.get("credentialVersion")) === versions[scope]);
-    };
-    await startMatrixGuest(env as Env & { hosting: NonNullable<Env["hosting"]> }, project.id, project.token, "production");
-    const servesBeforeResume = env.hosting!.world.serveCalls.length;
-    const admin = env.appDatabase!;
-    admin.store.suspend(project.id, "production");
-    let roleLogin = false;
-    const row = admin.store.get(project.id, "production")!;
-    const watcher = new AppDatabaseQuotaWatcher({
-      store: admin.store as never,
-      pool: {
-        query: async (text: string) => {
-          if (text.includes("shobj_description")) {
-            return { rows: [{ marker: `manyforge-appdb:v1:${row.projectId}:${row.scope}:${row.roleName}`, owner: row.roleName }] };
-          }
-          if (text.includes("pg_database_size")) return { rows: [{ size_bytes: "1" }] };
-          if (text.includes("ALTER ROLE") && text.includes("NOLOGIN")) roleLogin = false;
-          else if (text.includes("ALTER ROLE") && text.includes("LOGIN")) roleLogin = true;
-          if (text.includes("rolcanlogin")) return { rows: [{ rolcanlogin: roleLogin }] };
-          if (text.includes("count(*)::text")) return { rows: [{ count: "0" }] };
-          return { rows: [] };
-        },
-      } as never,
-      onResumeProvisioning: async (projectId, scope) => {
-        const result = await admin.provisioner.ensureProvisioned(projectId, scope);
-        if (succeeds && result.ok) roleLogin = true;
-        return succeeds && result.ok;
-      },
-      withCredentialMaintenance: (projectId, scope, operation) =>
-        env.hosting!.supervisor.withCredentialMaintenance(projectId, scope, operation),
-    });
-    admin.applyQuotaWithOutcome = (projectId, scope) => watcher.applyQuotaWithOutcome(projectId, scope);
-    Object.assign(admin, { quotaApplyUsesMaintenance: true });
-    const writes: string[] = [];
-    admin.onVerifierWrite = (projectId, scope) => {
-      writes.push(`${projectId}/${scope}`);
-      versions[scope] += 1;
-    };
-    if (!succeeds) admin.failWith = { code: "provisioning_failed", reason: "login_probe_failed" };
-
-    const response = await env.hosting!.settle(db(env, project.id, env.adminToken, "POST", {
-      scope: "production",
-      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2,
-    }, "/quota"));
-
-    try {
-      expect(succeeds ? [200, 202] : [status]).toContain(response.status);
-      expect(admin.store.get(project.id, "production")?.state).toBe(finalState);
-      expect(admin.store.get(project.id, "production")?.quotaSuspended).toBe(!succeeds);
-      expect(roleLogin).toBe(succeeds);
-      expect(writes).toEqual(succeeds ? [`${project.id}/production`] : []);
-      if (succeeds) {
-        for (let attempt = 0; attempt < 20 && env.hosting!.world.serveCalls.length <= servesBeforeResume; attempt++) {
-          await env.hosting!.clock.advance(500);
-        }
-        expect(env.hosting!.world.serveCalls.length).toBeGreaterThan(servesBeforeResume);
-        expect(hostedEnvMatchesVersion.every(Boolean)).toBe(true);
-        expect(new URL(env.hosting!.world.serveCalls.at(-1)!.request.env!.DATABASE_URL!).searchParams.get("credentialVersion"))
-          .toBe(String(versions.production));
-      }
-    } finally {
-      await watcher.close();
-    }
-  });
-
-  test("a repaired database with incomplete workload adoption returns a convergence response and later polls ready", async () => {
-    const env = await make({ hosting: {} });
-    const project = await provisioned(env);
-    env.hosting!.supervisor.converge = async () => ({ converged: false });
-
-    const response = await db(env, project.id, env.adminToken, "POST", {
-      scope: "production",
-      quotaBytes: DEFAULT_DATABASE_QUOTA_BYTES * 2,
-    }, "/quota");
-
-    expect(response.status).toBe(202);
-    expect(response.json.state).toBe("converging");
-    expect(response.headers.get("retry-after")).toBe("5");
-    const status = env.hosting!.supervisor.status.bind(env.hosting!.supervisor);
-    env.hosting!.supervisor.status = () => ({
-      ...status(),
-      instances: [{
-        id: "rin_database_adopted",
-        projectId: project.id,
-        kind: "production",
-        digest: "a".repeat(64),
-        status: "ready",
-        envRevision: 0,
-        managedVersion: env.appDatabase!.store.get(project.id, "production")!.secretVersion,
-        recentExits: 0,
-        expiresAt: Date.now() + 60_000,
-        lastUsedAt: Date.now(),
-      }],
-    });
-    const polled = await db(env, project.id, project.token);
-    expect(polled.status).toBe(200);
-    expect(polled.json.production.convergence).toBe("converged");
-  });
-
   test("get_database reports whether the last measured size reached the 80% warning threshold", async () => {
     const env = await make();
     const project = await provisioned(env);
     env.appDatabase!.store.recordSize(project.id, "production", Math.ceil(DEFAULT_DATABASE_QUOTA_BYTES * 0.8));
-    env.appDatabase!.store.recordSize(project.id, "preview", Math.ceil(DEFAULT_DATABASE_QUOTA_BYTES * 0.8) - 1);
     const reply = await db(env, project.id, project.token);
     expect(reply.json.production.quotaWarning).toBe(true);
-    expect(reply.json.preview.quotaWarning).toBe(false);
+    env.appDatabase!.store.recordSize(project.id, "production", Math.ceil(DEFAULT_DATABASE_QUOTA_BYTES * 0.8) - 1);
+    expect((await db(env, project.id, project.token)).json.production.quotaWarning).toBe(false);
   });
 
   test("a failed provisioning is 502 with a fixed reason; a held run answers after release", async () => {
@@ -647,164 +291,88 @@ describe("provisioning", () => {
     held.release();
     expect((await pending).status).toBe(200);
   });
-
-  test("reports a distinct disk-floor capacity reason when allocation is refused", async () => {
-    const env = await make();
-    const project = await createProject(env);
-    env.appDatabase!.failWith = { code: "disk_capacity_unavailable" };
-    const reply = await db(env, project.id, project.token, "POST");
-    expect(reply.status).toBe(409);
-    expect(reply.json.error).toMatchObject({ code: "app_database_capacity", details: { reason: "disk_floor" } });
-  });
-
-  test("reports the physical data-volume floor separately at database reservation", async () => {
-    const floor = 3 * 1024 ** 3;
-    const env = await make({
-      appDatabaseAdmin: (storage) => ({
-        ...fakeAppDatabaseAdmin(storage),
-        diskCapacity: () => ({ freeBytes: floor - 1, floorBytes: floor }),
-      }),
-    });
-    const project = await createProject(env);
-
-    const reply = await db(env, project.id, project.token, "POST");
-
-    expect(reply.status).toBe(409);
-    expect(reply.json.error).toMatchObject({ code: "app_database_capacity", details: { reason: "disk_floor" } });
-  });
-
-  test("reports measured aggregate database usage separately from the physical floor", async () => {
-    const env = await make();
-    const existing = await provisioned(env);
-    env.appDatabase!.store.recordSize(existing.id, "production", 9 * 1024 ** 3);
-    const next = await createProject(env);
-
-    const reply = await db(env, next.id, next.token, "POST");
-
-    expect(reply.status).toBe(409);
-    expect(reply.json.error).toMatchObject({ code: "app_database_capacity", details: { reason: "measured_usage" } });
-  });
 });
 
-describe("rotation", () => {
-  test("runs the PostgreSQL rotation through supervisor credential maintenance", async () => {
-    const env = await make({ hosting: {} });
-    const project = await provisioned(env);
-    const supervisor = env.hosting!.supervisor;
-    const maintenance = supervisor.withCredentialMaintenance.bind(supervisor);
-    let calls = 0;
-    supervisor.withCredentialMaintenance = async (projectId, scope, operation) => {
-      calls += 1;
-      return maintenance(projectId, scope, operation);
-    };
-
-    const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
-
-    expect(reply.status).toBe(200);
-    expect(calls).toBe(1);
-  });
-
-  test("a rotation that times out continues into workload convergence when the database intent commits", async () => {
-    const env = await make({
-      appDatabaseAdmin: (storage) => fakeAppDatabaseAdmin(storage, { provisionTimeoutMs: 2 }),
-      hosting: {},
-    });
-    const project = await provisioned(env);
-    const original = env.appDatabase!.provisioner.rotate.bind(env.appDatabase!.provisioner);
-    let release!: () => void;
-    const hold = new Promise<void>((resolve) => (release = resolve));
-    env.appDatabase!.provisioner.rotate = async (...args) => {
-      await hold;
-      return original(...args);
-    };
-    let finishAdoption!: () => void;
-    const adoption = new Promise<void>((resolve) => (finishAdoption = resolve));
-    let adopted = 0;
-    env.hosting!.supervisor.converge = async () => {
-      adopted += 1;
-      finishAdoption();
-      return { converged: true };
-    };
-
-    const rotating = db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
-    const timedOut = await rotating;
-    expect(timedOut.status).toBe(504);
-    expect(timedOut.json.error.code).toBe("app_database_provisioning_timeout");
-    expect(timedOut.headers.get("retry-after")).toBe("5");
-    // The rotation keeps running after the deadline. Repeating it would rotate a second time (the
-    // password is replaced again and workloads restart), so the only safe instruction is read-only polling.
-    expect(timedOut.json.error.message).toMatch(/still running/i);
-    expect(timedOut.json.error.message).toMatch(/do not rotate again/i);
-    expect(timedOut.json.error.message).toMatch(/GET \/v1\/projects\/:id\/database/);
-    expect(timedOut.json.error.message).not.toMatch(/repeat/i);
-    release();
-    await adoption;
-    expect(adopted).toBe(1);
-  });
-
-  test("does not report rotation success until production has converged to the rotated credential", async () => {
-    const env = await make({ hosting: {} });
-    const project = await provisioned(env);
-    let enter!: () => void;
-    let finish!: (outcome: { converged: boolean }) => void;
-    const entered = new Promise<void>((resolve) => (enter = resolve));
-    const held = new Promise<{ converged: boolean }>((resolve) => (finish = resolve));
-    env.hosting!.supervisor.converge = async () => {
-      enter();
-      return held;
-    };
-    let settled = false;
-    const rotating = db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate").then((reply) => {
-      settled = true;
-      return reply;
-    });
-
-    await entered;
-    expect(settled).toBe(false);
-    finish({ converged: true });
-    expect((await rotating).status).toBe(200);
-  });
-
-  test("reports a pending convergence after rotation instead of a false failure or success", async () => {
-    const env = await make({ hosting: {} });
-    const project = await provisioned(env);
-    env.hosting!.supervisor.converge = async () => ({ converged: false });
-
-    const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
-
-    expect(reply.status).toBe(202);
-    expect(reply.json.state).toBe("converging");
-    expect(reply.headers.get("retry-after")).toBe("5");
-    // Per-scope provisioning state stays `ready`; workload convergence is the separate signal the client polls.
-    expect(reply.json.production.state).toBe("ready");
-    expect(reply.json.production.convergence).toBe("not_running");
-    expect(reply.json.production.measurementStale).toBe(true);
-    expect(env.appDatabase!.store.get(project.id, "production")!.secretVersion).toBe(2);
-    const status = await db(env, project.id, project.token);
-    expect(status.status).toBe(200);
-    expect(status.json.production.convergence).toBe("not_running");
-  });
-
-  test("rotates one scope, bumps secret_version, and returns the same fixed view", async () => {
+describe("quota route", () => {
+  test("accepts only quotaBytes; a scope or any other field is 400, and a database that does not exist is 404", async () => {
     const env = await make();
     const project = await provisioned(env);
-    const before = env.appDatabase!.store.get(project.id, "production")!.secretVersion;
-    const reply = await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate");
-    expect(reply.status).toBe(200);
-    expect(reply.json.production.state).toBe("ready");
-    expect(env.appDatabase!.store.get(project.id, "production")!.secretVersion).toBe(before + 1);
-    // The preview scope was not touched.
-    expect(env.appDatabase!.store.get(project.id, "preview")!.secretVersion).toBe(before);
-  });
-
-  test("an invalid scope is 400", async () => {
-    const env = await make();
-    const project = await provisioned(env);
-    for (const scope of ["staging", "", null, 5]) {
-      const reply = await db(env, project.id, project.token, "POST", { scope }, "/rotate");
+    for (const body of [{ scope: "production", quotaBytes: 2 * DEFAULT_DATABASE_QUOTA_BYTES }, { quotaBytes: 1024 }, {}, { quotaBytes: "5" }]) {
+      const reply = await db(env, project.id, env.adminToken, "POST", body, "/quota");
       expect(reply.status).toBe(400);
       expect(reply.json.error.code).toBe("invalid_request");
     }
+    const bare = await createProject(env);
+    expect((await db(env, bare.id, env.adminToken, "POST", { quotaBytes: 2 * DEFAULT_DATABASE_QUOTA_BYTES }, "/quota")).status).toBe(404);
+  });
+
+  test("raising it is the only way out of a quota suspension, and it never resumes by itself", async () => {
+    const env = await make();
+    const project = await provisioned(env);
+    env.appDatabase!.store.suspend(project.id, "production");
+    const suspended = await db(env, project.id, project.token);
+    expect(suspended.json.production.state).toBe("suspended");
+    // A retried create does not reopen it.
+    const again = await db(env, project.id, project.token, "POST");
+    expect(again.status).toBe(409);
+    expect((await db(env, project.id, project.token)).json.production.state).toBe("suspended");
+  });
+});
+
+describe("deleting the database", () => {
+  test("is operator-only: no token is 401, a project token is 403, and nothing is dropped", async () => {
+    const env = await make();
+    const project = await provisioned(env);
+    const anonymous = await api(env.server, `/v1/projects/${project.id}/database`, undefined, "DELETE");
+    expect(anonymous.status).toBe(401);
+    const owner = await db(env, project.id, project.token, "DELETE");
+    expect(owner.status).toBe(403);
+    expect(env.appDatabase!.store.get(project.id, "production")).toBeDefined();
+  });
+
+  test("drops the database and its role, frees the budget, lets the project set DATABASE_URL, and a repeat is 404", async () => {
+    const env = await make();
+    const project = await provisioned(env);
+    const kept = await provisioned(env);
+
+    const reply = await db(env, project.id, env.adminToken, "DELETE");
+
+    expect(reply.status).toBe(204);
+    expect(reply.text).toBe("");
+    expect((await db(env, project.id, project.token)).json).toEqual({ production: null });
+    expect(env.appDatabase!.store.get(project.id, "production")).toBeUndefined();
+    expect(env.appDatabase!.store.totals().count).toBe(1);
+    expect((await db(env, kept.id, kept.token)).json.production.state).toBe("ready");
+    const set = await api(env.server, `/v1/projects/${project.id}/env`, project.token, "PATCH", { scope: "production", set: { DATABASE_URL: "postgres://mine" }, unset: [] });
+    expect(set.status).toBe(200);
+    expect((await db(env, project.id, env.adminToken, "DELETE")).status).toBe(404);
+    expect((await db(env, UNKNOWN_PROJECT, env.adminToken, "DELETE")).status).toBe(404);
+  });
+
+  test("a drop that outlasts the deadline is 504 with Retry-After, and the same request finishes it", async () => {
+    const env = await make({ appDatabaseAdmin: (storage) => fakeAppDatabaseAdmin(storage, { provisionTimeoutMs: 2 }) });
+    const project = await provisioned(env);
+    const original = env.appDatabase!.provisioner.drop.bind(env.appDatabase!.provisioner);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let ended!: () => void;
+    const finished = new Promise<void>((resolve) => (ended = resolve));
+    // The first run is cut short after the deadline (its PostgreSQL work did not finish): the row stays.
+    env.appDatabase!.provisioner.drop = async () => {
+      await held;
+      ended();
+      return { ok: false, error: { code: "provisioning_failed", reason: "postgres_unreachable" } };
+    };
+
+    const timedOut = await db(env, project.id, env.adminToken, "DELETE");
+    expect(timedOut.status).toBe(504);
+    expect(timedOut.json.error.code).toBe("app_database_provisioning_timeout");
+    expect(timedOut.headers.get("retry-after")).toBe("5");
+    release();
+    await finished;
+    expect(env.appDatabase!.store.get(project.id, "production")).toBeDefined();
+    env.appDatabase!.provisioner.drop = original;
+    expect((await db(env, project.id, env.adminToken, "DELETE")).status).toBe(204);
   });
 });
 
@@ -838,7 +406,7 @@ describe("env name conflict", () => {
     const reply = await db(env, project.id, project.token, "POST");
     expect(reply.status).toBe(409);
     expect(reply.json.error.code).toBe("env_name_conflict");
-    expect(env.appDatabase?.store.list(project.id)).toEqual([]);
+    expect(env.appDatabase?.store.get(project.id, "production")).toBeUndefined();
   });
 });
 
@@ -849,7 +417,6 @@ describe("the password never leaks", () => {
     const replies = [
       await db(env, project.id, project.token, "POST"),
       await db(env, project.id, project.token),
-      await db(env, project.id, project.token, "POST", { scope: "production" }, "/rotate"),
       await api(env.server, `/v1/projects/${project.id}/env`, project.token),
     ];
     for (const reply of replies) {
@@ -858,7 +425,6 @@ describe("the password never leaks", () => {
     }
     // The database views show the redacted URL; the env listing names only.
     expect(replies[0]!.text).toContain("****");
-    expect(replies[2]!.text).toContain("****");
     // The sealed envelope is the only place the secret exists in the control plane.
     const rows = JSON.stringify(env.storage.sqlite.query("SELECT password_enc FROM project_app_databases").all());
     expect(rows).not.toContain(FAKE_APP_DATABASE_PASSWORD);

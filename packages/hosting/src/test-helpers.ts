@@ -7,16 +7,8 @@ export const settle = (h: Harness) => h.clock.until(h.supervisor.idle());
 
 export async function startPreview(h: Harness, projectId: string, digest: string, ttlMs?: number, slug?: string) {
   const { previewId, expiresAt } = h.approve(projectId, digest, ttlMs, slug);
-  const accepted = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
+  const outcome = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
   await settle(h);
-  const generationId = h.previews.resolve(previewId)?.generationId;
-  const instance = generationId === undefined
-    ? undefined
-    : h.instances.list(projectId, { kind: "preview", limit: 100 })
-        .find((item) => item.previewGenerationId === generationId);
-  const outcome = accepted.ok && accepted.state === "starting"
-    ? { ...accepted, ...(instance !== undefined ? { instanceId: instance.id } : {}) }
-    : accepted;
   return { previewId, expiresAt, outcome };
 }
 

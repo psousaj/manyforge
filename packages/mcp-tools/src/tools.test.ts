@@ -132,26 +132,28 @@ describe("create_preview", () => {
 });
 
 describe("app databases", () => {
-  test.each(["local", "remote"] as const)("rotation guidance is read-only polling, never a second destructive rotation (%s)", async (surface) => {
+  test.each(["local", "remote"] as const)("database guidance: one database for previews and production, the one-time wipe, no rotation tool (%s)", async (surface) => {
     const { agent } = await connect(surface);
     const tools = (await agent.listTools()).tools;
-    const rotate = tools.find((tool) => tool.name === "rotate_database_password")!;
-    expect(rotate.description).toMatch(/202/);
-    expect(rotate.description).toMatch(/converging/);
-    expect(rotate.description).toMatch(/get_database/);
-    expect(rotate.description).toMatch(/do not rotate again/i);
-    expect(rotate.description).toMatch(/504/);
-    expect(rotate.description).not.toMatch(/app_database_workload_convergence_failed/);
-    expect(rotate.description).not.toMatch(/retry after Retry-After/i);
+    expect(tools.some((tool) => /rotat/i.test(tool.name))).toBe(false);
+    const create = tools.find((tool) => tool.name === "create_database")!;
+    expect(create.description).toMatch(/previews read and write the same data as production/i);
+    expect(create.description).toMatch(/FIRST release/);
+    expect(create.description).toMatch(/wiped/);
+    const publish = tools.find((tool) => tool.name === "publish")!;
+    expect(publish.description).toMatch(/FIRST release/);
+    expect(publish.description).toMatch(/WIPES the database/);
+    expect(publish.description).toMatch(/app_database_reset_failed/);
     const get = tools.find((tool) => tool.name === "get_database")!;
     expect(get.description).toMatch(/measurementStale/);
-    expect(get.description).toMatch(/convergence/);
-    expect(get.description).toMatch(/state/);
-    const schema = rotate.outputSchema as { properties: Record<string, { description?: string }> };
-    expect(schema.properties.state?.description).toMatch(/get_database/);
+    expect(get.description).toMatch(/suspended/);
+    expect(get.description).not.toMatch(/convergence/);
+    const schema = get.outputSchema as { properties: Record<string, unknown> };
+    expect(Object.keys(schema.properties).sort()).toEqual(["production", "projectId"]);
+    expect(schema.properties).not.toHaveProperty("preview");
   });
 
-  test("a 202 rotation keeps its top-level state and get_database carries measurementStale", async () => {
+  test("create_database and get_database carry measurementStale and never the password", async () => {
     await env.cleanup();
     env = await setup({ appDatabaseAdmin: (storage) => fakeAppDatabaseAdmin(storage), hosting: {} });
     const { client, use } = await connect("remote");
@@ -159,28 +161,14 @@ describe("app databases", () => {
 
     const created = await use("create_database", { project_id: project.id });
     expect(created.isError).toBeUndefined();
-    expect(created.structuredContent.production).toMatchObject({ state: "ready", convergence: "not_running", measurementStale: true });
-    env.appDatabase!.store.recordSize(project.id, "production", Math.ceil(1024 ** 3 * 0.8));
-    const runtime = await use("get_runtime_status", { project_id: project.id });
-    expect(runtime.isError).toBeUndefined();
-    expect(runtime.structuredContent.databases.production).toMatchObject({
-      url: expect.stringMatching(/:\*\*\*\*@/),
-      quotaWarning: true,
-    });
-
-    // The rotation succeeds but production does not adopt the new credential: the API answers 202, and the
-    // tool must pass `state: "converging"` through so the agent polls instead of rotating again.
-    env.hosting!.supervisor.converge = async () => ({ converged: false });
-    const rotated = await use("rotate_database_password", { project_id: project.id, scope: "production" });
-    expect(rotated.isError).toBeUndefined();
-    expect(rotated.structuredContent.state).toBe("converging");
-    expect(rotated.structuredContent.production).toMatchObject({ state: "ready", convergence: "not_running", measurementStale: true });
+    expect(created.structuredContent.production).toMatchObject({ state: "ready", measurementStale: true });
+    expect(created.structuredContent.preview).toBeUndefined();
 
     const status = await use("get_database", { project_id: project.id });
     expect(status.isError).toBeUndefined();
-    expect(status.structuredContent.state).toBeUndefined();
-    expect(status.structuredContent.production).toMatchObject({ state: "ready", convergence: "not_running", measurementStale: true });
-    expect(JSON.stringify([created, rotated, status])).not.toContain(FAKE_APP_DATABASE_PASSWORD);
+    expect(status.structuredContent.production).toMatchObject({ state: "ready", measurementStale: true });
+    expect(status.structuredContent.production.convergence).toBeUndefined();
+    expect(JSON.stringify([created, status])).not.toContain(FAKE_APP_DATABASE_PASSWORD);
   });
 });
 
@@ -189,7 +177,7 @@ describe("surfaces", () => {
     const { names, agent } = await connect("local");
     expect(names).toEqual([
       "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "deploy_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_logs", "get_releases",
-      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback", "rotate_database_password", "set_auth_enabled",
+      "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback", "set_auth_enabled",
       "set_auth_provider", "update_env", "upload_artifact", "verify_domain",
     ]);
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
@@ -201,7 +189,7 @@ describe("surfaces", () => {
     expect(names).toEqual([
       "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_guide", "get_logs", "get_releases",
       "get_rollout", "get_runtime_status", "list_env", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback",
-      "rotate_database_password", "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
+      "set_auth_enabled", "set_auth_provider", "update_env", "verify_domain",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");

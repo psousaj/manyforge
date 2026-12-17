@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SandboxError, type SandboxCreateSpec } from "@manyforge/sandbox";
 import { allowlistContains } from "./network";
@@ -301,23 +301,6 @@ describe("lifecycle", () => {
     expect(h.fake.createCalls.length).toBe(3);
   });
 
-  test("a destroying allocation retains adapter capacity until removal is confirmed", async () => {
-    const h = make();
-    const runtime = await h.open({ limits: { ...LIMITS, maxSandboxes: 1 } });
-    const first = await runtime.create(spec());
-    h.fake.failures.set("remove", new FakeBoxliteError("internal", "remove refused"));
-    await rejectsWith(runtime.destroy(first.id), "unavailable_runtime");
-    await rejectsWith(
-      runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_other" } })),
-      "capacity_exhausted",
-    );
-
-    await runtime.destroy(first.id);
-    const replacement = await runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_other" } }));
-    expect(replacement.id).not.toBe(first.id);
-    expect(h.fake.boxes.size).toBe(1);
-  });
-
   test("a failed BoxLite create leaves no record and no box, and maps the error", async () => {
     const h = make();
     const runtime = await h.open();
@@ -336,61 +319,6 @@ describe("lifecycle", () => {
     await Bun.sleep(400);
     expect(h.fake.boxes.size).toBe(0);
     expect(readdirSync(join(h.stateDir, "sandboxes"))).toEqual([]);
-  });
-
-  test("a timed-out SDK create retains capacity until the late create is removed", async () => {
-    const h = make();
-    let releaseCreate!: () => void;
-    h.fake.createGate = new Promise<void>((resolve) => {
-      releaseCreate = resolve;
-    });
-    const runtime = await h.open({ createTimeoutMs: 30, limits: { ...LIMITS, maxSandboxes: 1 } });
-    await rejectsWith(runtime.create(spec()), "timeout");
-
-    await rejectsWith(
-      runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_2" } })),
-      "capacity_exhausted",
-    );
-    releaseCreate();
-    await Bun.sleep(100);
-    expect(h.fake.boxes.size).toBe(0);
-    expect(readdirSync(join(h.stateDir, "sandboxes"))).toEqual([]);
-    await expect(runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_2" } }))).resolves.toMatchObject({
-      state: "created",
-    });
-  });
-
-  test("a timed-out create retains its slot after late cleanup rejects and releases it only after retry", async () => {
-    const h = make();
-    let releaseCreate!: () => void;
-    let removeAttempted!: () => void;
-    const createGate = new Promise<void>((resolve) => (releaseCreate = resolve));
-    const removeEntered = new Promise<void>((resolve) => (removeAttempted = resolve));
-    h.fake.createGate = createGate;
-    h.fake.onRemove = () => removeAttempted();
-    const runtime = await h.open({ createTimeoutMs: 30, limits: { ...LIMITS, maxSandboxes: 1 } });
-    await rejectsWith(runtime.create(spec()), "timeout");
-    const [recordFile] = readdirSync(join(h.stateDir, "sandboxes"));
-    if (recordFile === undefined) throw new Error("timed-out create reservation was not persisted");
-    const sandboxId = recordFile.replace(/\.json$/, "") as never;
-
-    h.fake.failures.set("remove", new FakeBoxliteError("internal", "late remove rejected"));
-    releaseCreate();
-    await removeEntered;
-    await Bun.sleep(0);
-    expect(h.fake.boxes.size).toBe(1);
-    expect(JSON.parse(readFileSync(join(h.stateDir, "sandboxes", recordFile), "utf8")).lifecycle).toBe("destroying");
-    await rejectsWith(
-      runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_2" } })),
-      "capacity_exhausted",
-    );
-
-    await runtime.destroy(sandboxId);
-    expect(h.fake.boxes.size).toBe(0);
-    expect(readdirSync(join(h.stateDir, "sandboxes"))).toEqual([]);
-    await expect(runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_2" } }))).resolves.toMatchObject({
-      state: "created",
-    });
   });
 
   test("start, stop and destroy failures are typed and never leak SDK text", async () => {
@@ -422,41 +350,6 @@ describe("lifecycle", () => {
     expect(restarted.reconciliation.removedGoneBoxes).toEqual([created.id]);
     expect(h.fake.boxes.size).toBe(0);
   });
-
-  test("a successful remove cannot forget a process identity that survives into a retry", async () => {
-    const h = make();
-    const procRoot = join(h.root, "proc");
-    mkdirSync(procRoot);
-    mkdirSync(join(procRoot, String(process.pid)));
-    writeFileSync(join(procRoot, String(process.pid), "stat"), readFileSync(`/proc/${process.pid}/stat`));
-    const runtime = await h.open({ procRoot });
-    const created = await runtime.create(spec());
-    await runtime.start(created.id);
-    const pid = 4_000_001;
-    mkdirSync(join(procRoot, String(pid)));
-    const fields = Array.from({ length: 20 }, () => "0");
-    fields[0] = "S";
-    fields[1] = "1";
-    fields[11] = "0";
-    fields[12] = "0";
-    fields[19] = "123";
-    writeFileSync(join(procRoot, String(pid), "stat"), `${pid} (boxlite-shim) ${fields.join(" ")}\n`);
-    const box = h.fake.boxes.values().next().value;
-    if (box === undefined) throw new Error("fake BoxLite box missing");
-    box.pid = pid;
-
-    await rejectsWith(runtime.destroy(created.id), "unavailable_runtime");
-    expect(h.fake.boxes.size).toBe(0);
-    const destroying = JSON.parse(readFileSync(join(h.stateDir, "sandboxes", `${created.id}.json`), "utf8"));
-    expect(destroying.observedProcesses).toEqual([{ pid, startTicks: 123 }]);
-
-    await rejectsWith(runtime.destroy(created.id), "unavailable_runtime");
-    expect(existsSync(join(h.stateDir, "sandboxes", `${created.id}.json`))).toBe(true);
-
-    rmSync(join(procRoot, String(pid)), { recursive: true, force: true });
-    await runtime.destroy(created.id);
-    expect(existsSync(join(h.stateDir, "sandboxes", `${created.id}.json`))).toBe(false);
-  }, 30_000);
 
   test("operations on the same sandbox are serialised", async () => {
     const h = make();

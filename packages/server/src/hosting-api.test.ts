@@ -141,18 +141,20 @@ describe("previews of dynamic artifacts", () => {
     expect((await api(e.server, `/v1/projects/${id}/previews/${preview.previewId}`, token)).json.instance).toEqual({ state: "static" });
   });
 
-  test("a preview with missing ordinary required environment is refused synchronously", async () => {
+  test("a preview that cannot start is refused and not created: env_incomplete names what is missing", async () => {
     const e = await start();
     const { id, token } = await createProject(e);
     const needs = { ...DESCRIPTOR, env: { required: ["DATABASE_URL"], optional: [] } };
     const digest = await uploadSite(e, id, token, site("v1", needs));
-    const accepted = await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 });
-    expect([accepted.status, accepted.json.error.code]).toEqual([409, "env_incomplete"]);
+    const refused = await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 });
+    expect([refused.status, refused.json.error.code, refused.json.error.details]).toEqual([409, "env_incomplete", { missing: ["DATABASE_URL"], scope: "preview" }]);
     expect(previewCount(e)).toBe(0);
     expect(e.hosting.world.sandboxes.size).toBe(0);
-    // A value for another scope does not satisfy this preview.
+    // production values do not count for a preview
     await rest(e, token, "PATCH", `/v1/projects/${id}/env`, { scope: "production", set: { DATABASE_URL: "test-value-1" } });
-    expect(e.hosting.world.sandboxes.size).toBe(0);
+    expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).json.error.code).toBe("env_incomplete");
+    await rest(e, token, "PATCH", `/v1/projects/${id}/env`, { scope: "preview", set: { DATABASE_URL: "test-value-2" } });
+    expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).status).toBe(201);
   });
 
   for (const failure of ["returned failure", "thrown failure"] as const) {
@@ -271,44 +273,6 @@ describe("previews of dynamic artifacts", () => {
 });
 
 describe("publish and rollback of dynamic artifacts", () => {
-  test("operator runtime status reports startup cleanup blocking without exposing credentials", async () => {
-    const e = await start({ startupCleanupUnknown: true });
-    const response = await api(e.server, "/v1/runtime", e.adminToken);
-    expect(response.status).toBe(200);
-    expect(response.json.startupCleanup).toEqual({ blocked: true });
-    expect(JSON.stringify(response.json)).not.toContain("DATABASE_URL");
-    expect((await api(e.server, "/v1/runtime", undefined)).status).toBe(401);
-    const project = await createProject(e);
-    expect((await api(e.server, "/v1/runtime/startup-cleanup/recheck", project.token, "POST")).status).toBe(403);
-    expect((await api(e.server, "/v1/runtime/startup-cleanup/recheck", e.adminToken, "POST")).json).toEqual({ scheduled: true });
-  });
-
-  async function rejectOldGuestDestroy(
-    e: Fixture,
-    sandboxId: string,
-    operation: Promise<Awaited<ReturnType<typeof api>>>,
-  ) {
-    let enter!: () => void;
-    let release!: () => void;
-    let consumed = false;
-    const entered = new Promise<void>((resolve) => (enter = resolve));
-    const held = new Promise<void>((resolve) => (release = resolve));
-    e.hosting.world.beforeDestroy = async (id) => {
-      if (!consumed && id === sandboxId) {
-        consumed = true;
-        enter();
-        await held;
-      }
-    };
-    const settled = e.hosting.settle(operation);
-    await entered;
-    e.hosting.world.failDestroy = true;
-    release();
-    const response = await settled;
-    e.hosting.world.beforeDestroy = undefined;
-    return response;
-  }
-
   test("a healthy candidate takes over; the answer carries the rollout, which can be read back", async () => {
     const e = await start();
     const { id, token, digest, published } = await liveRelease(e);
@@ -334,65 +298,6 @@ describe("publish and rollback of dynamic artifacts", () => {
     expect([again.status, again.json.changed, again.json.rolloutId]).toEqual([200, false, null]);
   });
 
-  test("publish and rollback report committed promotion when old-guest cleanup is pending, then retry cleanup", async () => {
-    const e = await start();
-    const { id, token, digest: v1 } = await liveRelease(e, "cleanup-v1");
-    const v1Instance = e.hosting.supervisor.status().instances.find(
-      (instance) => instance.projectId === id && instance.kind === "production" && instance.status === "ready",
-    );
-    if (v1Instance === undefined) throw new Error("v1 production instance missing");
-    const v1Sandbox = [...e.hosting.world.sandboxes.values()].find(
-      (sandbox) => sandbox.spec.owner.deploymentId === v1Instance.id,
-    );
-    if (v1Sandbox === undefined) throw new Error("v1 production sandbox missing");
-
-    const v2 = await uploadSite(e, id, token, site("cleanup-v2"));
-    await approvedPreview(e, id, token, v2);
-    const published = await rejectOldGuestDestroy(
-      e,
-      v1Sandbox.id,
-      api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v2, expectedCurrentDigest: v1 }),
-    );
-    expect(published.status).toBe(200);
-    expect(published.json).toMatchObject({ digest: v2, cleanupPending: true });
-    expect(await current(e, id, token)).toBe(v2);
-    expect(e.hosting.supervisor.routeFor({ kind: "site", projectId: id })).toMatchObject({ ok: true, liveDigest: v2 });
-    expect((await api(e.server, `/v1/projects/${id}/rollouts/${published.json.rolloutId}`, token)).json.state).toBe("completed");
-    expect(e.hosting.world.sandboxes.has(v1Sandbox.id)).toBe(true);
-
-    e.hosting.world.failDestroy = false;
-    await e.hosting.clock.advance(60_000);
-    await e.hosting.settle(e.hosting.supervisor.idle());
-    expect(e.hosting.world.sandboxes.has(v1Sandbox.id)).toBe(false);
-
-    const v2Instance = e.hosting.supervisor.status().instances.find(
-      (instance) => instance.projectId === id && instance.kind === "production" && instance.status === "ready",
-    );
-    if (v2Instance === undefined) throw new Error("v2 production instance missing");
-    const v2Sandbox = [...e.hosting.world.sandboxes.values()].find(
-      (sandbox) => sandbox.spec.owner.deploymentId === v2Instance.id,
-    );
-    if (v2Sandbox === undefined) throw new Error("v2 production sandbox missing");
-
-    const rolledBack = await rejectOldGuestDestroy(
-      e,
-      v2Sandbox.id,
-      api(e.server, `/v1/projects/${id}/rollback`, token, "POST", { toDigest: v1, expectedCurrentDigest: v2 }),
-    );
-    expect(rolledBack.status).toBe(200);
-    expect(rolledBack.json).toMatchObject({ digest: v1, cleanupPending: true });
-    expect(await current(e, id, token)).toBe(v1);
-    expect(e.hosting.supervisor.routeFor({ kind: "site", projectId: id })).toMatchObject({ ok: true, liveDigest: v1 });
-    expect((await api(e.server, `/v1/projects/${id}/rollouts/${rolledBack.json.rolloutId}`, token)).json.state).toBe("completed");
-    expect(e.hosting.world.sandboxes.has(v2Sandbox.id)).toBe(true);
-
-    e.hosting.world.failDestroy = false;
-    await e.hosting.clock.advance(60_000);
-    await e.hosting.settle(e.hosting.supervisor.idle());
-    expect(e.hosting.world.sandboxes.has(v2Sandbox.id)).toBe(false);
-    expect(e.hosting.world.sandboxes.size).toBe(1);
-  });
-
   test("a candidate that never becomes healthy changes nothing: 409 health_check_failed with the rollout to read", async () => {
     const e = await start();
     const { id, token, digest: v1 } = await liveRelease(e, "v1");
@@ -408,10 +313,9 @@ describe("publish and rollback of dynamic artifacts", () => {
 
     const rollout = await api(e.server, `/v1/projects/${id}/rollouts/${failed.json.error.details.rolloutId}`, token);
     expect(rollout.json).toMatchObject({ state: "failed", failureReason: "health_gate_failed", targetDigest: v2, fromDigest: v1 });
-      const status = await api(e.server, `/v1/projects/${id}/runtime`, token);
-      expect(status.json.production).toMatchObject({ digest: v1, dynamic: true, state: "ready" });
-      expect(status.json.lastRollout).toMatchObject({ rolloutId: failed.json.error.details.rolloutId, state: "failed" });
-      expect((await api(e.server, "/v1/runtime", e.adminToken)).json.startupCleanup).toEqual({ blocked: false });
+    const status = await api(e.server, `/v1/projects/${id}/runtime`, token);
+    expect(status.json.production).toMatchObject({ digest: v1, dynamic: true, state: "ready" });
+    expect(status.json.lastRollout).toMatchObject({ rolloutId: failed.json.error.details.rolloutId, state: "failed" });
   });
 
   test("an environment the artifact cannot start without is refused before anything starts", async () => {

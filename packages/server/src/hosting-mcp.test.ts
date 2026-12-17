@@ -148,7 +148,6 @@ describe("the deploy loop of a dynamic app over MCP", () => {
     expect(ok(await tool("get_runtime_status", { project_id: projectId })).instances).toEqual([]);
     const restarted = ok(await tool("restart_preview", { project_id: projectId, preview_id: created.previewId }));
     expect(restarted).toEqual({ projectId, previewId: created.previewId, instance: { state: "starting" } });
-    await e.hosting.settle(e.hosting.supervisor.idle());
 
     // the server-wide view needs full access and shows every instance
     const wide = ok(await tool("get_runtime_status", {}));

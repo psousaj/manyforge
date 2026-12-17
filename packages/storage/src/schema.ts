@@ -168,17 +168,6 @@ export const previewSlugReservations = sqliteTable("preview_slug_reservations", 
   ambiguous: integer("ambiguous", { mode: "boolean" }).notNull(),
 });
 
-/** Migration 0025. Bounded durable runtime recovery intent for a preview generation. */
-export const previewRuntimeIntents = sqliteTable("preview_runtime_intents", {
-  previewGenerationId: integer("preview_generation_id").primaryKey(),
-  previewIdHash: text("preview_id_hash").notNull(),
-  projectId: text("project_id").notNull().references(() => projects.id, { onDelete: "restrict" }),
-  digest: text("digest").notNull(),
-  instanceDeadline: integer("instance_deadline").notNull(),
-  createdAt: integer("created_at").notNull(),
-  updatedAt: integer("updated_at").notNull(),
-});
-
 export const ARTIFACT_RUNTIME_KINDS = ["astro-ssr", "elysia"] as const;
 
 /**
@@ -326,7 +315,8 @@ export const projectData = sqliteTable("project_data", {
   holdReason: text("hold_reason", { enum: PROJECT_DATA_HOLD_REASONS }),
 });
 
-export const APP_DATABASE_SCOPES = ["production", "preview"] as const;
+/** A project has one app database; the column stays (migration 0018) and only ever holds `production`. */
+export const APP_DATABASE_SCOPES = ["production"] as const;
 export type AppDatabaseScope = (typeof APP_DATABASE_SCOPES)[number];
 export const APP_DATABASE_STATES = ["provisioning", "ready", "failed", "suspended"] as const;
 export type AppDatabaseState = (typeof APP_DATABASE_STATES)[number];
@@ -367,9 +357,6 @@ export const projectAppDatabases = sqliteTable(
     quotaBytes: integer("quota_bytes").notNull(),
     /** Migration 0019: durable suspension intent, independent of provisioning state. */
     quotaSuspended: integer("quota_suspended", { mode: "boolean" }).notNull().default(false),
-    /** Lifecycle state and failure captured while quota-suspended; resume must not manufacture readiness. */
-    suspendedState: text("suspended_state", { enum: ["provisioning", "ready", "failed"] }),
-    suspendedFailureReason: text("suspended_failure_reason", { enum: APP_DATABASE_FAILURE_REASONS }),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     deletedAt: integer("deleted_at"),

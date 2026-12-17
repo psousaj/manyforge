@@ -115,12 +115,8 @@ describe("migration order", () => {
       "0021_managed_preview_retries",
       "0022_preview_generation_identity",
       "0023_preview_slug_reservations_no_replace",
-       "0024_app_database_suspension_lifecycle",
-       "0025_preview_runtime_intents",
-        "0026_remove_managed_preview_retries",
-        "0027_credential_resume_and_preview_intent_recovery",
-        "0028_lost_preview_intent_recovery",
-     ]);
+      "0024_app_database_single_scope",
+    ]);
   });
 
   test("migrations 0000-0006 keep their exact applied checksums on a database upgraded to 0007", () => {
@@ -163,7 +159,7 @@ describe("upgrade from a populated 0006 database", () => {
       expect(rowsAfter.every((r) => r.hold_reason === null)).toBe(true);
       const ownTrigger = (t: unknown) => {
         const name = (t as { name?: string }).name ?? "";
-        return !name.startsWith("oauth_") && !name.startsWith("artifact_runtimes_") && !name.startsWith("project_env_") && !name.startsWith("runtime_") && !name.startsWith("project_runtime_") && !name.startsWith("project_domains_") && !name.startsWith("previews_") && !name.startsWith("preview_access_codes_") && !name.startsWith("project_app_databases_") && !name.startsWith("preview_slug_reservations_") && !name.startsWith("managed_preview_retries_") && !name.startsWith("preview_runtime_intents_");
+        return !name.startsWith("oauth_") && !name.startsWith("artifact_runtimes_") && !name.startsWith("project_env_") && !name.startsWith("runtime_") && !name.startsWith("project_runtime_") && !name.startsWith("project_domains_") && !name.startsWith("previews_") && !name.startsWith("preview_access_codes_") && !name.startsWith("project_app_databases_") && !name.startsWith("preview_slug_reservations_") && !name.startsWith("managed_preview_retries_");
       };
       expect(triggersOf(storage.sqlite).filter(ownTrigger)).toEqual(triggersBefore.filter(ownTrigger)); // 0008 and 0010-0015 only add their own triggers; 0017 rebuilds the previews table's triggers
 

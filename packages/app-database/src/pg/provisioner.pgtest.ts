@@ -2,7 +2,7 @@
  * Real-PostgreSQL acceptance tests of the app-database provisioner (ADR 0014). Run with `bun run test:pg` (stock server) or
  * `bun run test:pg:socket` (the real `deploy/postgres` image, with its pg_hba.conf). The harness sets the URLs below.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { Client } from "pg";
 import { DeploymentStore, ProjectAppDatabaseStore, openStorage, type Storage } from "@manyforge/storage";
@@ -26,6 +26,12 @@ let store: ProjectAppDatabaseStore;
 let crypto: AppDatabaseCrypto;
 let provisioners: AppDatabaseProvisioner[];
 let quotaWatchers: AppDatabaseQuotaWatcher[];
+
+// DROP DATABASE forces a checkpoint, which flushes every buffer the suites that ran before this one dirtied. Paying that once here keeps the
+// first reset or drop below from spending its own timeout on somebody else's writes.
+beforeAll(async () => {
+  await asSuperuser((c) => c.query("CHECKPOINT"));
+}, 120_000);
 
 beforeEach(() => {
   storage = openStorage(":memory:");
@@ -68,7 +74,7 @@ const asSuperuser = <T>(work: (client: Client) => Promise<T>) => withClient(SUPE
 const asAdmin = <T>(work: (client: Client) => Promise<T>) => withClient(ADMIN_URL as string, work);
 
 /** The tenant's own TCP URL (what a workload gets), built from the stored password. */
-function tenantUrl(provision: AppDatabaseProvisioner, projectId: string, scope: "production" | "preview", database?: string): string {
+function tenantUrl(provision: AppDatabaseProvisioner, projectId: string, scope: "production", database?: string): string {
   const connection = provision.connectionFor(projectId, scope);
   if (connection === undefined) throw new Error("no connection: the database is not ready");
   const url = new URL(connection.url);
@@ -92,37 +98,6 @@ const exists = (name: string, kind: "role" | "database") =>
   });
 
 describe("provisioning", () => {
-  test("rotation only writes its verifier after maintenance confirms live guest destruction", async () => {
-    const id = newProject();
-    let verifierWrites = 0;
-    const p = provisioner({ onVerifierWrite: () => { verifierWrites += 1; } });
-    await p.ensureProvisioned(id, "production");
-    verifierWrites = 0;
-    const tenant = new Client({ connectionString: tenantUrl(p, id, "production") });
-    tenant.on("error", () => {});
-    await tenant.connect();
-    await tenant.query("SELECT 1");
-
-    let release!: () => void;
-    let entered!: () => void;
-    const pendingDestroy = new Promise<void>((resolve) => (release = resolve));
-    const inMaintenance = new Promise<void>((resolve) => (entered = resolve));
-    const rotation = (async () => {
-      entered();
-      await pendingDestroy;
-      return p.rotate(id, "production");
-    })();
-    // This is the supervisor's maintenance barrier: a live workload's guest is not confirmed absent yet.
-    await inMaintenance;
-    expect(verifierWrites).toBe(0);
-    await tenant.end();
-    release();
-
-    expect(await rotation).toMatchObject({ ok: true, alreadyReady: false });
-    expect(verifierWrites).toBe(1);
-    await withClient(tenantUrl(p, id, "production"), (client) => client.query("SELECT 1"));
-  });
-
   test("creates the role and database with exactly the specified attributes, and the row is ready", async () => {
     const id = newProject();
     const p = provisioner();
@@ -197,7 +172,6 @@ describe("provisioning", () => {
     const id = newProject();
     const p = provisioner();
     await p.ensureProvisioned(id, "production");
-    await p.ensureProvisioned(id, "preview");
     const url = tenantUrl(p, id, "production");
     await withClient(url, async (c) => {
       expect((await c.query("SELECT current_user AS u, current_database() AS d, inet_client_addr() IS NOT NULL AS tcp")).rows[0]).toMatchObject({ tcp: true });
@@ -214,9 +188,11 @@ describe("provisioning", () => {
       expect((await c.query("SHOW idle_in_transaction_session_timeout")).rows[0].idle_in_transaction_session_timeout).toBe("1min");
       expect((await c.query("SHOW temp_file_limit")).rows[0].temp_file_limit).toBe("64MB");
     });
-    // Another tenant (the preview role of the same project) cannot connect to this database, nor can the production role reach preview's.
-    const previewNames = deriveAppDatabaseNames(id, "preview");
-    const other = await messageOf(withClient(tenantUrl(p, id, "production", previewNames.database), async (c) => c.query("SELECT 1")));
+    // Another project's database is closed to this role.
+    const otherId = newProject();
+    await p.ensureProvisioned(otherId, "production");
+    const otherNames = deriveAppDatabaseNames(otherId, "production");
+    const other = await messageOf(withClient(tenantUrl(p, id, "production", otherNames.database), async (c) => c.query("SELECT 1")));
     expect(other).toMatch(REAL_HBA ? /pg_hba\.conf rejects|no pg_hba\.conf entry/ : /permission denied for database/);
     // The maintenance database is closed to it as well on the platform image (a stock server leaves CONNECT on `postgres` to PUBLIC; the
     // image revokes it, which the platform-image run and the smoke script check).
@@ -268,7 +244,7 @@ describe("provisioning", () => {
     const results = await Promise.all([a.ensureProvisioned(id, "production"), a.ensureProvisioned(id, "production"), b.ensureProvisioned(id, "production"), b.ensureProvisioned(id, "production"), provisioner().ensureProvisioned(id, "production")]);
     expect(results.every((r) => r.ok)).toBe(true);
     expect(results.filter((r) => r.ok && !r.alreadyReady).length).toBeGreaterThanOrEqual(1);
-    expect(store.list(id)).toHaveLength(1);
+    expect(store.get(id, "production")).toBeDefined();
     const names = deriveAppDatabaseNames(id, "production");
     await asSuperuser(async (c) => {
       expect((await c.query("SELECT count(*)::int AS n FROM pg_roles WHERE rolname = $1", [names.role])).rows[0].n).toBe(1);
@@ -277,23 +253,15 @@ describe("provisioning", () => {
     await withClient(tenantUrl(a, id, "production"), (c) => c.query("SELECT 1"));
   });
 
-  test("both scopes are separate databases with separate passwords", async () => {
+  test("another project's role is a stranger to this database", async () => {
     const id = newProject();
     const p = provisioner();
-    const both = await p.ensureBoth(id);
-    expect(both.production.ok && both.preview.ok).toBe(true);
-    const production = p.connectionFor(id, "production");
-    const preview = p.connectionFor(id, "preview");
-    expect(production?.database).not.toBe(preview?.database);
-    expect(production?.password).not.toBe(preview?.password);
-    await withClient(tenantUrl(p, id, "production"), (c) => c.query("CREATE TABLE only_prod (x int)"));
-    await withClient(tenantUrl(p, id, "preview"), async (c) => {
-      expect((await c.query("SELECT to_regclass('only_prod') AS t")).rows[0].t).toBeNull();
-    });
-    // Another project's roles are strangers.
+    await p.ensureProvisioned(id, "production");
     const other = newProject();
     await p.ensureProvisioned(other, "production");
-    expect(await sqlState(withClient(tenantUrl(p, other, "production", production?.database), (c) => c.query("SELECT 1")))).toMatch(/42501|28000|unknown/);
+    const mine = p.connectionFor(id, "production");
+    expect(mine?.password).not.toBe(p.connectionFor(other, "production")?.password);
+    expect(await sqlState(withClient(tenantUrl(p, other, "production", mine?.database), (c) => c.query("SELECT 1")))).toMatch(/42501|28000|unknown/);
   });
 
   test("a project that does not exist gets nothing", async () => {
@@ -304,47 +272,6 @@ describe("provisioning", () => {
 });
 
 describe("quota enforcement", () => {
-  test("quota resume waits for pending guest destruction before the real provisioner writes its verifier", async () => {
-    const id = newProject();
-    let verifierWrites = 0;
-    const p = provisioner({ onVerifierWrite: () => { verifierWrites += 1; } });
-    await p.ensureProvisioned(id, "production");
-    verifierWrites = 0;
-    const names = deriveAppDatabaseNames(id, "production");
-    store.setQuota(id, "production", 1024 * 1024);
-    const watcher = new AppDatabaseQuotaWatcher({
-      store,
-      pool: p.adminPool,
-      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
-      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
-    });
-    quotaWatchers.push(watcher);
-    await watcher.checkOnce();
-    expect(store.get(id, "production")?.state).toBe("suspended");
-    const measured = store.get(id, "production")?.sizeBytes;
-    if (measured === null || measured === undefined) throw new Error("quota size was not measured");
-
-    let release!: () => void;
-    let entered!: () => void;
-    const pendingDestroy = new Promise<void>((resolve) => (release = resolve));
-    const inMaintenance = new Promise<void>((resolve) => (entered = resolve));
-    watcher.setCredentialMaintenance(async (_projectId, _scope, operation) => {
-      entered();
-      await pendingDestroy;
-      return operation();
-    });
-    const resume = watcher.setQuota(id, "production", measured + 1024 * 1024);
-    await inMaintenance;
-    expect(verifierWrites).toBe(0);
-    expect(store.get(id, "production")?.state).toBe("suspended");
-    release();
-
-    expect(await resume).toMatchObject({ state: "ready", quotaSuspended: false });
-    expect(verifierWrites).toBe(1);
-    await withClient(tenantUrl(p, id, "production"), (client) => client.query("SELECT 1"));
-    expect(await asSuperuser(async (client) => (await client.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin)).toBe(true);
-  });
-
   test("a marker collision is reported before quota suspension mutates its role", async () => {
     const id = newProject();
     const p = provisioner();
@@ -372,11 +299,7 @@ describe("quota enforcement", () => {
     const p = provisioner({ loginProbe: async () => { entered(); await held; return true; } });
     const provisioning = p.ensureProvisioned(id, "production");
     await inProbe;
-    const watcher = new AppDatabaseQuotaWatcher({
-      store,
-      pool: p.adminPool,
-      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
-    });
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool, withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work) });
     quotaWatchers.push(watcher);
     const checking = watcher.checkOnce();
 
@@ -386,32 +309,24 @@ describe("quota enforcement", () => {
     expect(store.get(id, "production")?.sizeCheckedAt).not.toBeNull();
   });
 
-  test("measures and enforces a second database after the first owner revokes CONNECT", async () => {
+  test("measures and enforces a database after its owner revokes CONNECT from itself", async () => {
     if (!REAL_HBA) return;
     const id = newProject();
     const p = provisioner();
-    await p.ensureBoth(id);
+    await p.ensureProvisioned(id, "production");
     const names = deriveAppDatabaseNames(id, "production");
-    await asSuperuser((c) => c.query(`REVOKE CONNECT ON DATABASE ${quoteAppIdentifier(names.database)} FROM mf_admin`));
-    const preview = store.get(id, "preview");
-    if (preview === undefined) throw new Error("preview row missing");
-    store.setQuota(id, "preview", 1024 * 1024);
-    const watcher = new AppDatabaseQuotaWatcher({
-      store,
-      pool: p.adminPool,
-      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
-      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
-    });
+    await asSuperuser((c) => c.query(`REVOKE CONNECT ON DATABASE ${quoteAppIdentifier(names.database)} FROM ${quoteAppIdentifier(names.role)}`));
+    store.setQuota(id, "production", 1024 * 1024);
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool });
     quotaWatchers.push(watcher);
 
     await watcher.checkOnce();
 
     expect(store.get(id, "production")?.sizeCheckedAt).not.toBeNull();
-    expect(store.get(id, "preview")?.sizeCheckedAt).not.toBeNull();
-    expect(store.get(id, "preview")?.state).toBe("suspended");
+    expect(store.get(id, "production")?.state).toBe("suspended");
   });
 
-  test("a failed over-quota row keeps its suspension through reconcile and rotation until the quota is raised", async () => {
+  test("a failed over-quota row keeps its suspension through reconcile and a go-live reset until the quota is raised", async () => {
     const id = newProject();
     const p = provisioner();
     await p.ensureProvisioned(id, "production");
@@ -419,18 +334,13 @@ describe("quota enforcement", () => {
     store.setQuota(id, "production", 1024 * 1024);
     storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning', failure_reason = NULL WHERE project_id = '${id}'`);
     expect(store.markFailed(id, "production", "login_probe_failed")).toBe(true);
-    const watcher = new AppDatabaseQuotaWatcher({
-      store,
-      pool: p.adminPool,
-      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
-      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
-    });
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool, withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work) });
     quotaWatchers.push(watcher);
 
     await watcher.checkOnce();
     expect(store.get(id, "production")).toMatchObject({ state: "suspended", quotaSuspended: true });
     expect(await provisioner().reconcile()).toMatchObject({ attempted: 0, failed: [] });
-    expect(await provisioner().rotate(id, "production")).toEqual({ ok: false, error: { code: "suspended" } });
+    expect(await provisioner().reset(id)).toEqual({ ok: false, error: { code: "suspended" } });
     expect(await asSuperuser(async (c) => (await c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin)).toBe(false);
 
     const measured = store.get(id, "production")?.sizeBytes;
@@ -440,47 +350,13 @@ describe("quota enforcement", () => {
     expect(await asSuperuser(async (c) => (await c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])).rows[0]?.rolcanlogin)).toBe(true);
   });
 
-  test("raising quota after an interrupted rotation converges the stored verifier before reopening login", async () => {
-    const id = newProject();
-    const p = provisioner();
-    await p.ensureProvisioned(id, "production");
-    const names = deriveAppDatabaseNames(id, "production");
-    const newPassword = randomBytes(32).toString("base64url");
-    store.beginRotation(id, "production", {
-      passwordEnc: crypto.seal(newPassword, { projectId: id, scope: "production" }),
-      keyVersion: crypto.keyVersion,
-    });
-    store.setQuota(id, "production", 1024 * 1024);
-    const watcher = new AppDatabaseQuotaWatcher({
-      store,
-      pool: p.adminPool,
-      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
-      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
-    });
-    quotaWatchers.push(watcher);
-    await watcher.checkOnce();
-    expect(store.get(id, "production")).toMatchObject({ state: "suspended", suspendedState: "provisioning" });
-    await watcher.setQuota(id, "production", 1024 * 1024 * 10);
-    expect(store.get(id, "production")).toMatchObject({ state: "ready", quotaSuspended: false });
-    expect(await asSuperuser((c) => c.query("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", [names.role])))
-      .toMatchObject({ rows: [{ rolcanlogin: true }] });
-    const connection = p.connectionFor(id, "production");
-    expect(connection?.password).toBe(newPassword);
-    await expect(withClient(connection!.url, (c) => c.query("SELECT 1"))).resolves.toBeDefined();
-  });
-
-  test("suspends an over-quota role and resumes it after an admin raises the quota", async () => {
+  test("suspends an over-quota role; only an operator raising the quota resumes it (the watcher never does)", async () => {
     const id = newProject();
     const p = provisioner();
     expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true });
     const names = deriveAppDatabaseNames(id, "production");
     store.setQuota(id, "production", 1024 * 1024);
-    const watcher = new AppDatabaseQuotaWatcher({
-      store,
-      pool: p.adminPool,
-      withScopeLock: (projectId, scope, work) => p.withScopeLock(projectId, scope, work),
-      onResumeProvisioning: async (projectId, scope) => (await p.ensureProvisioned(projectId, scope)).ok,
-    });
+    const watcher = new AppDatabaseQuotaWatcher({ store, pool: p.adminPool });
     quotaWatchers.push(watcher);
 
     await watcher.checkOnce();
@@ -491,6 +367,9 @@ describe("quota enforcement", () => {
 
     const measuredSize = store.get(id, "production")?.sizeBytes;
     expect(measuredSize).toBeGreaterThan(1024 * 1024);
+    // Another pass over a database that still measures over quota changes nothing, and a suspended one is never reopened on its own.
+    await watcher.checkOnce();
+    expect(store.get(id, "production")?.state).toBe("suspended");
     await watcher.setQuota(id, "production", (measuredSize as number) + 1024 * 1024);
     expect(store.get(id, "production")?.state).toBe("ready");
     expect(
@@ -498,59 +377,6 @@ describe("quota enforcement", () => {
     ).toBe(true);
     expect(await withClient(tenantUrl(p, id, "production"), (c) => c.query("SELECT 1"))).toBeDefined();
   });
-
-  test("failed quota probe remains suspended across a lost restoration connection and is re-closed by the watcher", async () => {
-    const id = newProject();
-    const p = provisioner();
-    await p.ensureProvisioned(id, "production");
-    const names = deriveAppDatabaseNames(id, "production");
-    store.setQuota(id, "production", 1024 * 1024);
-    let failedRestorationConnections = 0;
-    let watcher!: AppDatabaseQuotaWatcher;
-    watcher = new AppDatabaseQuotaWatcher({
-      store,
-      pool: p.adminPool,
-      withScopeLock: (projectId, scope, work) => {
-        if (failedRestorationConnections > 0) {
-          failedRestorationConnections -= 1;
-          throw new Error("restoration connection unavailable");
-        }
-        return p.withScopeLock(projectId, scope, work);
-      },
-      onResumeProvisioning: async () => {
-        // Model the dangerous partial resume: PostgreSQL accepted LOGIN, but the tenant probe failed.
-        await asAdmin((client) => client.query(`ALTER ROLE ${quoteAppIdentifier(names.role)} LOGIN`));
-        failedRestorationConnections = 2;
-        return false;
-      },
-    });
-    quotaWatchers.push(watcher);
-    await watcher.checkOnce();
-    expect(store.get(id, "production")).toMatchObject({
-      state: "suspended",
-      quotaSuspended: true,
-      suspendedState: "ready",
-    });
-    const measured = store.get(id, "production")?.sizeBytes;
-    if (measured === null || measured === undefined) throw new Error("quota size was not measured");
-
-    await watcher.setQuota(id, "production", measured + 1024 * 1024).catch(() => undefined);
-
-    expect(store.get(id, "production")).toMatchObject({
-      state: "suspended",
-      quotaSuspended: true,
-      suspendedState: "provisioning",
-    });
-    expect(
-      await asSuperuser((client) => client.query("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = $1", [names.role])),
-    ).toMatchObject({ rows: [{ rolcanlogin: true }] });
-    await watcher.checkOnce();
-    expect(store.get(id, "production")).toMatchObject({ state: "suspended", quotaSuspended: true });
-    expect(
-      await asSuperuser((client) => client.query("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = $1", [names.role])),
-    ).toMatchObject({ rows: [{ rolcanlogin: false }] });
-  });
-
 });
 
 describe("refusing dirty pre-existing state (nothing is ever dropped)", () => {
@@ -576,41 +402,6 @@ describe("refusing dirty pre-existing state (nothing is ever dropped)", () => {
     expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true });
     storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning' WHERE project_id = '${id}'`);
     capacityOk = false;
-    expect(await p.reconcile()).toMatchObject({ attempted: 1, ready: [{ projectId: id, scope: "production" }], failed: [] });
-  });
-
-  test("recovery completes a marked role when interruption happened before database creation", async () => {
-    let capacityOk = false;
-    const id = newProject();
-    const names = deriveAppDatabaseNames(id, "production");
-    const p = provisioner({ capacityReady: () => capacityOk });
-    expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: false, error: { code: "capacity_unavailable" } });
-    await asAdmin(async (c) => {
-      await c.query(`CREATE ROLE ${quoteAppIdentifier(names.role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT`);
-      await c.query(`COMMENT ON ROLE ${quoteAppIdentifier(names.role)} IS '${appDatabaseMarker(id, "production", names.role)}'`);
-    });
-    expect(await exists(names.database, "database")).toBe(false);
-
-    capacityOk = true;
-    const report = await p.reconcile();
-    expect({ report, row: store.get(id, "production") }).toMatchObject({
-      report: { attempted: 1, ready: [{ projectId: id, scope: "production" }], failed: [] },
-      row: { state: "ready" },
-    });
-    expect(await exists(names.database, "database")).toBe(true);
-  });
-
-  test("rechecks the disk floor before allocating a missing database but does not block repairs without allocation", async () => {
-    let diskOk = false;
-    const id = newProject();
-    const names = deriveAppDatabaseNames(id, "production");
-    const p = provisioner({ databaseAllocationReady: () => diskOk });
-    expect(await p.ensureProvisioned(id, "production")).toEqual({ ok: false, error: { code: "disk_capacity_unavailable" } });
-    expect(await exists(names.database, "database")).toBe(false);
-    diskOk = true;
-    expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true });
-    storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning' WHERE project_id = '${id}'`);
-    diskOk = false;
     expect(await p.reconcile()).toMatchObject({ attempted: 1, ready: [{ projectId: id, scope: "production" }], failed: [] });
   });
 
@@ -730,119 +521,168 @@ describe("refusing dirty pre-existing state (nothing is ever dropped)", () => {
   });
 });
 
-describe("rotation", () => {
-  test("rotation terminates existing authenticated backends before restoring login", async () => {
+describe("emptying the database for the project's first release (reset)", () => {
+  test("drops every object and its data, keeps the role, password, owner, ACL and settings, and the role still connects only to its own database", async () => {
+    const id = newProject();
+    const other = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    await p.ensureProvisioned(other, "production");
+    const names = deriveAppDatabaseNames(id, "production");
+    const before = store.get(id, "production");
+    await withClient(tenantUrl(p, id, "production"), (c) => c.query("CREATE SCHEMA app; CREATE TABLE app.t (x int); INSERT INTO app.t VALUES (1); CREATE TABLE public.u (x int); INSERT INTO public.u VALUES (2)"));
+    await withClient(tenantUrl(p, other, "production"), (c) => c.query("CREATE TABLE keep (x int); INSERT INTO keep VALUES (7)"));
+    const oid = await asSuperuser(async (c) => (await c.query("SELECT oid FROM pg_database WHERE datname = $1", [names.database])).rows[0].oid);
+
+    expect(await p.reset(id)).toMatchObject({ ok: true });
+
+    // Same name, a different database underneath, and nothing of the tenant's in it.
+    expect(await asSuperuser(async (c) => (await c.query("SELECT oid FROM pg_database WHERE datname = $1", [names.database])).rows[0].oid)).not.toBe(oid);
+    await withClient(tenantUrl(p, id, "production"), async (c) => {
+      expect((await c.query("SELECT to_regclass('public.u') AS u, to_regclass('app.t') AS t")).rows[0]).toEqual({ u: null, t: null });
+      expect((await c.query("SELECT count(*)::int AS n FROM pg_namespace WHERE nspname = 'app'")).rows[0].n).toBe(0);
+      expect((await c.query("SELECT current_user AS u, current_database() AS d")).rows[0]).toEqual({ u: names.role, d: names.database });
+      // The app creates its own schema on the empty database.
+      await c.query("CREATE TABLE fresh (x int)");
+      expect(await sqlState(c.query("CREATE ROLE evil"))).toBe("42501");
+      expect((await c.query("SHOW statement_timeout")).rows[0].statement_timeout).toBe("30s");
+    });
+    // Same credential, same row, ready again.
+    expect(store.get(id, "production")).toMatchObject({ state: "ready", passwordEnc: before?.passwordEnc, secretVersion: before?.secretVersion, dbName: names.database });
+    // Isolation is unchanged: another project's data is untouched, and neither role reaches the other's database.
+    await withClient(tenantUrl(p, other, "production"), async (c) => expect((await c.query("SELECT x FROM keep")).rows).toEqual([{ x: 7 }]));
+    const otherNames = deriveAppDatabaseNames(other, "production");
+    expect(await messageOf(withClient(tenantUrl(p, id, "production", otherNames.database), (c) => c.query("SELECT 1")))).toMatch(
+      REAL_HBA ? /pg_hba\.conf rejects|no pg_hba\.conf entry/ : /permission denied for database/,
+    );
+    await asSuperuser(async (c) => {
+      expect((await c.query("SELECT has_database_privilege('public', $1, 'CONNECT') AS c", [names.database])).rows[0].c).toBe(false);
+      const grantees = (await c.query(`SELECT pg_get_userbyid(a.grantee) AS g FROM pg_database d, aclexplode(d.datacl) a WHERE d.datname = $1`, [names.database])).rows;
+      expect([...new Set(grantees.map((r) => r.g))].sort()).toEqual([names.role, "mf_admin"].sort());
+      const settings = (await c.query(`SELECT s.setconfig FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole LEFT JOIN pg_database d ON d.oid = s.setdatabase WHERE r.rolname = $1`, [names.role])).rows;
+      expect(settings).toHaveLength(1);
+      expect([...settings[0].setconfig].sort()).toEqual(["idle_in_transaction_session_timeout=60s", "statement_timeout=30s", "temp_file_limit=64MB"]);
+      // The admin holds no standing SET or INHERIT on the role afterwards.
+      const memberships = (await c.query(`SELECT m.set_option, m.inherit_option FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid WHERE g.rolname = $1`, [names.role])).rows;
+      expect(memberships.every((m) => m.set_option === false && m.inherit_option === false)).toBe(true);
+    });
+  });
+
+  test("terminates sessions still connected to the database", async () => {
     const id = newProject();
     const p = provisioner();
     await p.ensureProvisioned(id, "production");
-    const oldSession = new Client({ connectionString: tenantUrl(p, id, "production") });
-    oldSession.on("error", () => {});
-    await oldSession.connect();
+    const session = new Client({ connectionString: tenantUrl(p, id, "production") });
+    session.on("error", () => {});
+    await session.connect();
+    await session.query("CREATE TABLE t (x int)");
 
-    expect(await p.rotate(id, "production")).toMatchObject({ ok: true });
-    await expect(oldSession.query("SELECT 1")).rejects.toBeDefined();
-    await oldSession.end().catch(() => {});
+    expect(await p.reset(id)).toMatchObject({ ok: true });
+
+    await expect(session.query("SELECT 1")).rejects.toBeDefined();
+    await session.end().catch(() => {});
   });
 
-  test("reconciliation after a committed rotation intent terminates old sessions before marking ready", async () => {
+  test("a crash after the drop is finished by repeating the reset, and reconcile never wipes", async () => {
     const id = newProject();
     const p = provisioner();
     await p.ensureProvisioned(id, "production");
     const names = deriveAppDatabaseNames(id, "production");
-    const oldUrl = tenantUrl(p, id, "production");
-    const held = new Client({ connectionString: oldUrl });
-    held.on("error", () => {});
-    await held.connect();
-    await held.query("SELECT 1");
-    const newPassword = randomBytes(32).toString("base64url");
-    expect(store.beginRotation(id, "production", {
-      passwordEnc: crypto.seal(newPassword, { projectId: id, scope: "production" }),
-      keyVersion: crypto.keyVersion,
-    })).toBeDefined();
+    await withClient(tenantUrl(p, id, "production"), (c) => c.query("CREATE TABLE gone (x int)"));
+    // The crash: the row was marked `provisioning`, and the database was dropped, before anything else happened.
+    store.markResetting(id, "production");
+    await asSuperuser((c) => c.query(`DROP DATABASE ${quoteAppIdentifier(names.database)} WITH (FORCE)`));
+    expect(await exists(names.database, "database")).toBe(false);
 
-    expect(await p.reconcile()).toMatchObject({ attempted: 1, ready: [{ projectId: id, scope: "production" }] });
-    const sessions = await asSuperuser((c) =>
-      c.query("SELECT 1 FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()", [names.role]),
-    );
-    expect(sessions.rowCount).toBe(0);
+    // The restart converges the missing database (the same path a new one takes); it has nothing to wipe.
+    expect(await provisioner().reconcile()).toMatchObject({ attempted: 1, failed: [] });
+    expect(store.get(id, "production")?.state).toBe("ready");
+    await withClient(tenantUrl(p, id, "production"), async (c) => {
+      await c.query("CREATE TABLE after_restart (x int); INSERT INTO after_restart VALUES (1)");
+    });
+    // reconcile is not a wipe: a ready database's data survives another one.
+    storage.sqlite.exec(`UPDATE project_app_databases SET state = 'provisioning' WHERE project_id = '${id}'`);
+    expect(await provisioner().reconcile()).toMatchObject({ failed: [] });
+    await withClient(tenantUrl(p, id, "production"), async (c) => expect((await c.query("SELECT count(*)::int AS n FROM after_restart")).rows[0].n).toBe(1));
+
+    // A repeated reset (the retried publish) is idempotent and ends empty.
+    expect(await p.reset(id)).toMatchObject({ ok: true });
+    expect(await p.reset(id)).toMatchObject({ ok: true });
+    await withClient(tenantUrl(p, id, "production"), async (c) => expect((await c.query("SELECT to_regclass('after_restart') AS t")).rows[0].t).toBeNull());
+  });
+
+  test("a database that does not exist is project_not_found, a suspended one is refused untouched, a stranger's is refused", async () => {
+    const id = newProject();
+    const p = provisioner();
+    expect(await p.reset(id)).toEqual({ ok: false, error: { code: "project_not_found" } });
+    await p.ensureProvisioned(id, "production");
+    await withClient(tenantUrl(p, id, "production"), (c) => c.query("CREATE TABLE keep (x int)"));
+    store.suspend(id, "production");
+    expect(await p.reset(id)).toEqual({ ok: false, error: { code: "suspended" } });
+    store.resume(id, "production");
+    const names = deriveAppDatabaseNames(id, "production");
+    await asSuperuser((c) => c.query(`COMMENT ON ROLE ${quoteAppIdentifier(names.role)} IS 'not-manyforge'`));
+    expect(await p.reset(id)).toEqual({ ok: false, error: { code: "provisioning_failed", reason: "preexisting_state_unsafe" } });
+    expect(await exists(names.database, "database")).toBe(true);
+  });
+});
+
+describe("dropping the project's database (drop)", () => {
+  test("removes the database, the role and the row, and nothing else", async () => {
+    const id = newProject();
+    const other = newProject();
+    const p = provisioner();
+    await p.ensureProvisioned(id, "production");
+    await p.ensureProvisioned(other, "production");
+    const names = deriveAppDatabaseNames(id, "production");
+    const otherNames = deriveAppDatabaseNames(other, "production");
     const connection = p.connectionFor(id, "production");
-    expect(connection?.password).toBe(newPassword);
-    await expect(withClient(connection!.url, (c) => c.query("SELECT 1"))).resolves.toBeDefined();
-    await held.end().catch(() => {});
+    const session = new Client({ connectionString: tenantUrl(p, id, "production") });
+    session.on("error", () => {});
+    await session.connect();
+
+    expect(await p.drop(id)).toMatchObject({ ok: true });
+
+    expect(await exists(names.database, "database")).toBe(false);
+    expect(await exists(names.role, "role")).toBe(false);
+    expect(store.get(id, "production")).toBeUndefined();
+    await expect(session.query("SELECT 1")).rejects.toBeDefined();
+    await session.end().catch(() => {});
+    expect(await messageOf(withClient(connection?.url as string, (c) => c.query("SELECT 1")))).not.toBe("");
+    expect(await exists(otherNames.database, "database")).toBe(true);
+    expect(await exists(otherNames.role, "role")).toBe(true);
+    await withClient(tenantUrl(p, other, "production"), (c) => c.query("SELECT 1"));
+    // Nothing left: a repeat is project_not_found, and a new enable starts clean with a new password.
+    expect(await p.drop(id)).toEqual({ ok: false, error: { code: "project_not_found" } });
+    expect(await p.ensureProvisioned(id, "production")).toMatchObject({ ok: true, alreadyReady: false });
+    expect(p.connectionFor(id, "production")?.password).not.toBe(connection?.password);
   });
 
-  test("rotation frees five occupied role slots before probing the new password", async () => {
+  test("a failed drop leaves the row suspended and a repeat finishes it; a database or role that is not ours is refused", async () => {
     const id = newProject();
     const p = provisioner();
     await p.ensureProvisioned(id, "production");
-    const sessions = await Promise.all(Array.from({ length: 5 }, async () => {
-      const client = new Client({ connectionString: tenantUrl(p, id, "production") });
-      client.on("error", () => {});
-      await client.connect();
-      return client;
-    }));
-
-    expect(await p.rotate(id, "production")).toMatchObject({ ok: true });
-    for (const session of sessions) await session.end().catch(() => {});
-    expect(await withClient(tenantUrl(p, id, "production"), (c) => c.query("SELECT 1"))).toBeDefined();
+    const names = deriveAppDatabaseNames(id, "production");
+    await asSuperuser((c) => c.query(`COMMENT ON ROLE ${quoteAppIdentifier(names.role)} IS 'not-manyforge'`));
+    expect(await p.drop(id)).toEqual({ ok: false, error: { code: "provisioning_failed", reason: "preexisting_state_unsafe" } });
+    expect(await exists(names.database, "database")).toBe(true);
+    expect(await exists(names.role, "role")).toBe(true);
+    expect(store.get(id, "production")?.state).toBe("suspended");
+    await asSuperuser((c) => c.query(`COMMENT ON ROLE ${quoteAppIdentifier(names.role)} IS '${appDatabaseMarker(id, "production", names.role)}'`));
+    expect(await p.drop(id)).toMatchObject({ ok: true });
+    expect(await exists(names.database, "database")).toBe(false);
+    expect(await exists(names.role, "role")).toBe(false);
   });
 
-  test("a new password works and the old one does not; the version moves; instances can tell", async () => {
+  test("finishes after a crash that dropped the database but not the role", async () => {
     const id = newProject();
     const p = provisioner();
     await p.ensureProvisioned(id, "production");
-    const before = p.connectionFor(id, "production");
-    if (before === undefined) throw new Error("not ready");
-    expect(store.get(id, "production")?.secretVersion).toBe(1);
-    const result = await p.rotate(id, "production");
-    expect(result).toMatchObject({ ok: true, alreadyReady: false });
-    const after = p.connectionFor(id, "production");
-    expect(after?.secretVersion).toBe(2);
-    expect(after?.password).not.toBe(before.password);
-    await withClient(after?.url as string, (c) => c.query("SELECT 1"));
-    expect(await messageOf(withClient(before.url, (c) => c.query("SELECT 1")))).toMatch(/password authentication failed/);
-    expect(store.get(id, "production")).toMatchObject({ state: "ready", secretVersion: 2 });
-  });
-
-  test("rotation does not join an incompatible provisioning operation", async () => {
-    const id = newProject();
-    let enter!: () => void;
-    let release!: () => void;
-    const entered = new Promise<void>((resolve) => (enter = resolve));
-    const held = new Promise<void>((resolve) => (release = resolve));
-    const p = provisioner({ loginProbe: async () => { enter(); await held; return true; } });
-    const provisioning = p.ensureProvisioned(id, "production");
-    await entered;
-
-    expect(await p.rotate(id, "production")).toEqual({ ok: false, error: { code: "busy" } });
-    release();
-    expect((await provisioning).ok).toBe(true);
-  });
-
-  test("a rotation that fails to verify leaves the intent stored; the next run applies exactly that password", async () => {
-    const id = newProject();
-    let allow = true;
-    const p = provisioner({ loginProbe: async () => allow });
-    await p.ensureProvisioned(id, "production");
-    allow = false;
-    expect(await p.rotate(id, "production")).toEqual({ ok: false, error: { code: "provisioning_failed", reason: "login_probe_failed" } });
-    const stored = store.get(id, "production");
-    expect(stored).toMatchObject({ state: "failed", secretVersion: 2 });
-    allow = true;
-    await p.reconcile();
-    const connection = p.connectionFor(id, "production");
-    expect(connection?.secretVersion).toBe(2);
-    await withClient(connection?.url as string, (c) => c.query("SELECT 1"));
-  });
-
-  test("rotating a database that was never provisioned is project_not_found; the two scopes rotate independently", async () => {
-    const id = newProject();
-    const p = provisioner();
-    expect(await p.rotate(id, "production")).toEqual({ ok: false, error: { code: "project_not_found" } });
-    await p.ensureBoth(id);
-    await p.rotate(id, "preview");
-    expect(store.get(id, "production")?.secretVersion).toBe(1);
-    expect(store.get(id, "preview")?.secretVersion).toBe(2);
+    const names = deriveAppDatabaseNames(id, "production");
+    await asSuperuser((c) => c.query(`DROP DATABASE ${quoteAppIdentifier(names.database)} WITH (FORCE)`));
+    expect(await p.drop(id)).toMatchObject({ ok: true });
+    expect(await exists(names.role, "role")).toBe(false);
+    expect(store.get(id, "production")).toBeUndefined();
   });
 });
 
@@ -854,10 +694,9 @@ describe("the password appears nowhere it should not (canary)", () => {
     const result = await p.ensureProvisioned(id, "production");
     const connection = p.connectionFor(id, "production");
     if (connection === undefined) throw new Error("not ready");
-    const rotation = await p.rotate(id, "production");
-    const second = p.connectionFor(id, "production");
-    const secrets = [connection.password, second?.password as string];
-    const visible = JSON.stringify([result, rotation, failures, store.list(id)]);
+    const reset = await p.reset(id);
+    const secrets = [connection.password];
+    const visible = JSON.stringify([result, reset, failures, store.get(id, "production")]);
     for (const secret of secrets) {
       expect(visible).not.toContain(secret);
       expect(visible).not.toContain(encodeURIComponent(secret));

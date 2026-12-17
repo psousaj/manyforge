@@ -295,8 +295,6 @@ export class RuntimeInstanceStore extends ClockedStore {
         ORDER BY i.created_at DESC, i.id DESC`,
     ).map(instanceOf);
   }
-
-
 }
 
 /** Production rollouts (migration 0013). */

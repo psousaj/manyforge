@@ -214,7 +214,7 @@ describe("RuntimeInstanceStore", () => {
     storage.close();
   });
 
-  test("lostPreviews excludes failed replacements; durable preview intents own recovery", () => {
+  test("lostPreviews excludes a preview whose replacement failed", () => {
     const { storage, instances, previews } = open();
     const preview = previews.create({ projectId: P1, digest: D1, ttlMs: 60_000, slug: "failed-replacement" });
     if (!preview.ok) throw new Error("preview not created");

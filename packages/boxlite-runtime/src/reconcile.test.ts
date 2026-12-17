@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { reconcileState, removeEmptyBoxCgroups } from "./reconcile";
-import { SANDBOX_ID, SandboxStateStore } from "./state";
+import { removeEmptyBoxCgroups } from "./reconcile";
+import { SANDBOX_ID } from "./state";
 import { harness, spec, type Harness } from "./testing/harness";
 
 const harnesses: Harness[] = [];
@@ -92,45 +92,6 @@ describe("startup reconciliation", () => {
     await expect(second.inspect(dying.id)).rejects.toMatchObject({ code: "not_found" });
   });
 
-  test("startup keeps a destroying record when its SDK box is removed but an observed process survives", async () => {
-    const h = make();
-    const first = await h.open();
-    const created = await first.create(spec());
-    await first.close();
-    const recordPath = join(h.stateDir, "sandboxes", `${created.id}.json`);
-    const record = JSON.parse(readFileSync(recordPath, "utf8"));
-    record.lifecycle = "destroying";
-    record.observedProcesses = [{ pid: 4_000_011, startTicks: 23 }];
-    writeFileSync(recordPath, JSON.stringify(record));
-    const procRoot = join(h.root, "proc");
-    const pidDir = join(procRoot, "4000011");
-    mkdirSync(pidDir, { recursive: true });
-    const fields = Array.from({ length: 20 }, () => "0");
-    fields[0] = "S";
-    fields[1] = "1";
-    fields[19] = "23";
-    writeFileSync(join(pidDir, "stat"), `4000011 (unrelated-worker) ${fields.join(" ")}\n`);
-
-    const report = await reconcileState({
-      runtime: h.fake.runtime() as never,
-      store: new SandboxStateStore(h.stateDir),
-      cgroupDirs: [],
-      socketDirs: [],
-      isOwnerLive: undefined,
-      procRoot,
-      audit: () => {},
-    });
-
-    expect(report.report.failures).toContain(created.id);
-    expect(report.report.cleanupObligations.processes).toEqual([{ pid: 4_000_011, startTicks: 23 }]);
-    expect(report.report.cleanupObligations.attributedOwners).toEqual([
-      { projectId: "proj_1", deploymentId: "dep_1", purpose: "runtime" },
-    ]);
-    expect(report.records.get(created.id)?.observedProcesses).toEqual([{ pid: 4_000_011, startTicks: 23 }]);
-    expect(recordFiles(h)).toEqual([`${created.id}.json`]);
-    expect(h.fake.boxes.size).toBe(0);
-  });
-
   test("destroys sandboxes whose owner the control plane no longer wants", async () => {
     const h = make();
     const first = await h.open();
@@ -149,16 +110,14 @@ describe("startup reconciliation", () => {
     expect(seen.sort()).toEqual(["dep_1/runtime", "dep_gone/runtime"]);
   });
 
-  test("a corrupt record is retained as global uncertainty while its SDK box is removed", async () => {
+  test("a corrupt record is removed and its box is not trusted", async () => {
     const h = make();
     const first = await h.open();
     const owned = await first.create(spec());
     await first.close();
     writeFileSync(join(h.stateDir, "sandboxes", `${owned.id}.json`), "{broken");
     const second = await h.open();
-    expect(second.reconciliation.removedCorruptRecords).toEqual([]);
-    expect(existsSync(join(h.stateDir, "sandboxes", `${owned.id}.json`))).toBe(true);
-    expect(second.reconciliation.cleanupObligations.unknown).toBe(true);
+    expect(second.reconciliation.removedCorruptRecords).toEqual([owned.id]);
     expect(second.reconciliation.removedUnownedBoxes.length).toBe(1);
     expect(h.fake.boxes.size).toBe(0);
   });

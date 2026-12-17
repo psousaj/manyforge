@@ -5,7 +5,6 @@ export {
   type ArtifactFiles,
   type AddDomain,
   type AppDatabaseScopeInfo,
-  type AppDatabaseScopeName,
   type AppDatabaseState,
   type AppDatabaseView,
   type ArtifactManifestInput,

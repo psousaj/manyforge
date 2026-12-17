@@ -33,8 +33,7 @@ describe("an instance", () => {
 
     const outcome = await h.supervisor.previewCreated({ previewId, projectId, digest, expiresAt });
     expect(outcome).toMatchObject({ ok: true, state: "starting" });
-    await settle(h);
-    const instanceId = h.instances.list(projectId, { kind: "preview", limit: 10 })[0]!.id;
+    const instanceId = (outcome as { instanceId: string }).instanceId;
     expect(h.instances.get(instanceId)?.expiresAt).toBe(expiresAt);
 
     // The VM expires after only the 4 seconds that remained when env loading completed.
@@ -85,9 +84,8 @@ describe("an instance", () => {
     expect(expiresAt - originalDeadline).toBe(6 * 24 * 60 * 60 * 1000);
 
     h.instances.markUnfinishedLost();
-    await h.supervisor.close();
-    await h.clock.advance(23 * 60 * 60 * 1000);
     h.restart();
+    await h.clock.advance(23 * 60 * 60 * 1000);
     const report = await h.clock.until(h.supervisor.reconcile());
 
     expect(report.previewsRecreated).toHaveLength(1);
@@ -106,22 +104,18 @@ describe("an instance", () => {
     const originalDeadline = h.instances.get(firstId)!.expiresAt;
 
     h.instances.markUnfinishedLost();
-    await h.supervisor.close();
-    await h.clock.advance(25 * 60 * 60 * 1000);
     h.restart();
+    await h.clock.advance(25 * 60 * 60 * 1000);
     const report = await h.clock.until(h.supervisor.reconcile());
     expect(report.previewsPaused).toContain((await import("@manyforge/storage")).hashPreviewId(previewId));
     expect(h.instances.forPreview((await import("@manyforge/storage")).hashPreviewId(previewId))
       .filter((instance) => instance.id !== firstId)).toHaveLength(0);
 
-    const restartAt = h.clock.now();
     const explicit = await h.supervisor.restartPreview(previewId);
     expect(explicit).toMatchObject({ ok: true, state: "starting" });
-    await settle(h);
-    const restarted = h.instances.forPreview((await import("@manyforge/storage")).hashPreviewId(previewId))
-      .find((instance) => instance.status === "ready");
-    expect(restarted?.expiresAt).toBe(Math.min(expiresAt, restartAt + PREVIEW_MAX_LIFETIME_MS));
-    expect(restarted?.expiresAt).toBeGreaterThan(originalDeadline);
+    const newId = (explicit as { instanceId: string }).instanceId;
+    expect(h.instances.get(newId)?.expiresAt).toBe(Math.min(expiresAt, h.clock.now() + PREVIEW_MAX_LIFETIME_MS));
+    expect(h.instances.get(newId)?.expiresAt).toBeGreaterThan(originalDeadline);
   });
 
   test("a runtime created after preview deletion is destroyed once without start or delivery", async () => {
@@ -266,7 +260,6 @@ describe("an instance", () => {
     const digest = await h.staticArtifact(project, "s");
     const { outcome, previewId } = await startPreview(h, project, digest);
     expect(outcome).toEqual({ ok: true, state: "static", instanceId: undefined });
-    expect(h.previewIntents.previewIntents(project)).toHaveLength(0);
     expect(h.world.created).toHaveLength(0);
     expect(h.supervisor.routeFor({ kind: "preview", previewId })).toEqual({ ok: false, reason: "not_dynamic" });
   });
@@ -279,8 +272,7 @@ describe("an instance", () => {
     const needs = await h.dynamicArtifact(project, "needs", { env: { required: ["API_KEY", "DB_URL"] } });
     h.env.update(project, { scopes: ["preview"], set: { DB_URL: "x" }, unset: [] });
     const { outcome } = await startPreview(h, project, needs);
-    expect(outcome).toMatchObject({ ok: false, reason: "env_incomplete", missing: ["API_KEY"] });
-    expect(h.previewIntents.previewIntents(project)).toHaveLength(0);
+    expect(outcome).toEqual({ ok: false, reason: "env_incomplete", missing: ["API_KEY"] });
     expect(h.world.created).toHaveLength(0);
   });
 
@@ -302,8 +294,10 @@ describe("the health gate", () => {
     const digest = await h.dynamicArtifact(project, "v1", { health: { path: "/up" } });
     // 500, 200, 500, 200, 200: only the last two are consecutive
     h.world.healthScript = [500, 200, 500, 200, 200];
-    const { previewId, outcome } = await startPreview(h, project, digest);
-    const instanceId = (outcome as { instanceId: string }).instanceId;
+    const { previewId } = h.approve(project, digest);
+    const started = await h.supervisor.previewCreated({ previewId, projectId: project, digest, expiresAt: h.clock.now() + 3_600_000 });
+    const instanceId = (started as { instanceId: string }).instanceId;
+    await settle(h);
     expect(h.world.probes).toHaveLength(5);
     expect(h.world.probes.every((probe) => probe.path === "/up" && probe.host === `${previewId}.previews.test`)).toBe(true);
     expect(statusOf(instanceId)).toBe("ready");
@@ -451,46 +445,6 @@ describe("restarts", () => {
     expect(h.world.serveCalls).toHaveLength(calls);
   });
 
-  test("a fresh-VM crash-loop failure with newer managed credentials preserves and replaces the preview intent", async () => {
-    let credentialVersion = 1;
-    const managed = {
-      hasIntent: () => true,
-      forScope: () => ({
-        values: { DATABASE_URL: `postgres://credential-v${credentialVersion}` },
-        version: credentialVersion,
-        extraSecrets: {},
-        privateAddresses: [],
-      }),
-    };
-    h = await harness({ managed });
-    const projectId = h.project();
-    const digest = await h.dynamicArtifact(projectId, "fresh-vm-newer-credential", { env: { required: ["DATABASE_URL"] } });
-    const { previewId, outcome } = await startPreview(h, projectId, digest);
-    const instanceId = (outcome as { instanceId: string }).instanceId;
-    h.world.serveScript = ["exit:1", "exit:1", "exit:1", "exit:1", "exit:1"];
-    let updated = false;
-    h.world.beforeServe = async () => {
-      if (!updated && h.world.created.length === 2) {
-        updated = true;
-        credentialVersion = 2;
-      }
-    };
-
-    h.world.crash(h.world.byOwner(instanceId)!.id, 1);
-    await h.clock.advance(120_000);
-    await settle(h);
-
-    expect(h.previewIntents.previewIntents(projectId)).toEqual([
-      expect.objectContaining({ projectId, digest }),
-    ]);
-    const replacement = h.supervisor.status().instances.find(
-      (instance) => instance.projectId === projectId && instance.kind === "preview" && instance.status === "ready",
-    );
-    expect(replacement).toMatchObject({ managedVersion: 2 });
-    expect(replacement?.id).not.toBe(instanceId);
-    expect(previewRoute(previewId)).toMatchObject({ ok: true });
-  });
-
   test("a fresh VM that comes up but crashes five more times is failed too", async () => {
     const { instanceId } = await previewWithScript(["exit:1", "exit:1", "exit:1", "exit:1"]);
     h.world.crash(h.world.byOwner(instanceId)!.id, 1);
@@ -578,95 +532,6 @@ describe("admission", () => {
     expect(third.outcome).toEqual({ ok: false, reason: "runtime_capacity", refusal: "instances" });
     expect(h.world.created).toHaveLength(2);
     expect(h.supervisor.status().capacity).toEqual({ used: 2, max: 2, memoryMiB: 512, maxMemoryMiB: 512 });
-  });
-
-  test("a retiring preview reserves capacity until destruction is confirmed, including after rejection", async () => {
-    h = await harness();
-    const firstProject = h.project();
-    const secondProject = h.project();
-    const thirdProject = h.project();
-    const firstDigest = await h.dynamicArtifact(firstProject, "first");
-    const secondDigest = await h.dynamicArtifact(secondProject, "second");
-    const thirdDigest = await h.dynamicArtifact(thirdProject, "third");
-    const first = await startPreview(h, firstProject, firstDigest);
-    await startPreview(h, secondProject, secondDigest);
-    const firstId = (first.outcome as { instanceId: string }).instanceId;
-    const sandbox = [...h.world.sandboxes.values()].find((item) => item.spec.owner.deploymentId === firstId);
-    if (sandbox === undefined) throw new Error("preview sandbox missing");
-
-    let signalEntered!: () => void;
-    let release!: () => void;
-    const entered = new Promise<void>((resolve) => (signalEntered = resolve));
-    const blocked = new Promise<void>((resolve) => (release = resolve));
-    h.world.beforeDestroy = async (id) => {
-      if (id !== sandbox.id) return;
-      signalEntered();
-      await blocked;
-    };
-    const retiring = h.supervisor.previewDeleted(first.previewId);
-    await entered;
-
-    const unrelatedAdmission = startPreview(h, thirdProject, thirdDigest);
-    expect(h.supervisor.status().capacity.used).toBe(2);
-
-    h.world.failDestroy = true;
-    release();
-    await expect(retiring).rejects.toThrow();
-    expect((await unrelatedAdmission).outcome).toMatchObject({
-      ok: false,
-      reason: "runtime_capacity",
-      refusal: "instances",
-    });
-    expect(h.world.sandboxes.has(sandbox.id)).toBe(true);
-    expect((await startPreview(h, thirdProject, thirdDigest)).outcome).toMatchObject({
-      ok: false,
-      reason: "runtime_capacity",
-      refusal: "instances",
-    });
-    expect(h.supervisor.status().capacity.used).toBe(2);
-
-    h.world.failDestroy = false;
-    await h.supervisor.withCredentialMaintenance(firstProject, "preview", async () => undefined);
-    expect(h.world.sandboxes.has(sandbox.id)).toBe(false);
-  });
-
-  test("a preview deleted during runtime creation reserves capacity until cleanup is confirmed", async () => {
-    h = await harness({ config: { maxInstances: 1 } });
-    const firstProject = h.project();
-    const firstDigest = await h.dynamicArtifact(firstProject, "create-race-first");
-    let enterCreate!: () => void;
-    let releaseCreate!: () => void;
-    const createEntered = new Promise<void>((resolve) => (enterCreate = resolve));
-    const createReleased = new Promise<void>((resolve) => (releaseCreate = resolve));
-    let held = false;
-    h.world.beforeCreate = async () => {
-      if (held) return;
-      held = true;
-      enterCreate();
-      await createReleased;
-    };
-
-    const firstPreview = h.approve(firstProject, firstDigest);
-    await h.supervisor.previewCreated({
-      previewId: firstPreview.previewId,
-      projectId: firstProject,
-      digest: firstDigest,
-      expiresAt: firstPreview.expiresAt,
-    });
-    await createEntered;
-    try {
-      const deletion = h.supervisor.previewDeleted(firstPreview.previewId);
-      expect(h.supervisor.status().capacity.used).toBe(1);
-
-      releaseCreate();
-      await deletion;
-      await h.supervisor.idle();
-      expect(h.world.destroyed).toHaveLength(1);
-      expect(h.supervisor.status().capacity.used).toBe(0);
-    } finally {
-      releaseCreate();
-      h.world.failDestroy = false;
-    }
   });
 
   test("the total memory limit counts guest memory (256 MiB each)", async () => {

@@ -17,7 +17,6 @@ import {
 import { DATA_ADDITIONAL_CONNECTIONS, DataCapacityError, verifyDataConnectionCapacity } from "@manyforge/data-service";
 
 export type CapacityState = "pending" | "ok" | "insufficient";
-export type CapacityWaitResult = "ready" | "unavailable" | "cancelled";
 
 /**
  * Ordinary connections the server must offer: auth's own requirement, plus ManyForge Data's when it is on, plus the app databases' (the
@@ -39,8 +38,6 @@ export type CapacityWatch = {
    * runs immediately; if the server answered with too few connections, or `stop()` was called, it never runs.
    */
   onReady(listener: () => void): void;
-  /** Resolves for every terminal outcome; unlike onReady, it cannot leave callers hanging. */
-  waitForReady(): Promise<CapacityWaitResult>;
   /** Stops retrying. Safe to call more than once. */
   stop(): void;
 };
@@ -94,10 +91,6 @@ export async function startCapacityWatch(options: CapacityWatchOptions): Promise
   let stopped = false;
   let timer: object | undefined;
   const readyListeners: Array<() => void> = [];
-  const waiters: Array<(result: CapacityWaitResult) => void> = [];
-  const settleWaiters = (result: CapacityWaitResult): void => {
-    for (const resolve of waiters.splice(0)) resolve(result);
-  };
 
   const notifyReady = (): void => {
     const listeners = readyListeners.splice(0);
@@ -118,14 +111,12 @@ export async function startCapacityWatch(options: CapacityWatchOptions): Promise
       state = "ok";
       if (background) options.log("manyforge-auth: PostgreSQL is reachable and has the connections this server needs");
       notifyReady();
-      settleWaiters("ready");
       return;
     } catch (error) {
       if (stopped) return;
       if (isCapacityError(error)) {
         state = "insufficient";
         readyListeners.length = 0;
-        settleWaiters("unavailable");
         const message = options.explain === undefined ? error.message : `${error.message} ${options.explain}`;
         if (!background) throw new Error(message);
         options.log(`manyforge-auth: ${message}; app databases are not provisioned until this is fixed`);
@@ -156,16 +147,9 @@ export async function startCapacityWatch(options: CapacityWatchOptions): Promise
       }
       if (state === "pending") readyListeners.push(listener);
     },
-    waitForReady() {
-      if (stopped) return Promise.resolve("cancelled");
-      if (state === "ok") return Promise.resolve("ready");
-      if (state === "insufficient") return Promise.resolve("unavailable");
-      return new Promise((resolve) => waiters.push(resolve));
-    },
     stop() {
       stopped = true;
       readyListeners.length = 0;
-      settleWaiters("cancelled");
       if (timer !== undefined) clearTimer(timer);
       timer = undefined;
     },

@@ -135,8 +135,6 @@ export type ReleaseChange = {
   siteUrl: string | null;
   /** The rollout that did it (dynamic hosting); `null` when nothing was rolled out; absent from a server without dynamic hosting. */
   rolloutId?: string | null;
-  /** The release is committed and routed; destruction of the previous runtime guest is pending and will be retried. */
-  cleanupPending?: true;
   pending?: false;
 };
 export type RolloutInfo = {
@@ -166,7 +164,6 @@ export type ProjectRuntime = {
   production: { digest: string; dynamic: boolean; state: PreviewInstanceState; instance: RuntimeInstanceInfo | null } | null;
   lastRollout: { rolloutId: string; kind: RolloutInfo["kind"]; state: RolloutState; targetDigest: string; failureReason: string | null; createdAt: string; updatedAt: string } | null;
   instances: RuntimeInstanceInfo[];
-  databases: AppDatabaseView | null;
 };
 export type LogsRequest = {
   /** `production` (default) or `preview:<previewId>`. */
@@ -242,32 +239,23 @@ export type AuthProviderCredentials = {
   /** Default true. */
   readonly enabled?: boolean;
 };
-export type AppDatabaseScopeName = "production" | "preview";
 export type AppDatabaseState = "provisioning" | "ready" | "failed" | "suspended";
-/** One scope of the project's app database. The URL is redacted (`:****@`): the password is never returned. */
+/** The project's app database. The URL is redacted (`:****@`): the password is never returned. */
 export type AppDatabaseScopeInfo = {
   name: string;
-  /** The provisioning lifecycle. Workload adoption of the credential is `convergence`, not `state`. */
+  /** The provisioning lifecycle; `suspended` means over its quota (an operator must raise it). */
   state: AppDatabaseState;
   url: string;
   sizeBytes: number | null;
   measurementStale: boolean;
-  /** `converged` when every running workload uses the current credential version; `not_running` when none runs. */
-  convergence: "converged" | "converging" | "not_running";
   quotaBytes: number;
   quotaWarning: boolean;
   connectionLimit: number;
   envName: string;
 };
-/**
- * A project's app databases, per scope; `null` for a scope that has none. `state: "converging"` is present only on
- * the `202` of a rotation: the credential already changed but running workloads have not all adopted it. Poll
- * `getDatabase` after `Retry-After` instead of rotating again.
- */
+/** The project's app database, under `production` (previews use the same one); `null` when it has none. */
 export type AppDatabaseView = {
   production: AppDatabaseScopeInfo | null;
-  preview: AppDatabaseScopeInfo | null;
-  state?: "converging";
 };
 /** A custom domain's lifecycle state. Only `active` serves traffic. */
 export type DomainState = "pending_verification" | "verifying" | "active" | "failed" | "removed";
@@ -422,7 +410,6 @@ function appDatabaseScopeInfo(value: unknown): AppDatabaseScopeInfo {
     url: str(o, "url"),
     sizeBytes: o.sizeBytes === null ? null : int(o, "sizeBytes"),
     measurementStale: bool(o, "measurementStale"),
-    convergence: oneOf(o, "convergence", ["converged", "converging", "not_running"] as const),
     quotaBytes: int(o, "quotaBytes"),
     quotaWarning: o.quotaWarning === undefined ? false : bool(o, "quotaWarning"),
     connectionLimit: int(o, "connectionLimit"),
@@ -433,8 +420,6 @@ function appDatabaseView(value: unknown): AppDatabaseView {
   const o = rec(value, "database");
   return {
     production: o.production === null ? null : appDatabaseScopeInfo(o.production),
-    preview: o.preview === null ? null : appDatabaseScopeInfo(o.preview),
-    ...(o.state === "converging" ? { state: "converging" as const } : {}),
   };
 }
 
@@ -548,7 +533,6 @@ function projectRuntime(value: unknown): ProjectRuntime {
             updatedAt: str(last, "updatedAt"),
           },
     instances: o.instances.map(instanceInfo),
-    databases: o.databases === undefined || o.databases === null ? null : appDatabaseView(o.databases),
   };
 }
 function runtimeLogs(value: unknown): RuntimeLogs {
@@ -1100,9 +1084,10 @@ export function createClient(options: ClientOptions) {
     },
 
     /**
-     * Provisions the project's app databases (production and preview), idempotently. The workload reads
+     * Provisions the project's app database, idempotently. The workload (production and previews alike) reads
      * `process.env.DATABASE_URL`; the password is never returned (the URL is redacted). Call it before deploying an
-     * Astro SSR or Elysia app that needs a database. Errors: `env_name_conflict` (the project set `DATABASE_URL`
+     * Astro SSR or Elysia app that needs a database. The database is emptied once, when the project's first release goes
+     * live (`publish`): see docs/app-databases.md. Errors: `env_name_conflict` (the project set `DATABASE_URL`
      * itself: `updateEnv` unset it first), `app_database_capacity` (the quota budget is exhausted), and the
      * `502`/`504`/`503` provisioning failures.
      */
@@ -1111,33 +1096,26 @@ export function createClient(options: ClientOptions) {
       return appDatabaseView((await json("POST", `/v1/projects/${segment}/database`, undefined, opts)).json);
     },
 
-    /** Read-only. The project's app databases per scope (`null` for a scope that has none). Never a password. */
+    /** Read-only. The project's app database (`production` is `null` when it has none). Never a password. */
     async getDatabase(projectId: string, opts?: RequestOptions): Promise<AppDatabaseView> {
       const segment = projectSegment(projectId);
       return appDatabaseView((await json("GET", `/v1/projects/${segment}/database`, undefined, opts)).json);
     },
 
     /**
-     * Destructive to running workloads: rotates one scope's database password. The stored password is replaced and
-     * applied to PostgreSQL, then the running instances are rolled forward (production is recycled, previews are
-     * restarted) so none keeps the old one. The call returns through the deadline when every workload adopted it.
-     * When the credential changed but a workload did not, it resolves with `state: "converging"` (the API's `202`):
-     * wait `Retry-After`, then poll `getDatabase` until `convergence` is `converged` or `not_running`; do not rotate
-     * again just to check status. A `504 app_database_provisioning_timeout` means the rotation may still be running:
-     * poll, never repeat the rotation for status. The password is never returned.
+     * Operator-only: change the storage quota. Raising it above the measured size of a suspended database is also how an
+     * operator lifts the suspension (nothing else does); restart or republish the app afterwards.
      */
-    async rotateDatabasePassword(projectId: string, scope: AppDatabaseScopeName, opts?: RequestOptions): Promise<AppDatabaseView> {
+    async setDatabaseQuota(projectId: string, quotaBytes: number, opts?: RequestOptions): Promise<AppDatabaseView> {
       const segment = projectSegment(projectId);
-      if (scope !== "production" && scope !== "preview") invalidArgument("scope must be production or preview");
-      return appDatabaseView((await json("POST", `/v1/projects/${segment}/database/rotate`, { scope }, opts)).json);
+      if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 1024 * 1024) invalidArgument("quotaBytes must be an integer of at least 1 MiB");
+      return appDatabaseView((await json("POST", `/v1/projects/${segment}/database/quota`, { quotaBytes }, opts)).json);
     },
 
-    /** Operator-only: change one scope's storage quota. Raising a suspended database above its measured size resumes it. */
-    async setDatabaseQuota(projectId: string, scope: AppDatabaseScopeName, quotaBytes: number, opts?: RequestOptions): Promise<AppDatabaseView> {
+    /** Operator-only and destructive: drops the project's database and role (the data cannot be recovered). Repeat after a timeout to finish. */
+    async deleteDatabase(projectId: string, opts?: RequestOptions): Promise<void> {
       const segment = projectSegment(projectId);
-      if (scope !== "production" && scope !== "preview") invalidArgument("scope must be production or preview");
-      if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 1024 * 1024) invalidArgument("quotaBytes must be an integer of at least 1 MiB");
-      return appDatabaseView((await json("POST", `/v1/projects/${segment}/database/quota`, { scope, quotaBytes }, opts)).json);
+      await json("DELETE", `/v1/projects/${segment}/database`, undefined, opts);
     },
 
     /**
@@ -1305,10 +1283,6 @@ function releaseChange(value: unknown): ReleaseChange {
   const o = rec(value, "release");
   const change: ReleaseChange = { digest: str(o, "digest"), seq: int(o, "seq"), changed: bool(o, "changed"), at: str(o, "at"), siteUrl: nullableStr(o, "siteUrl") };
   if (Object.hasOwn(o, "rolloutId")) change.rolloutId = nullableStr(o, "rolloutId");
-  if (Object.hasOwn(o, "cleanupPending")) {
-    if (!bool(o, "cleanupPending")) return invalidResponse("cleanupPending");
-    change.cleanupPending = true;
-  }
   return change;
 }
 

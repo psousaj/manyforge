@@ -35,7 +35,6 @@ const TOOL_NAMES = [
   "restart_preview",
   "revoke_preview_access",
   "rollback",
-  "rotate_database_password",
   "set_auth_enabled",
   "set_auth_provider",
   "update_env",
