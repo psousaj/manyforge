@@ -5,7 +5,7 @@
  * as the only way a release moves, per-project authorization, redaction and bounds.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { DESTROY_RETRY_DELAYS_MS } from "@manyforge/hosting";
+import { DESTROY_RETRY_DELAYS_MS, PREVIEW_STARTS_PER_WINDOW } from "@manyforge/hosting";
 import { PreviewStore, ReleaseStore } from "@manyforge/storage";
 import { createServer } from "./server";
 import { projectSiteLabel } from "@manyforge/gateway";
@@ -231,15 +231,15 @@ describe("previews of dynamic artifacts", () => {
   }
 
   test("too many preview starts for one project is 429 too_many_previews with Retry-After, and the preview is not created", async () => {
-    const e = await start({ config: { maxInstances: 16, maxMemoryMiB: 8192 } });
+    const e = await start({ config: { maxInstances: PREVIEW_STARTS_PER_WINDOW + 6, maxMemoryMiB: (PREVIEW_STARTS_PER_WINDOW + 6) * 512 } });
     const { id, token } = await createProject(e);
     const digest = await uploadSite(e, id, token, site("v1"));
-    for (let i = 0; i < 10; i++) expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).status).toBe(201);
+    for (let i = 0; i < PREVIEW_STARTS_PER_WINDOW; i++) expect((await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 })).status).toBe(201);
     const refused = await rest(e, token, "POST", `/v1/projects/${id}/previews`, { digest, ttlSeconds: 3600 });
     expect([refused.status, refused.json.error.code]).toEqual([429, "too_many_previews"]);
     expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(0);
     expect(refused.json.error.details.retryAfterSeconds).toBeGreaterThan(0);
-    expect(previewCount(e)).toBe(10);
+    expect(previewCount(e)).toBe(PREVIEW_STARTS_PER_WINDOW);
     const other = await createProject(e);
     const otherDigest = await uploadSite(e, other.id, other.token, site("o"));
     expect((await rest(e, other.token, "POST", `/v1/projects/${other.id}/previews`, { digest: otherDigest, ttlSeconds: 3600 })).status).toBe(201);
