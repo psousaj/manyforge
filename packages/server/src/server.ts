@@ -78,7 +78,7 @@ import { DomainReconciler } from "./domains/reconciler";
 import { DomainService } from "./domains/service";
 import { ProviderError, type DomainProvider } from "./domains/provider";
 import type { TxtVerifier } from "./domains/txt-verifier";
-import { systemClock, type Clock, type ManagedEnvSource, type ManagedReadinessOutcome } from "@manyforge/hosting";
+import { systemClock, type Clock, type ManagedEnvSource, type ManagedReadinessOutcome, type Supervisor } from "@manyforge/hosting";
 
 // Admission limits for uploaded artifacts live in @manyforge/artifacts so the SDK shares them.
 export { DEFAULT_ARTIFACT_LIMITS };
@@ -665,7 +665,7 @@ const APP_DATABASE_ENV_NAME = "DATABASE_URL";
 /** Read-only mount of the PostgreSQL data volume. Only statfs is called; the platform never reads database files. */
 const APP_DATABASE_DATA_VOLUME_PATH = "/run/manyforge-pgdata";
 
-type AppDatabaseRuntime = {
+export type AppDatabaseRuntime = {
   readonly admin: AppDatabaseAdmin;
   readonly managed: ManagedEnvSource;
   readonly reconcileBeforeHosting: (
@@ -679,18 +679,35 @@ type AppDatabaseRuntime = {
   readonly close: () => Promise<void>;
 };
 
+/** Narrow injection points used by real-PostgreSQL construction tests; production callers omit this object. */
+export type AppDatabaseConstructionTestHooks = {
+  readonly gatePort?: number;
+  readonly databaseAllocationReady?: () => boolean;
+  readonly diskCapacity?: () => { readonly freeBytes: number; readonly floorBytes: number };
+  readonly onVerifierWrite?: (projectId: string, scope: "production" | "preview") => void | Promise<void>;
+};
+
+/** Shared production binding between quota resume and the supervisor's project/scope maintenance gate. */
+export function bindAppDatabaseCredentialMaintenance(
+  appDatabase: AppDatabaseRuntime,
+  supervisor: Pick<Supervisor, "withCredentialMaintenance">,
+): void {
+  appDatabase.setCredentialMaintenance(supervisor.withCredentialMaintenance.bind(supervisor));
+}
+
 /**
  * The platform side of the per-project app databases (ADR 0014): the provisioner over the auth admin URL (the unix
  * socket), the sealed passwords under `MANYFORGE_SECRETS_KEY`, and the managed `DATABASE_URL` the supervisor injects in
  * memory. Built only when both ManyForge Auth and `MANYFORGE_APP_DATABASE_ADDRESS` are configured, which is also when
  * the connection-capacity check already added the app databases' 18 connections.
  */
-function startAppDatabase(
+export function startAppDatabase(
   config: ServerConfig,
   auth: NonNullable<ServerConfig["auth"]>,
   appDatabase: NonNullable<ServerConfig["appDatabase"]>,
   secretsKey: NonNullable<ServerConfig["secretsKey"]>,
   storage: Storage,
+  testHooks: AppDatabaseConstructionTestHooks = {},
 ): AppDatabaseRuntime {
   const crypto = createAppDatabaseCrypto({ masterKey: secretsKey.masterKey });
   const store = new ProjectAppDatabaseStore(storage.db);
@@ -698,16 +715,17 @@ function startAppDatabase(
     config: { databaseUrl: auth.databaseUrl },
     store,
     crypto,
-    gate: { address: appDatabase.address, port: appDatabase.port },
+    gate: { address: appDatabase.address, port: testHooks.gatePort ?? appDatabase.port },
     capacityReady: () => capacityWatch?.state() === "ok",
-    databaseAllocationReady: () => {
+    databaseAllocationReady: testHooks.databaseAllocationReady ?? (() => {
       try {
         const fs = statfsSync(APP_DATABASE_DATA_VOLUME_PATH);
         return Number(fs.bavail) * Number(fs.bsize) >= config.runtime!.hosting.minFreeDiskBytes;
       } catch {
         return false;
       }
-    },
+    }),
+    ...(testHooks.onVerifierWrite !== undefined ? { onVerifierWrite: testHooks.onVerifierWrite } : {}),
     onFailure: (report) =>
       console.error(`manyforge-appdb: provisioning failed (${report.reason}${report.code !== undefined ? ` ${report.code}` : ""})`),
   });
@@ -757,10 +775,10 @@ function startAppDatabase(
       applyQuota: (projectId, scope) => quotaWatcher.applyQuota(projectId, scope),
       applyQuotaWithOutcome: (projectId, scope) => quotaWatcher.applyQuotaWithOutcome(projectId, scope),
       quotaApplyUsesMaintenance: true,
-      diskCapacity: () => {
+      diskCapacity: testHooks.diskCapacity ?? (() => {
         const fs = statfsSync(APP_DATABASE_DATA_VOLUME_PATH);
         return { freeBytes: Number(fs.bavail) * Number(fs.bsize), floorBytes: config.runtime!.hosting.minFreeDiskBytes };
-      },
+      }),
       capacityState: () => capacityWatch?.state() ?? "pending",
     },
     managed,
@@ -862,9 +880,7 @@ export async function startServer(config: ServerConfig, options: StartOptions = 
         envBox,
         ...(appDatabaseRuntime !== undefined ? { managed: appDatabaseRuntime.managed } : {}),
       });
-      appDatabaseRuntime?.setCredentialMaintenance(
-        hostingRuntime.supervisor.withCredentialMaintenance.bind(hostingRuntime.supervisor),
-      );
+      if (appDatabaseRuntime !== undefined) bindAppDatabaseCredentialMaintenance(appDatabaseRuntime, hostingRuntime.supervisor);
     }
     if (config.auth !== undefined && config.dataEnabled === true && authRuntime !== undefined) {
       dataRuntime = startData(config.auth, storage, authRuntime.capacity);

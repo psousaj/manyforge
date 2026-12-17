@@ -441,6 +441,8 @@ type SetupTuning = TuningOptions & {
     readonly authAdmin?: (storage: Storage) => FakeAuth;
     /** Turns the per-project app database routes on, over the fake provisioner (ADR 0014). */
     readonly appDatabaseAdmin?: (storage: Storage) => FakeAppDatabase;
+    /** Test-only production admin construction for integration tests that supply a real app-database runtime. */
+    readonly appDatabaseAdminRuntime?: (storage: Storage) => AppDatabaseAdmin;
     /** The gateways' `/api/auth` handler (ManyForge Auth's runtime side); without it those paths are 404. */
     readonly auth?: CreateServerOptions["auth"];
     readonly mode?: ServerMode;
@@ -508,7 +510,17 @@ async function buildEnv<A extends AnyArtifactStore>(
   tuning: SetupTuning,
   makeStore: (storeRoot: string, limits: ArtifactLimits) => Promise<A>,
 ): Promise<EnvOf<A>> {
-  const { authAdmin: makeAuth, appDatabaseAdmin: makeAppDatabase, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, domains: domainsOptions, auth: authRoutes, ...serverTuning } = tuning;
+  const {
+    authAdmin: makeAuth,
+    appDatabaseAdmin: makeAppDatabase,
+    appDatabaseAdminRuntime: makeRuntimeAppDatabase,
+    mode = "static-artifact-only",
+    layout = "nested",
+    hosting: hostingOptions,
+    domains: domainsOptions,
+    auth: authRoutes,
+    ...serverTuning
+  } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
   const storeRoot = join(workDir, "store");
@@ -525,6 +537,7 @@ async function buildEnv<A extends AnyArtifactStore>(
   const internalErrors: unknown[] = [];
   const auth = makeAuth?.(storage);
   const appDatabase = makeAppDatabase?.(storage);
+  const runtimeAppDatabase = makeRuntimeAppDatabase?.(storage);
   const envBox = serverTuning.envBox ?? (hostingOptions !== undefined ? testEnvBox() : undefined);
   const hosting =
     hostingOptions === undefined || envBox === undefined
@@ -553,7 +566,11 @@ async function buildEnv<A extends AnyArtifactStore>(
     observePeer: () => undefined, // the default is a line on stderr
     ...(serverTuning.mcp !== undefined ? { mcpStagingRoot: stagingRoot } : {}),
     ...(auth !== undefined ? { authAdmin: auth } : {}),
-    ...(appDatabase !== undefined ? { appDatabaseAdmin: appDatabase } : {}),
+    ...(appDatabase !== undefined
+      ? { appDatabaseAdmin: appDatabase }
+      : runtimeAppDatabase !== undefined
+        ? { appDatabaseAdmin: runtimeAppDatabase }
+        : {}),
     ...(authRoutes !== undefined ? { auth: authRoutes } : {}),
     ...serverTuning,
     ...(envBox !== undefined ? { envBox } : {}),
