@@ -1,0 +1,16 @@
+{"phase":"start","project":"mfappdb7827d382b98d","status":"running","time":"2026-12-17T15:38:18Z"}
+{"phase":"isolation-preflight","status":"passed","tenant_subnet":"10.250.49.0/29","postgres_subnet":"10.250.49.8/29","gate_tenant":"10.250.49.2","gate_postgres":"10.250.49.10","postgres":"10.250.49.11","memory_floor_mib":600,"time":"2026-12-17T15:38:18.557947+00:00"}
+{"phase":"versions","status":"observed","docker_server":"29.8.2","docker_compose":"5.6.0","bun":"1.4.5","kernel":"7.0.0-44-generic","postgres_base":"postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9","haproxy_base":"haproxy@sha256:f57d0d97e37be7c1bcf031663f64afab16dbb1dcd55f76085451c3904d8e5bc4","time":"2026-12-17T15:38:19.188162+00:00"}
+{"phase":"build","status":"pass","time":"2026-12-17T15:38:48.474477+00:00"}
+{"phase":"start","status":"pass","time":"2026-12-17T15:39:03.712774+00:00"}
+{"phase":"pg-capacity-ready","status":"pass","time":"2026-12-17T15:39:04.983278+00:00"}
+{"phase":"S1-provision-and-preview","status":"pass","time":"2026-12-17T15:39:09.644227+00:00"}
+{"phase":"S1-first-publish-wipes","status":"pass","time":"2026-12-17T15:43:16.674421+00:00"}
+{"phase":"S1-isolation-and-static","status":"pass","time":"2026-12-17T15:43:17.207205+00:00"}
+{"phase":"S2-later-publish-preserves-data","status":"pass","time":"2026-12-17T15:45:22.957161+00:00"}
+{"phase":"S3-quota-suspend-manual-resume","status":"pass","time":"2026-12-17T15:49:25.143533+00:00"}
+{"phase":"S3-preview-shares-production-database","status":"pass","time":"2026-12-17T15:51:25.955376+00:00"}
+{"phase":"S4-controller-restart","status":"pass","time":"2026-12-17T15:57:28.721151+00:00"}
+{"phase":"S5-publish-pressure","status":"pass-replaced-after-pausing-preview","time":"2026-12-17T15:57:34.264521+00:00"}
+{"phase":"S6-log-redaction","status":"pass","time":"2026-12-17T15:57:34.444335+00:00"}
+{"phase":"complete","status":"pass","time":"2026-12-17T15:57:34.482885+00:00"}
