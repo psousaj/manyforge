@@ -630,6 +630,45 @@ describe("admission", () => {
     expect(h.world.sandboxes.has(sandbox.id)).toBe(false);
   });
 
+  test("a preview deleted during runtime creation reserves capacity until cleanup is confirmed", async () => {
+    h = await harness({ config: { maxInstances: 1 } });
+    const firstProject = h.project();
+    const firstDigest = await h.dynamicArtifact(firstProject, "create-race-first");
+    let enterCreate!: () => void;
+    let releaseCreate!: () => void;
+    const createEntered = new Promise<void>((resolve) => (enterCreate = resolve));
+    const createReleased = new Promise<void>((resolve) => (releaseCreate = resolve));
+    let held = false;
+    h.world.beforeCreate = async () => {
+      if (held) return;
+      held = true;
+      enterCreate();
+      await createReleased;
+    };
+
+    const firstPreview = h.approve(firstProject, firstDigest);
+    await h.supervisor.previewCreated({
+      previewId: firstPreview.previewId,
+      projectId: firstProject,
+      digest: firstDigest,
+      expiresAt: firstPreview.expiresAt,
+    });
+    await createEntered;
+    try {
+      const deletion = h.supervisor.previewDeleted(firstPreview.previewId);
+      expect(h.supervisor.status().capacity.used).toBe(1);
+
+      releaseCreate();
+      await deletion;
+      await h.supervisor.idle();
+      expect(h.world.destroyed).toHaveLength(1);
+      expect(h.supervisor.status().capacity.used).toBe(0);
+    } finally {
+      releaseCreate();
+      h.world.failDestroy = false;
+    }
+  });
+
   test("the total memory limit counts guest memory (256 MiB each)", async () => {
     h = await harness({ config: { maxInstances: 4, maxMemoryMiB: 512 } });
     const project = h.project();

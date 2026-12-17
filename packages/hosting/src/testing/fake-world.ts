@@ -81,7 +81,7 @@ export class FakeWorld {
   }
 
   readonly runtime: HostingRuntime = {
-    reverifyStartupSurvivors: async () => !this.startupSurvivorsRemain,
+    recheckStartupCleanup: async () => !this.startupSurvivorsRemain,
     create: async (spec: SandboxCreateSpec): Promise<SandboxInfo> => {
       await this.beforeCreate?.(spec);
       if (this.failCreate !== undefined) throw new SandboxError({ code: this.failCreate });

@@ -115,8 +115,11 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
 
   const hooks = createRuntimeHooks();
   const adapter = await openAdapter(input, hooks);
-  const startupCleanupUnknown =
-    adapter.reconciliation.survivingProcesses.length > 0 || adapter.reconciliation.failures.length > 0;
+  const cleanupObligations = adapter.reconciliation.cleanupObligations;
+  const startupCleanupUnknown = cleanupObligations.unknown ||
+    cleanupObligations.sdkBoxIds.length > 0 ||
+    cleanupObligations.processes.length > 0 ||
+    adapter.reconciliation.failures.length > 0;
   const layout: HostLayout = config.hostLayout ?? "nested";
   const rollouts = new RolloutStore(storage.db);
   const projectRuntime = new ProjectRuntimeStore(storage.db);

@@ -3,7 +3,17 @@ import { spawn } from "node:child_process";
 import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findBoxProcesses, isAlive, parseStat, processTree, readSnapshot, terminateProcesses, treeUsage, waitForExit } from "./procfs";
+import {
+  findBoxProcesses,
+  inspectProcessIdentity,
+  isAlive,
+  parseStat,
+  processTree,
+  readSnapshot,
+  terminateProcesses,
+  treeUsage,
+  waitForExit,
+} from "./procfs";
 import { reapOrphanProcesses, startupSurvivorsGone } from "./reconcile";
 
 const dirs: string[] = [];
@@ -34,6 +44,21 @@ describe("parseStat", () => {
     const stat = "42 (libkrun VM (x) y) S 7 42 42 0 -1 4194304 1 0 0 0 11 22 0 0 20 0 3 0 999 100 5 1 2 3";
     expect(parseStat(42, stat)).toEqual({ pid: 42, ppid: 7, state: "S", startTicks: 999, cpuTicks: 33 });
     expect(parseStat(1, "garbage")).toBeUndefined();
+  });
+
+  test("process identity status distinguishes uninspectable stat from absence or PID reuse", () => {
+    const root = mkdtempSync(join(tmpdir(), "mf-proc-"));
+    dirs.push(root);
+    const pid = 4_000_099;
+    const directory = join(root, String(pid));
+    mkdirSync(directory);
+    writeFileSync(join(directory, "stat"), "malformed\n");
+    const identity = { pid, startTicks: 17 };
+    expect(inspectProcessIdentity(identity, root)).toBe("uninspectable");
+    writeFileSync(join(directory, "stat"), `${pid} (worker) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 18 0\n`);
+    expect(inspectProcessIdentity(identity, root)).toBe("gone");
+    rmSync(directory, { recursive: true, force: true });
+    expect(inspectProcessIdentity(identity, root)).toBe("gone");
   });
 });
 

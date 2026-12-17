@@ -18,6 +18,7 @@ export type ProcessSnapshot = {
 };
 
 export type ProcessIdentity = { readonly pid: number; readonly startTicks: number };
+export type ProcessIdentityStatus = "alive" | "gone" | "uninspectable";
 
 export type BoxProcess = ProcessIdentity & { readonly kind: "shim" | "bwrap" };
 
@@ -101,13 +102,22 @@ function fdTargets(pid: number, root: string): string[] {
 }
 
 export function isAlive(identity: ProcessIdentity, root = DEFAULT_PROC_ROOT): boolean {
-  const snapshot = readSnapshot(identity.pid, root);
-  return (
-    snapshot !== undefined &&
-    snapshot.startTicks === identity.startTicks &&
-    snapshot.state !== "Z" &&
-    snapshot.state !== "X"
-  );
+  return inspectProcessIdentity(identity, root) === "alive";
+}
+
+/** Distinguishes confirmed absence/PID reuse from an unreadable or malformed stat file. */
+export function inspectProcessIdentity(identity: ProcessIdentity, root = DEFAULT_PROC_ROOT): ProcessIdentityStatus {
+  let content: string;
+  try {
+    content = readFileSync(join(root, String(identity.pid), "stat"), "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ESRCH" ? "gone" : "uninspectable";
+  }
+  const snapshot = parseStat(identity.pid, content);
+  if (snapshot === undefined) return "uninspectable";
+  if (snapshot.startTicks !== identity.startTicks || snapshot.state === "Z" || snapshot.state === "X") return "gone";
+  return "alive";
 }
 
 /** Sends a signal only when the pid still names the same process. Returns false when it is gone. */
@@ -131,10 +141,10 @@ export async function waitForExit(
   root = DEFAULT_PROC_ROOT,
 ): Promise<ProcessIdentity[]> {
   const deadline = Date.now() + timeoutMs;
-  let alive = identities.filter((identity) => isAlive(identity, root));
+  let alive = identities.filter((identity) => inspectProcessIdentity(identity, root) !== "gone");
   while (alive.length > 0 && Date.now() < deadline) {
     await delay(20);
-    alive = alive.filter((identity) => isAlive(identity, root));
+    alive = alive.filter((identity) => inspectProcessIdentity(identity, root) !== "gone");
   }
   return alive;
 }

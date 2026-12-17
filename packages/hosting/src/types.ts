@@ -16,6 +16,8 @@ export type DeliverFile = {
  * adapter's method, structurally compatible). Tenant code runs only behind this; there is no host fallback.
  */
 export type HostingRuntime = Pick<SandboxRuntime, "create" | "start" | "stop" | "destroy" | "serve" | "list"> & {
+  recheckStartupCleanup?(): Promise<boolean>;
+  /** @deprecated Use `recheckStartupCleanup`. */
   reverifyStartupSurvivors?(): Promise<boolean>;
   deliverArtifact(
     id: SandboxId,

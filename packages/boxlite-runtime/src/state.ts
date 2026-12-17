@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, openSync, fsyncSync, closeSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, openSync, fsyncSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { validateSandboxSpec, type SandboxCreateSpec, type SandboxState } from "@manyforge/sandbox";
+import type { ProcessIdentity } from "./procfs";
 
 export const SANDBOX_ID = /^sbx_[0-9a-f]{32}$/;
 
@@ -30,6 +31,29 @@ export type LoadedState = {
   /** Record files that could not be trusted; their boxes are treated as unowned. */
   readonly corrupt: readonly string[];
 };
+
+export type StartupCleanupObligations = {
+  readonly sdkBoxIds: readonly string[];
+  readonly processes: readonly ProcessIdentity[];
+  /** Fail closed when the durable obligation manifest itself cannot be trusted. */
+  readonly unknown: boolean;
+};
+
+const EMPTY_CLEANUP_OBLIGATIONS: StartupCleanupObligations = { sdkBoxIds: [], processes: [], unknown: false };
+
+function isStartupCleanupObligations(value: unknown): value is StartupCleanupObligations {
+  if (typeof value !== "object" || value === null) return false;
+  const obligations = value as Partial<StartupCleanupObligations>;
+  return Array.isArray(obligations.sdkBoxIds) &&
+    obligations.sdkBoxIds.every((id) => typeof id === "string" && id.length > 0 && id.length <= 256) &&
+    Array.isArray(obligations.processes) &&
+    obligations.processes.every((identity) =>
+      typeof identity === "object" && identity !== null &&
+      Number.isSafeInteger(identity.pid) && identity.pid > 0 &&
+      Number.isSafeInteger(identity.startTicks) && identity.startTicks >= 0,
+    ) &&
+    typeof obligations.unknown === "boolean";
+}
 
 function isRecord(value: unknown): value is SandboxRecord {
   if (typeof value !== "object" || value === null) return false;
@@ -103,5 +127,41 @@ export class SandboxStateStore {
 
   remove(id: string): void {
     rmSync(join(this.directory, `${id}.json`), { force: true });
+  }
+}
+
+/** Durable, global startup cleanup work that may not have an active sandbox record or project owner. */
+export class StartupCleanupStore {
+  private readonly path: string;
+
+  constructor(stateDir: string) {
+    this.path = join(stateDir, "startup-cleanup.json");
+  }
+
+  load(): StartupCleanupObligations {
+    if (!existsSync(this.path)) return EMPTY_CLEANUP_OBLIGATIONS;
+    try {
+      const value: unknown = JSON.parse(readFileSync(this.path, "utf8"));
+      if (isStartupCleanupObligations(value)) return value;
+    } catch {
+      // The manifest cannot be trusted, so its unknown work remains a global block.
+    }
+    return { sdkBoxIds: [], processes: [], unknown: true };
+  }
+
+  save(obligations: StartupCleanupObligations): void {
+    if (!obligations.unknown && obligations.sdkBoxIds.length === 0 && obligations.processes.length === 0) {
+      rmSync(this.path, { force: true });
+      return;
+    }
+    const temporary = `${this.path}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify(obligations), { mode: 0o600 });
+    const fd = openSync(temporary, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, this.path);
   }
 }

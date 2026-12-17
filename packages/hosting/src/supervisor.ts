@@ -31,7 +31,7 @@ import {
   ensureArtifactRuntime,
   type AnyArtifactStore,
 } from "@manyforge/artifacts";
-import { SandboxError, type PrivateEndpoint, type SandboxCreateSpec, type SandboxId } from "@manyforge/sandbox";
+import { SandboxError, type PrivateEndpoint, type SandboxCreateSpec, type SandboxId, type SandboxInfo } from "@manyforge/sandbox";
 import {
   RolloutConflictError,
   hashPreviewId,
@@ -141,6 +141,9 @@ const previewKey = (hash: string, generationId: number): string => `${hash}:${ge
 
 type Phase = "idle" | "serving" | "gate" | "ready";
 type Stopping = "intentional" | undefined;
+type CreateWaiter = {
+  finalize: (() => void) | undefined;
+};
 
 type Live = {
   readonly id: string;
@@ -172,6 +175,7 @@ type Live = {
   readonly output: OutputBudget;
   lastDropReportAt: number;
   sandboxId: SandboxId | undefined;
+  createWaiter: CreateWaiter | undefined;
   endpoint: PrivateEndpoint | undefined;
   state: "provisioning" | "ready" | "restarting" | "draining" | "closed";
   phase: Phase;
@@ -496,6 +500,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       output: new OutputBudget(() => clock.now()),
       lastDropReportAt: 0,
       sandboxId: undefined,
+      createWaiter: undefined,
       endpoint: undefined,
       state: "provisioning",
       phase: "idle",
@@ -583,6 +588,11 @@ export function createSupervisor(deps: SupervisorDeps) {
   async function destroySandbox(live: Live, onConfirmed?: () => void): Promise<void> {
     const id = live.sandboxId;
     if (id === undefined) {
+      const creating = live.createWaiter;
+      if (creating !== undefined) {
+        if (onConfirmed !== undefined) creating.finalize = onConfirmed;
+        return;
+      }
       onConfirmed?.();
       return;
     }
@@ -695,7 +705,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         startupAdapterInitialCleanupPassDone = true;
       } else if (startupCleanupTargets.size === 0) {
         try {
-          if (await runtime.reverifyStartupSurvivors?.() === true) startupAdapterReverifyPending = false;
+          if (await runtime.recheckStartupCleanup?.() === true) startupAdapterReverifyPending = false;
         } catch {
           // An uncertain re-verification keeps credential writers blocked.
         }
@@ -1071,13 +1081,26 @@ export function createSupervisor(deps: SupervisorDeps) {
           }
           installManagedSnapshot(live, gate.kind === "ready" ? gate.snapshot : undefined);
           if (isClosed(live) || closed) return "provision_failed";
-          const info = await runtime.create(specFor(live));
+          const createWaiter: CreateWaiter = {
+            finalize: undefined,
+          };
+          live.createWaiter = createWaiter;
+          let info: SandboxInfo;
+          try {
+            info = await runtime.create(specFor(live));
+          } catch (error) {
+            if (live.createWaiter === createWaiter) live.createWaiter = undefined;
+            if (isClosed(live)) createWaiter.finalize?.();
+            throw error;
+          }
           live.sandboxId = info.id;
           bySandbox.set(info.id, live);
           if (isClosed(live) || closed) {
-            await destroySandbox(live);
+            if (live.createWaiter === createWaiter) live.createWaiter = undefined;
+            await destroySandbox(live, createWaiter.finalize ?? undefined);
             return "provision_failed";
           }
+          if (live.createWaiter === createWaiter) live.createWaiter = undefined;
           live.stopping = undefined;
           await runtime.start(info.id);
           const { files, totalBytes } = await filesOf(live);

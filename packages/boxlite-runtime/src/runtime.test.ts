@@ -301,6 +301,23 @@ describe("lifecycle", () => {
     expect(h.fake.createCalls.length).toBe(3);
   });
 
+  test("a destroying allocation retains adapter capacity until removal is confirmed", async () => {
+    const h = make();
+    const runtime = await h.open({ limits: { ...LIMITS, maxSandboxes: 1 } });
+    const first = await runtime.create(spec());
+    h.fake.failures.set("remove", new FakeBoxliteError("internal", "remove refused"));
+    await rejectsWith(runtime.destroy(first.id), "unavailable_runtime");
+    await rejectsWith(
+      runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_other" } })),
+      "capacity_exhausted",
+    );
+
+    await runtime.destroy(first.id);
+    const replacement = await runtime.create(spec({ owner: { projectId: "proj_2", deploymentId: "dep_other" } }));
+    expect(replacement.id).not.toBe(first.id);
+    expect(h.fake.boxes.size).toBe(1);
+  });
+
   test("a failed BoxLite create leaves no record and no box, and maps the error", async () => {
     const h = make();
     const runtime = await h.open();

@@ -30,6 +30,7 @@ import { KeyedMutex } from "./mutex";
 import {
   DEFAULT_PROC_ROOT,
   delay,
+  inspectProcessIdentity,
   processTree,
   readSnapshot,
   terminateProcesses,
@@ -41,7 +42,6 @@ import {
   discoverBoxliteCgroupDirs,
   reapOrphanProcesses,
   reconcileState,
-  startupSurvivorsGone,
   type OwnerLiveness,
   type ReconcileReport,
   type SandboxAuditEvent,
@@ -65,7 +65,12 @@ import {
   type BoxliteRuntime,
   type BoxliteSdk,
 } from "./sdk";
-import { SandboxStateStore, type SandboxRecord } from "./state";
+import {
+  SandboxStateStore,
+  StartupCleanupStore,
+  type SandboxRecord,
+  type StartupCleanupObligations,
+} from "./state";
 import { ArtifactDeliveryError, writeDeterministicTar, type TarFileInput, type TarLimits } from "./tar";
 import {
   destinationName,
@@ -317,13 +322,14 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     private readonly sdk: BoxliteSdk,
     private readonly runtime: BoxliteRuntime,
     private readonly store: SandboxStateStore,
+    private readonly startupCleanupStore: StartupCleanupStore,
     private readonly lock: RuntimeLock,
     private readonly publicAllowlist: readonly string[],
     /** Every address of this host or container (discovered plus configured): never a private destination. */
     private readonly hostAddresses: readonly string[],
     records: Map<string, SandboxRecord>,
     reconciliation: ReconcileReport,
-    private readonly survivingProcessIdentities: readonly ProcessIdentity[],
+    private startupCleanupObligations: StartupCleanupObligations,
   ) {
     this.records = records;
     this.reconciliation = reconciliation;
@@ -348,6 +354,8 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
       const reaped = await reapOrphanProcesses({ homeDir: options.homeDir, procRoot, audit });
       runtime = sdk.createRuntime({ homeDir: options.homeDir });
       const store = new SandboxStateStore(options.stateDir);
+      const startupCleanupStore = new StartupCleanupStore(options.stateDir);
+      const persistedObligations = startupCleanupStore.load();
       const uid = process.getuid?.() ?? 0;
       const reconciled = await reconcileState({
         runtime,
@@ -355,16 +363,24 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
         cgroupDirs: options.cgroupDirs ?? discoverBoxliteCgroupDirs({ procRoot }),
         socketDirs: options.socketDirs ?? [`/tmp/bl-${uid}`],
         isOwnerLive: options.isOwnerLive,
-        survivingProcessIds: new Set(reaped.survivors),
+        procRoot,
         audit,
       });
+      const cleanupObligations = mergeCleanupObligations(
+        persistedObligations,
+        reconciled.report.cleanupObligations,
+        { sdkBoxIds: [], processes: reaped.survivorIdentities, unknown: false },
+      );
+      startupCleanupStore.save(cleanupObligations);
       const hostAddresses = [...discoverHostAddresses(), ...(options.extraExcludedAddresses ?? [])];
       const publicAllowlist = publicInternetAllowlist(hostAddresses);
-      return new BoxliteSandboxRuntime(options, sdk, runtime, store, lock, publicAllowlist, hostAddresses, reconciled.records, {
+      return new BoxliteSandboxRuntime(options, sdk, runtime, store, startupCleanupStore, lock, publicAllowlist, hostAddresses, reconciled.records, {
         reapedProcesses: reaped.reaped,
-        survivingProcesses: reaped.survivors,
+        survivingProcesses: [...new Set([...reaped.survivors, ...cleanupObligations.processes.map(({ pid }) => pid)])],
         ...reconciled.report,
-      }, reaped.survivorIdentities);
+        failures: [...new Set([...reconciled.report.failures, ...cleanupObligations.sdkBoxIds])],
+        cleanupObligations,
+      }, cleanupObligations);
     } catch (error) {
       await releaseRuntime(runtime, 3);
       lock.release();
@@ -376,9 +392,74 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     return CAPABILITIES;
   }
 
-  async reverifyStartupSurvivors(): Promise<boolean> {
+  async recheckStartupCleanup(): Promise<boolean> {
     this.assertOpen();
-    return startupSurvivorsGone(this.survivingProcessIdentities, this.options.procRoot ?? DEFAULT_PROC_ROOT);
+    const current = this.startupCleanupStore.load();
+    const sdkBoxIds = new Set(current.sdkBoxIds);
+    const processes = new Map(current.processes.map((identity) => [`${identity.pid}:${identity.startTicks}`, identity]));
+    let unknown = current.unknown;
+    let listed: BoxliteBoxInfo[] | undefined;
+    try {
+      listed = await this.runtime.listInfo();
+    } catch {
+      listed = undefined;
+    }
+
+    for (const id of sdkBoxIds) {
+      if (listed === undefined) continue;
+      let present = listed.find((box) => box.id === id);
+      if (present === undefined) {
+        try {
+          present = (await this.runtime.getInfo(id)) ?? undefined;
+        } catch {
+          continue;
+        }
+        if (present === undefined) {
+          sdkBoxIds.delete(id);
+          continue;
+        }
+      }
+      try {
+        await this.runtime.remove(id, true);
+      } catch {
+        // Verify below; some SDK failures are reported after the box was actually removed.
+      }
+      try {
+        const after = await this.runtime.getInfo(id);
+        if (after === null) sdkBoxIds.delete(id);
+      } catch {
+        // Uncertainty is retained as a durable cleanup obligation.
+      }
+    }
+    const procRoot = this.options.procRoot ?? DEFAULT_PROC_ROOT;
+    for (const [key, identity] of processes) {
+      if (inspectProcessIdentity(identity, procRoot) === "gone") processes.delete(key);
+    }
+    for (const [recordId, record] of this.records) {
+      if (record.lifecycle !== "destroying" ||
+        (record.observedProcesses ?? []).some((identity) => inspectProcessIdentity(identity, procRoot) !== "gone")) continue;
+      try {
+        if (await this.runtime.getInfo(record.boxId ?? record.id) === null) {
+          this.store.remove(recordId);
+          this.records.delete(recordId);
+        }
+      } catch {
+        // Keep uncertainty durable: a failed lookup cannot release the final capacity reservation.
+        sdkBoxIds.add(record.boxId ?? record.id);
+      }
+    }
+    this.startupCleanupObligations = {
+      sdkBoxIds: [...sdkBoxIds],
+      processes: [...processes.values()],
+      unknown,
+    };
+    this.startupCleanupStore.save(this.startupCleanupObligations);
+    return !unknown && sdkBoxIds.size === 0 && processes.size === 0;
+  }
+
+  /** @deprecated Use `recheckStartupCleanup`; retained for callers compiled against the prior adapter API. */
+  async reverifyStartupSurvivors(): Promise<boolean> {
+    return this.recheckStartupCleanup();
   }
 
   async create(spec: SandboxCreateSpec): Promise<SandboxInfo> {
@@ -1039,10 +1120,16 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
   }
 
   private assertCapacity(spec: SandboxCreateSpec): void {
+    if (
+      this.startupCleanupObligations.unknown ||
+      this.startupCleanupObligations.sdkBoxIds.length > 0 ||
+      this.startupCleanupObligations.processes.length > 0
+    ) {
+      throw new SandboxError({ code: "capacity_exhausted" });
+    }
     let live = 0;
     let memory = 0;
     for (const record of this.records.values()) {
-      if (record.lifecycle !== "active") continue;
       live += 1;
       memory += record.spec.resources.memoryMiB;
     }
@@ -1232,6 +1319,18 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     if (!positiveInt(maxBytes)) throw invalidRequest("maxBytes", "invalid_argument");
     if (maxBytes > this.options.limits.maxTransferBytes) throw invalidRequest("maxBytes", "size_limit");
   }
+}
+
+function mergeCleanupObligations(...items: readonly StartupCleanupObligations[]): StartupCleanupObligations {
+  const sdkBoxIds = new Set<string>();
+  const processes = new Map<string, ProcessIdentity>();
+  let unknown = false;
+  for (const item of items) {
+    for (const id of item.sdkBoxIds) sdkBoxIds.add(id);
+    for (const identity of item.processes) processes.set(`${identity.pid}:${identity.startTicks}`, identity);
+    unknown ||= item.unknown;
+  }
+  return { sdkBoxIds: [...sdkBoxIds], processes: [...processes.values()], unknown };
 }
 
 /** Shuts the SDK down and drops the handle so BoxLite's own lock on the home is released. */

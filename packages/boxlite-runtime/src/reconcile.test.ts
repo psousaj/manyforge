@@ -102,6 +102,14 @@ describe("startup reconciliation", () => {
     record.lifecycle = "destroying";
     record.observedProcesses = [{ pid: 4_000_011, startTicks: 23 }];
     writeFileSync(recordPath, JSON.stringify(record));
+    const procRoot = join(h.root, "proc");
+    const pidDir = join(procRoot, "4000011");
+    mkdirSync(pidDir, { recursive: true });
+    const fields = Array.from({ length: 20 }, () => "0");
+    fields[0] = "S";
+    fields[1] = "1";
+    fields[19] = "23";
+    writeFileSync(join(pidDir, "stat"), `4000011 (unrelated-worker) ${fields.join(" ")}\n`);
 
     const report = await reconcileState({
       runtime: h.fake.runtime() as never,
@@ -109,11 +117,12 @@ describe("startup reconciliation", () => {
       cgroupDirs: [],
       socketDirs: [],
       isOwnerLive: undefined,
-      survivingProcessIds: new Set([4_000_011]),
+      procRoot,
       audit: () => {},
     });
 
     expect(report.report.failures).toContain(created.id);
+    expect(report.report.cleanupObligations.processes).toEqual([{ pid: 4_000_011, startTicks: 23 }]);
     expect(report.records.get(created.id)?.observedProcesses).toEqual([{ pid: 4_000_011, startTicks: 23 }]);
     expect(recordFiles(h)).toEqual([`${created.id}.json`]);
     expect(h.fake.boxes.size).toBe(0);

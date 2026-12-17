@@ -29,6 +29,7 @@ import { FakeWorld, type FakeWorldOptions } from "./fake-world";
 import { hostingConfig, type HostingConfig } from "../config";
 import { createSupervisor, type Supervisor } from "../supervisor";
 import type { ManagedEnvSource } from "../managed-env";
+import type { HostingRuntime } from "../types";
 
 const enc = new TextEncoder();
 const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
@@ -78,6 +79,8 @@ export async function harness(
     /** The platform-managed variables (the app database's `DATABASE_URL`); absent means none. */
     readonly managed?: ManagedEnvSource;
     readonly startupCleanupUnknown?: boolean;
+    /** Test-only adapter injection for cross-layer startup cleanup regressions. */
+    readonly runtime?: HostingRuntime;
     readonly onEvent?: (event: { event: string; instanceId?: string; projectId?: string }) => void;
   } = {},
 ): Promise<Harness> {
@@ -115,7 +118,7 @@ export async function harness(
 
   function build(): Supervisor {
     return createSupervisor({
-      runtime: world.runtime,
+      runtime: options.runtime ?? world.runtime,
       hooks: world.hooks,
       artifacts,
       runtimes,

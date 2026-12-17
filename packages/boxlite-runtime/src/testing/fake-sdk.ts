@@ -54,6 +54,8 @@ type Operation = "create" | "start" | "stop" | "remove" | "exec" | "copyIn" | "c
 export class FakeBoxlite {
   readonly boxes = new Map<string, FakeBox>();
   readonly failures = new Map<Operation, Error>();
+  /** Persistent faults for exercising repeated cleanup/recheck passes. */
+  readonly persistentFailures = new Map<Operation, Error>();
   readonly createCalls: BoxliteBoxOptions[] = [];
   execHandler: (argv: string[]) => ExecScript = () => ({ exitCode: 0 });
   createDelayMs = 0;
@@ -68,9 +70,9 @@ export class FakeBoxlite {
   getCalls = 0;
 
   private maybeFail(operation: Operation): void {
-    const error = this.failures.get(operation);
+    const error = this.persistentFailures.get(operation) ?? this.failures.get(operation);
     if (error) {
-      this.failures.delete(operation);
+      if (!this.persistentFailures.has(operation)) this.failures.delete(operation);
       throw error;
     }
   }
