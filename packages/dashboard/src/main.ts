@@ -39,4 +39,21 @@ setUnauthorizedHandler(() => {
   void router.replace(loginLocation(current));
 });
 
+// A tab opened before a deploy still points at the previous build's hashed chunks, which no longer exist: reload once to
+// pick up the new build. The guard stops a reload loop if the chunk is missing for another reason.
+const RELOAD_KEY = "mf-dashboard-chunk-reload";
+function reloadForNewBuild(href?: string): boolean {
+  const last = Number(sessionStorage.getItem(RELOAD_KEY) ?? "0");
+  if (Date.now() - last < 10_000) return false;
+  sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
+  if (href === undefined) window.location.reload();
+  else window.location.assign(href);
+  return true;
+}
+router.onError((error: unknown, to) => {
+  const message = error instanceof Error ? error.message : "";
+  // Load the page the operator was going to, not the one the failed navigation left them on.
+  if (/dynamically imported module|Importing a module script failed|error loading dynamically imported module|Unable to preload/i.test(message)) reloadForNewBuild(router.resolve(to).href);
+});
+
 app.mount("#app");

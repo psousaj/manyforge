@@ -104,6 +104,22 @@ test("a wrong password is refused, the right one signs in and returns to where t
   expect(await page.evaluate(() => document.cookie)).not.toContain("mf_dash");
 });
 
+test("a tab left open across a deploy reloads once to the new build instead of failing on a missing chunk", async ({ page }) => {
+  await page.goto("/dashboard/login");
+  await login(page);
+  await expect(page.getByRole("heading", { name: "Visão geral" }).or(page.getByRole("heading", { name: "Projetos" }))).toBeVisible();
+  // The previous build's chunk is gone: the first request for the projects view fails like a 404 after a deploy would.
+  let failed = 0;
+  await page.route(/\/dashboard\/assets\/ProjectsView-[^/]+\.js$/, async (route) => {
+    if (failed++ === 0) await route.fulfill({ status: 404, body: "" });
+    else await route.continue();
+  });
+  await page.getByRole("link", { name: "Projetos" }).first().click();
+  await expect(page).toHaveURL(/\/dashboard\/projetos$/);
+  await expect(page.getByRole("heading", { name: "Projetos" })).toBeVisible();
+  expect(failed).toBeGreaterThanOrEqual(2);
+});
+
 test("create a project with a name, then upload, preview and publish a static artifact", async ({ page }) => {
   await page.goto("/dashboard/projetos");
   await login(page);
