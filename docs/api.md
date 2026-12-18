@@ -52,7 +52,7 @@ The operator dashboard (Vue + Vite, `packages/dashboard`) is served by the same 
 | `/dashboard` | `308` to `/dashboard/` (query kept). |
 | `/dashboard/assets/<hashed file>` | The build's file, `Cache-Control: public, max-age=31536000, immutable`, `ETag`, `304` on `If-None-Match`. An unknown name is `404` (never `index.html`, which would break module loading and be cached for a year). |
 | `/dashboard/favicon.svg` and other root files of the build | `Cache-Control: public, no-cache` with an `ETag`. |
-| any other `/dashboard/*` that does not end in a file extension | `index.html`, `Cache-Control: no-store`: the single-page app's own routes (`/dashboard/login`, `/dashboard/projetos/prj_.../releases`). |
+| any other `/dashboard/*` | `index.html`, `Cache-Control: no-store`: the single-page app's own routes (`/dashboard/login`, `/dashboard/projetos/prj_.../releases`), including deeper routes whose segments contain a dot (a hostname). Only a top-level name that looks like a file (`/dashboard/missing.js`) and is not in the build is `404`. |
 | `/dashboard/api` and `/dashboard/api/*` | Not a static path: the session API above. Any other path under it is that API's `404` JSON, never `index.html`. |
 
 - **Nothing from the request reaches the filesystem.** The build is read once at startup into memory and requests are answered from a map keyed by build-relative name, so a traversal (`..`, encoded `%2e%2e`, `%2f`, `%5c`, NUL), a dotfile or a symlink cannot serve anything that was not loaded. The loader itself refuses symlinks, special files, dotfiles, unknown file types, more than one directory level (`assets/`) and oversized builds, at startup.

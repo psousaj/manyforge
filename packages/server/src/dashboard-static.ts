@@ -243,8 +243,9 @@ export function createDashboardStatic(options: { readonly files: DashboardFiles 
         const file = files.get(first);
         if (file !== undefined) return serve(request, file, "public, no-cache");
       }
-      const last = segments[segments.length - 1] ?? "";
-      if (/\.[A-Za-z0-9]{1,8}$/.test(last) && last !== "index.html") return notFound();
+      // Vite emits files only at the top level and under assets/: a missing top-level name that looks like a file is a 404. Deeper
+      // paths are app routes even when a segment has a dot (a hostname, a version), so a reload there still gets the app.
+      if (segments.length === 1 && /\.[A-Za-z0-9]{1,8}$/.test(first ?? "") && first !== "index.html") return notFound();
       return serve(request, index, "no-store");
     },
   };

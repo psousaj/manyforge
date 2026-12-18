@@ -148,10 +148,21 @@ describe("serving the build", () => {
 
   test("a missing asset or a path that looks like a file is 404 with the headers, never index.html", async () => {
     const e = await boot(files());
-    for (const path of ["/dashboard/assets/missing-1.js", "/dashboard/assets/", "/dashboard/assets", "/dashboard/assets/a/b.js", "/dashboard/missing.js", "/dashboard/x/y.map"]) {
+    for (const path of ["/dashboard/assets/missing-1.js", "/dashboard/assets/", "/dashboard/assets", "/dashboard/assets/a/b.js", "/dashboard/missing.js"]) {
       const response = await get(e, path);
       expect(response.status).toBe(404);
       expect(await response.text()).not.toContain("<!doctype");
+      expectSecurity(response);
+    }
+  });
+
+  test("a deep app route with a dot in a segment still gets the app on reload", async () => {
+    const e = await boot(files());
+    for (const path of ["/dashboard/projetos/prj_x/dominios/www.cliente.com.br", "/dashboard/x/y.map"]) {
+      const response = await get(e, path);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.text()).toContain("<!doctype");
       expectSecurity(response);
     }
   });
