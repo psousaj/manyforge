@@ -5,6 +5,7 @@ import {
   type ProjectSummary,
   type ReleaseOutcome,
   authConfigSchema,
+  batchResultSchema,
   createdPreviewSchema,
   createdProjectSchema,
   databaseSchema,
@@ -34,10 +35,16 @@ const releaseOutcomeSchema = z.union([releaseChangeSchema, pendingRolloutSchema]
 );
 
 export type EnvScopeArg = "preview" | "production" | "both";
+export type PreviewBatchAction = "delete" | "revoke_access" | "restart";
+export type DomainBatchAction = "verify" | "remove";
+/** A string keeps an existing variable's secret flag (a new one is secret); the object form sets it. */
+export type EnvSetValue = string | { value: string; secret: boolean };
 export type EnvPatch = {
   scope: EnvScopeArg;
-  set?: Record<string, string>;
+  set?: Record<string, EnvSetValue>;
   unset?: string[];
+  /** Marks existing variables secret without changing their values. */
+  secret?: Record<string, true>;
   expectedRevision?: number | { preview?: number; production?: number };
   apply?: boolean;
 };
@@ -74,6 +81,9 @@ export function createApi(http: Http) {
       request({ method: "PATCH", path: project(id), body: input, schema: projectPatchedSchema }),
     deleteProject: (id: string, confirm: string) =>
       request({ method: "DELETE", path: project(id), body: { confirm }, schema: null }),
+    /** Admin only. There is deliberately no batch delete: each deletion keeps its typed confirmation. */
+    batchSetGroup: (projectIds: string[], group: string | null) =>
+      request({ method: "POST", path: "/v1/projects/batch", body: { action: "set_group", projectIds, group }, schema: batchResultSchema }),
 
     // Runtime
     getServerRuntime: () => request({ method: "GET", path: "/v1/runtime", schema: serverRuntimeSchema }),
@@ -102,6 +112,8 @@ export function createApi(http: Http) {
       request({ method: "POST", path: `${project(id)}/previews/${seg(previewId)}/revoke-access`, schema: previewRevokedSchema }),
     deletePreview: (id: string, previewId: string) =>
       request({ method: "DELETE", path: `${project(id)}/previews/${seg(previewId)}`, schema: null }),
+    batchPreviews: (id: string, action: PreviewBatchAction, previewIds: string[]) =>
+      request({ method: "POST", path: `${project(id)}/previews/batch`, body: { action, previewIds }, schema: batchResultSchema }),
 
     // Logs
     getLogs: (id: string, opts: { target?: string; tail?: number; since?: string }) =>
@@ -122,6 +134,8 @@ export function createApi(http: Http) {
       request({ method: "PATCH", path: `${project(id)}/domains/${seg(hostname)}`, body: input, schema: domainSchema }),
     removeDomain: (id: string, hostname: string) =>
       request({ method: "DELETE", path: `${project(id)}/domains/${seg(hostname)}`, schema: null }),
+    batchDomains: (id: string, action: DomainBatchAction, hostnames: string[]) =>
+      request({ method: "POST", path: `${project(id)}/domains/batch`, body: { action, hostnames }, schema: batchResultSchema }),
 
     // App database
     getDatabase: (id: string) => request({ method: "GET", path: `${project(id)}/database`, schema: databaseSchema }),
@@ -137,6 +151,8 @@ export function createApi(http: Http) {
       request({ method: "PUT", path: `${project(id)}/auth/providers/${seg(provider)}`, body: input, schema: authConfigSchema }),
     removeAuthProvider: (id: string, provider: AuthProvider) =>
       request({ method: "DELETE", path: `${project(id)}/auth/providers/${seg(provider)}`, schema: null }),
+    batchAuthProviders: (id: string, action: "remove", providers: string[]) =>
+      request({ method: "POST", path: `${project(id)}/auth/providers/batch`, body: { action, providers }, schema: batchResultSchema }),
   };
 }
 

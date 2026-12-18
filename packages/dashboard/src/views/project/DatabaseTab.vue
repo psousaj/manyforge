@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { DatabaseIcon } from "@lucide/vue";
+import { BookOpenIcon, DatabaseIcon, ExternalLinkIcon } from "@lucide/vue";
 import { useForm } from "vee-validate";
 import { computed, watch } from "vue";
 import { api } from "@/api";
-import CopyButton from "@/components/CopyButton.vue";
+import CodeBlock from "@/components/CodeBlock.vue";
+import CopyValue from "@/components/CopyValue.vue";
 import FormField from "@/components/FormField.vue";
 import MeterBar from "@/components/MeterBar.vue";
 import QueryState from "@/components/QueryState.vue";
@@ -14,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { keys, useAction, useDatabase } from "@/composables/queries";
 import { databaseQuotaSchema } from "@/forms/schemas";
 import { zodForm } from "@/forms/typed-schema";
+import { databaseSnippet, poolSize } from "@/lib/database-guide";
 import { formatBytes, percent } from "@/lib/format";
 import { useConfirmStore } from "@/stores/confirm";
 
@@ -68,7 +70,7 @@ const submitQuota = handleSubmit(async ({ quotaBytes }) => {
 </script>
 
 <template>
-  <div class="grid gap-6">
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-6">
     <SectionHeader title="Banco de dados" description="O PostgreSQL do projeto. A senha nunca aparece: o endereço mostrado é mascarado." />
 
     <QueryState :loading="database.isPending.value" :error="database.error.value" :rows="3" @retry="database.refetch()">
@@ -83,7 +85,7 @@ const submitQuota = handleSubmit(async ({ quotaBytes }) => {
       <div v-else class="grid gap-4">
         <section class="bg-card grid gap-3 rounded-lg border p-4">
           <div class="flex flex-wrap items-center gap-3">
-            <code class="font-mono text-sm font-medium">{{ db.name }}</code>
+            <code class="min-w-0 truncate font-mono text-sm font-medium" :title="db.name">{{ db.name }}</code>
             <StateBadge :state="db.state" />
           </div>
           <p v-if="db.state === 'suspended'" class="border-warning/40 bg-warning/10 rounded-md border px-3 py-2 text-sm">
@@ -101,9 +103,9 @@ const submitQuota = handleSubmit(async ({ quotaBytes }) => {
             <p v-if="db.measurementStale" class="text-muted-foreground text-xs">Medição ausente ou com mais de 10 minutos.</p>
             <p v-if="db.quotaWarning" class="text-warning text-xs">Acima de 80% da cota.</p>
           </div>
-          <dl class="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-[auto_1fr]">
+          <dl class="grid grid-cols-[minmax(0,1fr)] gap-x-6 gap-y-2 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
             <dt class="text-muted-foreground">Endereço</dt>
-            <dd class="flex items-center gap-1"><code class="font-mono text-xs break-all">{{ db.url }}</code><CopyButton :value="db.url" label="Copiar endereço mascarado" /></dd>
+            <dd class="min-w-0"><CopyValue :value="db.url" label="Copiar endereço mascarado" /></dd>
             <dt class="text-muted-foreground">Variável</dt>
             <dd><code class="font-mono text-xs">{{ db.envName }}</code></dd>
             <dt class="text-muted-foreground">Conexões</dt>
@@ -113,14 +115,30 @@ const submitQuota = handleSubmit(async ({ quotaBytes }) => {
 
         <section class="bg-card grid gap-3 rounded-lg border p-4">
           <SectionHeader title="Cota" description="Soma das cotas de todos os bancos: no máximo 10 GiB." />
-          <form class="flex flex-wrap items-start gap-3" novalidate @submit="submitQuota">
+          <form class="grid gap-3 sm:flex sm:flex-wrap sm:items-start" novalidate @submit="submitQuota">
             <FormField id="db-quota" v-slot="{ describedby, invalid }" label="Nova cota (MiB)" :error="errors.quotaMiB">
-              <Input id="db-quota" v-model="quotaMiB" v-bind="quotaAttrs" type="number" min="1" inputmode="numeric" class="w-40" :aria-invalid="invalid || undefined" :aria-describedby="describedby" />
+              <Input id="db-quota" v-model="quotaMiB" v-bind="quotaAttrs" type="number" min="1" inputmode="numeric" class="w-40 max-sm:w-full" :aria-invalid="invalid || undefined" :aria-describedby="describedby" />
             </FormField>
-            <Button type="submit" variant="outline" class="mt-5.5" :disabled="setQuota.isPending.value">Mudar cota</Button>
+            <Button type="submit" variant="outline" class="sm:mt-5.5" :disabled="setQuota.isPending.value">Mudar cota</Button>
           </form>
         </section>
       </div>
     </QueryState>
+
+    <section class="bg-card grid gap-3 rounded-lg border p-4 text-sm" aria-labelledby="db-guide-title">
+      <h2 id="db-guide-title" class="flex items-center gap-2 text-base font-semibold"><BookOpenIcon class="size-4" aria-hidden="true" />Como o app usa o banco</h2>
+      <ol class="grid list-decimal gap-2 pl-5 marker:font-medium">
+        <li>Só apps dinâmicos (Astro SSR, Elysia) usam o banco; um site estático não tem servidor. Crie o banco <strong class="font-medium">antes</strong> de implantar: a variável é entregue quando a instância do app é criada.</li>
+        <li>O app lê <code class="bg-muted rounded px-1 font-mono text-xs">process.env.DATABASE_URL</code>. Ela aparece como “gerenciada” em Env e não pode ser definida nem lida lá; a senha nunca aparece.</li>
+        <li>Crie ou migre o esquema ao iniciar, no padrão expandir e contrair: acrescente antes de usar e só remova o que nenhum release usa. Reverter um release volta o artefato, não o banco.</li>
+        <li>Use um pool de no máximo {{ poolSize(db?.connectionLimit) }} conexões. Cada consulta tem limite de 30 s.</li>
+        <li><strong class="font-medium">Previews e produção usam o mesmo banco.</strong> Na primeira publicação ele é esvaziado uma única vez: o que os previews gravaram se perde.</li>
+        <li>Os usuários do Auth não ficam aqui (ficam num banco separado da ManyForge). Para ligar dados a um usuário, guarde o <code class="bg-muted rounded px-1 font-mono text-xs">userId</code> que o app recebe no cabeçalho <code class="bg-muted rounded px-1 font-mono text-xs">x-manyforge-auth-user</code>.</li>
+      </ol>
+      <CodeBlock :code="databaseSnippet(db?.connectionLimit)" label="conectar ao banco" language="ts" />
+      <a href="/docs/agent-guide#a-database-for-a-dynamic-app" target="_blank" rel="noopener" class="text-primary inline-flex min-h-11 w-fit items-center gap-1 underline-offset-4 hover:underline sm:min-h-0">
+        Guia do agente: banco para app dinâmico<ExternalLinkIcon class="size-3.5" aria-hidden="true" />
+      </a>
+    </section>
   </div>
 </template>

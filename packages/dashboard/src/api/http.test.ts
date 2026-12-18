@@ -213,3 +213,46 @@ describe("app wiring", () => {
     }
   });
 });
+
+describe("batch routes and the env secret flag", () => {
+  const ok = (ids: string[]) => json(200, { results: ids.map((id) => ({ id, ok: true })) });
+
+  it("each list posts its batch body to its own route and parses per-item results", async () => {
+    const { api, calls } = setup((call) => ok(Object.values(JSON.parse(call.init.body as string)).find(Array.isArray) as string[]));
+    await api.batchPreviews("prj_1", "revoke_access", ["a", "b"]);
+    await api.batchDomains("prj_1", "remove", ["www.x.com.br"]);
+    await api.batchAuthProviders("prj_1", "remove", ["github"]);
+    const result = await api.batchSetGroup(["prj_1", "prj_2"], null);
+    expect(calls.map((c) => `${c.init.method} ${c.url}`)).toEqual([
+      "POST /v1/projects/prj_1/previews/batch",
+      "POST /v1/projects/prj_1/domains/batch",
+      "POST /v1/projects/prj_1/auth/providers/batch",
+      "POST /v1/projects/batch",
+    ]);
+    expect(calls.map((c) => JSON.parse(c.init.body as string))).toEqual([
+      { action: "revoke_access", previewIds: ["a", "b"] },
+      { action: "remove", hostnames: ["www.x.com.br"] },
+      { action: "remove", providers: ["github"] },
+      { action: "set_group", projectIds: ["prj_1", "prj_2"], group: null },
+    ]);
+    expect(result.results).toEqual([{ id: "prj_1", ok: true }, { id: "prj_2", ok: true }]);
+  });
+
+  it("a per-item failure keeps its code", async () => {
+    const { api } = setup(() => json(200, { results: [{ id: "a", ok: false, error: { code: "preview_not_found", message: "gone" } }] }));
+    expect((await api.batchPreviews("prj_1", "delete", ["a"])).results[0]?.error?.code).toBe("preview_not_found");
+  });
+
+  it("env PATCH carries the object form, unset and the secret map as given", async () => {
+    const scopes = { scopes: [], updated: ["production"], rollout: null };
+    const { api, calls } = setup(() => json(200, scopes));
+    await api.updateEnv("prj_1", { scope: "production", set: { A: { value: "1", secret: false }, B: "2" }, unset: ["C"], secret: { D: true }, expectedRevision: 4 });
+    expect(JSON.parse(calls[0]!.init.body as string)).toEqual({
+      scope: "production",
+      set: { A: { value: "1", secret: false }, B: "2" },
+      unset: ["C"],
+      secret: { D: true },
+      expectedRevision: 4,
+    });
+  });
+});

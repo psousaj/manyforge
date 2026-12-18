@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ArrowLeftIcon, ExternalLinkIcon } from "@lucide/vue";
-import { computed } from "vue";
-import CopyButton from "@/components/CopyButton.vue";
+import { ArrowLeftIcon } from "@lucide/vue";
+import { computed, nextTick, ref, watch } from "vue";
+import { useRoute } from "vue-router";
+import CopyValue from "@/components/CopyValue.vue";
 import QueryState from "@/components/QueryState.vue";
 import { useProject, useReleases } from "@/composables/queries";
 import { cn } from "@/lib/utils";
@@ -22,11 +23,27 @@ const tabs = [
   { name: "project-auth", label: "Auth" },
   { name: "project-settings", label: "Configurações" },
 ] as const;
+
+/** On a phone the tab strip scrolls sideways: keep the current tab in view (on arrival and after every switch). */
+const route = useRoute();
+const tabStrip = ref<HTMLElement | null>(null);
+watch(
+  [() => route.name, tabStrip],
+  async () => {
+    await nextTick();
+    const active = tabStrip.value?.querySelector<HTMLElement>('[aria-current="page"]');
+    const strip = tabStrip.value;
+    if (!active || !strip) return;
+    const left = active.offsetLeft - strip.clientWidth / 2 + active.offsetWidth / 2;
+    strip.scrollTo({ left: Math.max(0, left) });
+  },
+  { immediate: true },
+);
 </script>
 
 <template>
-  <div class="grid gap-5">
-    <RouterLink :to="{ name: 'projects' }" class="text-muted-foreground hover:text-foreground inline-flex w-fit items-center gap-1 text-sm">
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-5">
+    <RouterLink :to="{ name: 'projects' }" class="text-muted-foreground hover:text-foreground inline-flex w-fit items-center gap-1 text-sm max-sm:min-h-11">
       <ArrowLeftIcon class="size-4" aria-hidden="true" />Projetos
     </RouterLink>
 
@@ -36,28 +53,26 @@ const tabs = [
         <p class="text-muted-foreground mt-1">Ele pode ter sido apagado. Confira o id na lista de projetos.</p>
       </div>
       <template v-else-if="project">
-        <header class="grid gap-1">
+        <header class="grid grid-cols-[minmax(0,1fr)] gap-1">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
             <h1 class="text-xl font-semibold tracking-tight break-all">{{ project.name || "Sem nome" }}</h1>
             <span v-if="project.group" class="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs">grupo {{ project.group }}</span>
           </div>
-          <div class="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-            <span class="inline-flex items-center gap-0.5"><code class="font-mono text-xs">{{ project.id }}</code><CopyButton :value="project.id" label="Copiar id do projeto" /></span>
-            <a v-if="siteUrl" :href="siteUrl" target="_blank" rel="noopener noreferrer" class="hover:text-foreground inline-flex items-center gap-1 underline-offset-4 hover:underline">
-              {{ siteUrl }}<ExternalLinkIcon class="size-3.5" aria-hidden="true" />
-            </a>
+          <div class="text-muted-foreground flex min-w-0 flex-wrap items-center gap-x-4 gap-y-0 text-sm">
+            <CopyValue :value="project.id" label="Copiar id do projeto" />
+            <CopyValue v-if="siteUrl" :value="siteUrl" :href="siteUrl" label="Copiar endereço do site" class="hover:text-foreground" />
           </div>
         </header>
 
-        <nav aria-label="Seções do projeto" class="-mx-1 overflow-x-auto border-b">
-          <ul class="flex min-w-max gap-1 px-1">
+        <nav ref="tabStrip" aria-label="Seções do projeto" class="-mx-4 overflow-x-auto overscroll-x-contain border-b [scrollbar-width:thin] sm:-mx-1">
+          <ul class="flex min-w-max gap-1 px-3 sm:px-1">
             <li v-for="tab in tabs" :key="tab.name">
               <RouterLink v-slot="{ href, navigate, isActive }" :to="{ name: tab.name, params: { id } }" custom>
                 <a
                   :href="href"
                   :aria-current="isActive ? 'page' : undefined"
                   :class="cn(
-                    '-mb-px inline-block border-b-2 px-3 py-2 text-sm font-medium outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 rounded-t-md',
+                    '-mb-px inline-flex items-center border-b-2 px-3 py-2 text-sm font-medium max-sm:min-h-11 outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 rounded-t-md',
                     isActive ? 'border-primary text-foreground' : 'text-muted-foreground hover:text-foreground border-transparent',
                   )"
                   @click="navigate"

@@ -61,7 +61,7 @@ function previewOf(d: string): void {
 </script>
 
 <template>
-  <div class="grid gap-6">
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-6">
     <section class="bg-card grid gap-3 rounded-lg border p-4">
       <SectionHeader title="Em produção" />
       <QueryState :loading="releases.isPending.value" :error="releases.error.value" :rows="1" @retry="releases.refetch()">
@@ -125,7 +125,25 @@ function previewOf(d: string): void {
         empty-text="A primeira publicação aparece aqui."
         @retry="releases.refetch()"
       >
-        <div class="bg-card overflow-x-auto rounded-lg border">
+        <!-- Phones: one card per change, its action in the card. -->
+        <ol class="grid gap-2 md:hidden" aria-label="Histórico de releases">
+          <li v-for="h in releases.data.value?.history ?? []" :key="h.seq" class="bg-card grid gap-2 rounded-lg border p-3 text-sm">
+            <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+              <p>
+                <span class="font-medium tabular-nums">#{{ h.seq }}</span>
+                {{ ACTIONS[h.action] ?? h.action }}
+                <span v-if="h.action === 'publish'" class="text-muted-foreground text-xs">{{ SOURCES[h.source] ?? h.source }}</span>
+              </p>
+              <span class="text-muted-foreground text-xs">{{ formatDateTime(h.at) }}</span>
+            </div>
+            <DigestText :digest="h.digest" />
+            <p v-if="h.seq === current?.seq" class="text-success text-xs font-medium">no ar</p>
+            <Button v-else-if="h.digest !== current?.digest && newestOfDigest.has(h.seq)" size="sm" variant="outline" class="w-full" :disabled="busy" @click="rollback(h.digest)">
+              <Undo2Icon aria-hidden="true" />Reverter para esta
+            </Button>
+          </li>
+        </ol>
+        <div class="bg-card hidden overflow-x-auto rounded-lg border md:block">
           <Table>
             <TableHeader>
               <TableRow>

@@ -106,6 +106,22 @@
     @apply bg-background text-foreground font-sans antialiased;
     font-feature-settings: "tnum" 1;
   }
+  /*
+   * A grid without a column template gets one track that may shrink below its content
+   * (minmax(0, 1fr)) instead of an implicit `auto` track sized by the longest unbreakable value:
+   * a long URL, digest or textarea then truncates or wraps instead of widening the page on a
+   * phone. Any `grid-cols-*` utility (utilities layer) still wins, at every breakpoint.
+   */
+  :where(.grid) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  /*
+   * While a sticky bulk-action bar is on screen, scrolling to a control (keyboard focus,
+   * scrollIntoView) stops above the bar instead of leaving the control under it.
+   */
+  html:has([data-bulk-bar]) {
+    scroll-padding-bottom: 9rem;
+  }
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,

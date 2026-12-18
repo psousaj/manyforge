@@ -232,12 +232,20 @@ export type Logs = z.output<typeof logsSchema>;
 
 // Environment --------------------------------------------------------------------------------------
 
+/**
+ * One variable of a scope. `value` comes only for a non-secret variable; a secret one never has it.
+ * Servers older than the secret flag do not send `variables` at all (see `scopeVariables`).
+ */
+export const envVariableSchema = z.object({ name: z.string(), secret: z.boolean(), value: z.string().optional() });
+export type EnvVariableRow = z.output<typeof envVariableSchema>;
+
 export const envScopeSchema = z.object({
   scope: z.enum(["preview", "production"]),
   revision: z.number().int(),
   updatedAt: iso.nullable(),
   names: z.array(z.string()),
   managed: z.array(z.string()).optional().default([]),
+  variables: z.array(envVariableSchema).optional(),
 });
 export type EnvScope = z.output<typeof envScopeSchema>;
 
@@ -317,3 +325,17 @@ export const authConfigSchema = z.object({
   callbackUrls: z.record(z.string(), z.string()),
 });
 export type AuthConfig = z.output<typeof authConfigSchema>;
+
+// Batch actions -------------------------------------------------------------------------------------
+
+/** Every `.../batch` route answers one outcome per requested id, in request order (not atomic). */
+export const batchResultSchema = z.object({
+  results: z.array(
+    z.object({
+      id: z.string(),
+      ok: z.boolean(),
+      error: z.object({ code: z.string(), message: z.string() }).optional(),
+    }),
+  ),
+});
+export type BatchResult = z.output<typeof batchResultSchema>;

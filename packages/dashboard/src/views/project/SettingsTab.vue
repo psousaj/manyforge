@@ -68,7 +68,7 @@ async function askDelete(): Promise<void> {
 </script>
 
 <template>
-  <div class="grid gap-6">
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-6">
     <section class="bg-card grid gap-4 rounded-lg border p-4">
       <SectionHeader title="Identificação" description="O grupo é só um rótulo para somar o uso de recursos; projetos do mesmo grupo não compartilham nada." />
       <form class="grid gap-4 sm:max-w-md" novalidate @submit="submit">

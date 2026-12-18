@@ -135,3 +135,17 @@ describe("VeeValidate adapter", () => {
     expect(result.errors[0]!.errors.length).toBeGreaterThan(0);
   });
 });
+
+describe("bulk and secret additions", () => {
+  it("bulk group: a slug, or empty to clear (null)", async () => {
+    const { bulkGroupSchema } = await import("./schemas");
+    expect(bulkGroupSchema.parse({ group: " clinicare " })).toEqual({ group: "clinicare" });
+    expect(bulkGroupSchema.parse({ group: "" })).toEqual({ group: null });
+    expect(bulkGroupSchema.safeParse({ group: "Clinica" }).success).toBe(false);
+  });
+
+  it("env rows are secret unless said otherwise", () => {
+    const parsed = envSetSchema.parse({ scope: "preview", rows: [{ name: "A", value: "1" }, { name: "B", value: "2", secret: false }], apply: false });
+    expect(parsed.rows.map((r) => r.secret)).toEqual([true, false]);
+  });
+});

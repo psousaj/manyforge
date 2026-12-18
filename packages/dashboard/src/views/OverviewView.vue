@@ -27,7 +27,7 @@ const instancesPct = computed(() =>
 </script>
 
 <template>
-  <div class="grid gap-6">
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-6">
     <header class="flex flex-wrap items-end justify-between gap-3">
       <div>
         <h1 class="text-xl font-semibold tracking-tight">Visão geral</h1>
@@ -86,7 +86,17 @@ const instancesPct = computed(() =>
           <div v-if="data.groups.length === 0" class="text-muted-foreground rounded-md border border-dashed px-4 py-6 text-center text-sm">
             Nenhum projeto tem grupo. Defina um em Projeto → Configurações.
           </div>
-          <div v-else class="bg-card rounded-lg border">
+          <ul v-else class="grid gap-2 md:hidden" aria-label="Grupos">
+            <li v-for="g in data.groups" :key="g.group" class="bg-card grid gap-1 rounded-lg border p-3 text-sm">
+              <p class="font-medium break-all">{{ g.group }}</p>
+              <dl class="text-muted-foreground grid grid-cols-3 gap-2 text-xs">
+                <div><dt>Projetos</dt><dd class="text-foreground text-sm tabular-nums">{{ g.projectIds.length }}</dd></div>
+                <div><dt>Instâncias</dt><dd class="text-foreground text-sm tabular-nums">{{ g.instances }}</dd></div>
+                <div><dt>Memória</dt><dd class="text-foreground text-sm tabular-nums">{{ formatMiB(g.memoryMiB) }}</dd></div>
+              </dl>
+            </li>
+          </ul>
+          <div v-if="data.groups.length > 0" class="bg-card hidden rounded-lg border md:block">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -113,7 +123,23 @@ const instancesPct = computed(() =>
           <div v-if="data.instances.length === 0" class="text-muted-foreground rounded-md border border-dashed px-4 py-6 text-center text-sm">
             Nenhuma instância rodando.
           </div>
-          <div v-else class="bg-card overflow-x-auto rounded-lg border">
+          <ul v-else class="grid gap-2 md:hidden" aria-label="Instâncias">
+            <li v-for="i in data.instances" :key="i.id" class="bg-card grid gap-1.5 rounded-lg border p-3 text-sm">
+              <div class="flex min-w-0 items-center justify-between gap-2">
+                <RouterLink :to="{ name: 'project-releases', params: { id: i.projectId } }" class="flex min-h-11 min-w-0 items-center truncate font-medium underline-offset-4 hover:underline">
+                  {{ projectName(i.projectId) ?? i.projectId }}
+                </RouterLink>
+                <StateBadge :state="i.state" />
+              </div>
+              <div class="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                <span>{{ i.kind === "production" ? "produção" : "preview" }}</span>
+                <span v-if="i.group">{{ i.group }}</span>
+                <span>usado {{ formatRelative(i.lastUsedAt) }}</span>
+              </div>
+              <DigestText :digest="i.digest" />
+            </li>
+          </ul>
+          <div v-if="data.instances.length > 0" class="bg-card hidden overflow-x-auto rounded-lg border md:block">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -146,7 +172,7 @@ const instancesPct = computed(() =>
           <SectionHeader title="Implantações em andamento" />
           <ul class="bg-card divide-y rounded-lg border text-sm">
             <li v-for="r in data.unfinishedRollouts" :key="r.rolloutId" class="flex flex-wrap items-center gap-3 px-4 py-2">
-              <RouterLink :to="{ name: 'project-releases', params: { id: r.projectId } }" class="font-medium underline-offset-4 hover:underline">
+              <RouterLink :to="{ name: 'project-releases', params: { id: r.projectId } }" class="min-w-0 font-medium break-all underline-offset-4 hover:underline max-sm:flex max-sm:min-h-11 max-sm:items-center">
                 {{ projectName(r.projectId) ?? r.projectId }}
               </RouterLink>
               <span class="text-muted-foreground">{{ ROLLOUT_KINDS[r.kind] ?? r.kind }}</span>

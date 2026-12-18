@@ -3,7 +3,7 @@ import { createHttp } from "./http";
 import { type PreparedArtifact, type UploadOptions, uploadArtifact as sendArtifact } from "./upload";
 
 export { ApiError, isApiError } from "./http";
-export type { Api, EnvPatch, EnvScopeArg } from "./client";
+export type { Api, DomainBatchAction, EnvPatch, EnvScopeArg, EnvSetValue, PreviewBatchAction } from "./client";
 
 let unauthorizedHandler: () => void = () => undefined;
 

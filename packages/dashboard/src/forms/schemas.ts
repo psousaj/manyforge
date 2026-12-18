@@ -53,6 +53,9 @@ export const projectSettingsSchema = z
   .object({ name: nameField, group: groupField })
   .transform(({ name, group }) => ({ name: name || null, group: group || null }));
 
+/** Bulk "definir grupo": an empty group takes the selected projects out of their groups (`null`). */
+export const bulkGroupSchema = z.object({ group: groupField }).transform(({ group }) => ({ group: group || null }));
+
 export const MAX_PREVIEW_HOURS = 168;
 export const createPreviewSchema = z
   .object({
@@ -97,6 +100,8 @@ export const envSetSchema = z
             .string()
             .refine((v) => !v.includes("\u0000"), "O valor não pode conter NUL")
             .refine((v) => utf8Bytes(v) <= 32 * 1024, "No máximo 32 KiB por valor"),
+          /** On by default: a variable is secret unless the operator says otherwise. */
+          secret: z.boolean().default(true),
         }),
       )
       .min(1, "Adicione ao menos uma variável")

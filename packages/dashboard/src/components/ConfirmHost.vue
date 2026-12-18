@@ -42,7 +42,7 @@ function confirm(): void {
           <AlertDialogDescription class="whitespace-pre-line">{{ store.pending.description }}</AlertDialogDescription>
         </AlertDialogHeader>
         <div v-if="store.pending.requireText" class="grid gap-2">
-          <Label for="confirm-text">
+          <Label for="confirm-text" class="block leading-relaxed">
             Digite <code class="bg-muted rounded px-1 font-mono text-xs break-all">{{ store.pending.requireText }}</code> para confirmar
           </Label>
           <Input id="confirm-text" v-model="typed" autocomplete="off" spellcheck="false" class="font-mono text-sm" />

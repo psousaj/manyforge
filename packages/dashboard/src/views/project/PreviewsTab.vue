@@ -7,11 +7,13 @@ import { toast } from "vue-sonner";
 import { api } from "@/api";
 import type { CreatedPreview, PreviewRow, UploadedArtifact } from "@/api/schemas";
 import ArtifactUploader from "@/components/ArtifactUploader.vue";
+import BulkBar from "@/components/BulkBar.vue";
 import CopyButton from "@/components/CopyButton.vue";
 import DigestText from "@/components/DigestText.vue";
 import FormField from "@/components/FormField.vue";
 import QueryState from "@/components/QueryState.vue";
 import SectionHeader from "@/components/SectionHeader.vue";
+import SelectBox from "@/components/SelectBox.vue";
 import StateBadge from "@/components/StateBadge.vue";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -20,9 +22,11 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { keys, useAction, usePreviews } from "@/composables/queries";
 import { useReleaseActions } from "@/composables/release-actions";
+import { useBulkRun, useSelection } from "@/composables/selection";
 import { MAX_PREVIEW_HOURS, createPreviewSchema } from "@/forms/schemas";
 import { zodForm } from "@/forms/typed-schema";
 import { toastError } from "@/lib/errors";
+import { listForConfirm } from "@/lib/bulk";
 import { formatRelative, shortDigest } from "@/lib/format";
 import { useConfirmStore } from "@/stores/confirm";
 
@@ -145,10 +149,51 @@ async function askDelete(p: Addressable): Promise<void> {
 }
 
 const canRestart = (p: PreviewRow) => p.instance !== null && ["paused", "failed", "unavailable"].includes(p.instance.state);
+
+// Bulk -------------------------------------------------------------------------------------------------
+
+const selectable = computed(() => sorted.value.filter(addressable).map((p) => p.previewId));
+const selection = useSelection(selectable);
+const bulk = useBulkRun();
+const chosen = computed(() => sorted.value.filter((p): p is Addressable => addressable(p) && selection.has(p.previewId)));
+const restartable = computed(() => chosen.value.filter((p) => canRestart(p) && !isExpired(p)));
+
+async function bulkAction(action: "delete" | "revoke_access" | "restart"): Promise<void> {
+  const targets = action === "restart" ? restartable.value : chosen.value;
+  const ids = targets.map((p) => p.previewId);
+  if (ids.length === 0) return;
+  if (action !== "restart") {
+    const ok = await confirm.ask(
+      action === "delete"
+        ? {
+            title: ids.length === 1 ? "Apagar 1 preview?" : `Apagar ${ids.length} previews?`,
+            description: `Os endereços param de funcionar e as aprovações desses digests são retiradas. Não dá para desfazer.\n\n${listForConfirm(ids)}`,
+            confirmLabel: "Apagar previews",
+            destructive: true,
+          }
+        : {
+            title: ids.length === 1 ? "Revogar os links de 1 preview?" : `Revogar os links de ${ids.length} previews?`,
+            description: `Todo link ?k= já enviado desses previews para de funcionar. Eles continuam existindo e aprovados.\n\n${listForConfirm(ids)}`,
+            confirmLabel: "Revogar links",
+            destructive: true,
+          },
+    );
+    if (!ok) return;
+  }
+  const words = { delete: ["Apagados", "Apagando"], revoke_access: ["Links revogados", "Revogando links de"], restart: ["Reiniciados", "Reiniciando"] } as const;
+  await bulk.run({
+    verb: words[action][0],
+    progress: words[action][1],
+    ids,
+    send: (batch) => api.batchPreviews(props.id, action, batch),
+    invalidate: invalidate(),
+    onSucceeded: (done) => selection.remove(done),
+  });
+}
 </script>
 
 <template>
-  <div class="grid gap-4">
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-4">
     <SectionHeader title="Previews" description="Endereços temporários para o cliente aprovar uma versão antes da publicação.">
       <Button size="sm" variant="outline" @click="openCreate({ upload: true })"><UploadIcon aria-hidden="true" />Enviar e criar preview</Button>
       <Button size="sm" @click="openCreate()"><PlusIcon aria-hidden="true" />Criar preview</Button>
@@ -162,67 +207,144 @@ const canRestart = (p: PreviewRow) => p.instance !== null && ["paused", "failed"
       empty-text="Crie um preview a partir de um digest enviado para o cliente aprovar."
       @retry="previews.refetch()"
     >
-      <div class="bg-card overflow-x-auto rounded-lg border">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Preview</TableHead>
-              <TableHead>Digest</TableHead>
-              <TableHead>Instância</TableHead>
-              <TableHead>Expira</TableHead>
-              <TableHead class="text-right"><span class="sr-only">Ações</span></TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            <TableRow v-for="(p, index) in sorted" :key="p.previewId ?? `legacy-${index}`" :class="isExpired(p) ? 'opacity-60' : ''">
-              <TableCell class="max-w-72">
+      <div class="grid gap-3">
+        <div v-if="selectable.length > 0" class="flex items-center gap-3 px-1">
+          <SelectBox :model-value="selection.allState.value" label="Selecionar todos os previews" text="Selecionar todos" @update:model-value="selection.toggleAll()" />
+        </div>
+
+        <!-- Phones and small tablets: one card per preview, its actions in the card. -->
+        <ul class="grid gap-2 md:hidden" aria-label="Previews">
+          <li
+            v-for="(p, index) in sorted"
+            :key="p.previewId ?? `legacy-${index}`"
+            class="bg-card grid gap-2 rounded-lg border p-3 text-sm"
+            :class="[isExpired(p) ? 'opacity-70' : '', addressable(p) && selection.has(p.previewId) ? 'border-primary ring-primary/30 ring-2' : '']"
+          >
+            <div class="flex min-w-0 items-start gap-2">
+              <SelectBox v-if="addressable(p)" :model-value="selection.has(p.previewId)" :label="`Selecionar ${p.previewId}`" class="-my-2.5 -ml-1 shrink-0" @update:model-value="selection.set(p.previewId, $event)" />
+              <div class="min-w-0 flex-1">
                 <template v-if="addressable(p)">
                   <p class="truncate font-medium">{{ p.previewId }}</p>
-                  <p class="text-muted-foreground truncate font-mono text-xs">{{ p.url }}</p>
+                  <p class="text-muted-foreground truncate font-mono text-xs" :title="p.url ?? undefined">{{ p.url }}</p>
                 </template>
-                <p v-else class="text-muted-foreground text-sm">Preview antigo sem id (expira sozinho)</p>
-              </TableCell>
-              <TableCell>
-                <DigestText :digest="p.digest" />
-                <span v-if="p.digest === liveDigest" class="text-success ml-1 text-xs font-medium">no ar</span>
-              </TableCell>
-              <TableCell><StateBadge :state="isExpired(p) ? 'expired' : (p.instance?.state ?? 'static')" /></TableCell>
-              <TableCell class="text-muted-foreground whitespace-nowrap">{{ formatRelative(p.expiresAt) }}</TableCell>
-              <TableCell class="text-right">
-                <div v-if="addressable(p)" class="flex items-center justify-end gap-1">
-                  <Button v-if="!isExpired(p)" size="xs" variant="outline" @click="openPreview(p)">
-                    <ExternalLinkIcon aria-hidden="true" />Abrir
-                  </Button>
-                  <DropdownMenu>
-                    <DropdownMenuTrigger as-child>
-                      <Button size="icon-xs" variant="ghost" :aria-label="`Mais ações de ${p.previewId}`"><EllipsisIcon aria-hidden="true" /></Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem v-if="p.digest !== liveDigest" @select="publish(p.digest)">
-                        <RocketIcon aria-hidden="true" />Publicar este digest
-                      </DropdownMenuItem>
-                      <DropdownMenuItem v-if="!isExpired(p)" @select="copyAccessLink(p)">
-                        <LinkIcon aria-hidden="true" />Copiar link de acesso
-                      </DropdownMenuItem>
-                      <DropdownMenuItem v-if="canRestart(p) && !isExpired(p)" @select="restart.mutate(p.previewId)">
-                        <RotateCwIcon aria-hidden="true" />Reiniciar instância
-                      </DropdownMenuItem>
-                      <DropdownMenuItem v-if="!isExpired(p)" @select="askRevoke(p)">
-                        <ShieldOffIcon aria-hidden="true" />Revogar links de acesso
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem variant="destructive" @select="askDelete(p)">
-                        <Trash2Icon aria-hidden="true" />Apagar preview
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </div>
-              </TableCell>
-            </TableRow>
-          </TableBody>
-        </Table>
+                <p v-else class="text-muted-foreground">Preview antigo sem id (expira sozinho)</p>
+              </div>
+              <StateBadge :state="isExpired(p) ? 'expired' : (p.instance?.state ?? 'static')" />
+            </div>
+            <div class="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+              <DigestText :digest="p.digest" />
+              <span v-if="p.digest === liveDigest" class="text-success font-medium">no ar</span>
+              <span>expira {{ formatRelative(p.expiresAt) }}</span>
+            </div>
+            <div v-if="addressable(p)" class="flex flex-wrap items-center justify-end gap-2 border-t pt-2">
+              <Button v-if="!isExpired(p)" size="sm" variant="outline" class="flex-1" @click="openPreview(p)">
+                <ExternalLinkIcon aria-hidden="true" />Abrir
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger as-child>
+                  <Button size="sm" variant="outline" :aria-label="`Mais ações de ${p.previewId}`"><EllipsisIcon aria-hidden="true" />Ações</Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem v-if="p.digest !== liveDigest" @select="publish(p.digest)"><RocketIcon aria-hidden="true" />Publicar este digest</DropdownMenuItem>
+                  <DropdownMenuItem v-if="!isExpired(p)" @select="copyAccessLink(p)"><LinkIcon aria-hidden="true" />Copiar link de acesso</DropdownMenuItem>
+                  <DropdownMenuItem v-if="canRestart(p) && !isExpired(p)" @select="restart.mutate(p.previewId)"><RotateCwIcon aria-hidden="true" />Reiniciar instância</DropdownMenuItem>
+                  <DropdownMenuItem v-if="!isExpired(p)" @select="askRevoke(p)"><ShieldOffIcon aria-hidden="true" />Revogar links de acesso</DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem variant="destructive" @select="askDelete(p)"><Trash2Icon aria-hidden="true" />Apagar preview</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </li>
+        </ul>
+
+        <div class="bg-card hidden overflow-x-auto rounded-lg border md:block">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead class="w-10"><span class="sr-only">Seleção</span></TableHead>
+                <TableHead>Preview</TableHead>
+                <TableHead>Digest</TableHead>
+                <TableHead>Instância</TableHead>
+                <TableHead>Expira</TableHead>
+                <TableHead class="text-right"><span class="sr-only">Ações</span></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow
+                v-for="(p, index) in sorted"
+                :key="p.previewId ?? `legacy-${index}`"
+                :class="isExpired(p) ? 'opacity-60' : ''"
+                :data-state="addressable(p) && selection.has(p.previewId) ? 'selected' : undefined"
+              >
+                <TableCell>
+                  <SelectBox v-if="addressable(p)" :model-value="selection.has(p.previewId)" :label="`Selecionar ${p.previewId}`" @update:model-value="selection.set(p.previewId, $event)" />
+                </TableCell>
+                <TableCell class="max-w-72">
+                  <template v-if="addressable(p)">
+                    <p class="truncate font-medium">{{ p.previewId }}</p>
+                    <p class="text-muted-foreground truncate font-mono text-xs">{{ p.url }}</p>
+                  </template>
+                  <p v-else class="text-muted-foreground text-sm">Preview antigo sem id (expira sozinho)</p>
+                </TableCell>
+                <TableCell>
+                  <DigestText :digest="p.digest" />
+                  <span v-if="p.digest === liveDigest" class="text-success ml-1 text-xs font-medium">no ar</span>
+                </TableCell>
+                <TableCell><StateBadge :state="isExpired(p) ? 'expired' : (p.instance?.state ?? 'static')" /></TableCell>
+                <TableCell class="text-muted-foreground whitespace-nowrap">{{ formatRelative(p.expiresAt) }}</TableCell>
+                <TableCell class="text-right">
+                  <div v-if="addressable(p)" class="flex items-center justify-end gap-1">
+                    <Button v-if="!isExpired(p)" size="xs" variant="outline" @click="openPreview(p)">
+                      <ExternalLinkIcon aria-hidden="true" />Abrir
+                    </Button>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger as-child>
+                        <Button size="icon-xs" variant="ghost" :aria-label="`Mais ações de ${p.previewId}`"><EllipsisIcon aria-hidden="true" /></Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem v-if="p.digest !== liveDigest" @select="publish(p.digest)">
+                          <RocketIcon aria-hidden="true" />Publicar este digest
+                        </DropdownMenuItem>
+                        <DropdownMenuItem v-if="!isExpired(p)" @select="copyAccessLink(p)">
+                          <LinkIcon aria-hidden="true" />Copiar link de acesso
+                        </DropdownMenuItem>
+                        <DropdownMenuItem v-if="canRestart(p) && !isExpired(p)" @select="restart.mutate(p.previewId)">
+                          <RotateCwIcon aria-hidden="true" />Reiniciar instância
+                        </DropdownMenuItem>
+                        <DropdownMenuItem v-if="!isExpired(p)" @select="askRevoke(p)">
+                          <ShieldOffIcon aria-hidden="true" />Revogar links de acesso
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem variant="destructive" @select="askDelete(p)">
+                          <Trash2Icon aria-hidden="true" />Apagar preview
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                </TableCell>
+              </TableRow>
+            </TableBody>
+          </Table>
+        </div>
       </div>
     </QueryState>
+
+    <BulkBar
+      :count="selection.count.value"
+      :running="bulk.running.value"
+      :done="bulk.done.value"
+      :total="bulk.total.value"
+      :verb="bulk.verb.value"
+      :summary="bulk.summary.value"
+      @clear="selection.clear()"
+      @dismiss="bulk.dismiss()"
+    >
+      <Button size="sm" variant="outline" :disabled="restartable.length === 0" :title="restartable.length === 0 ? 'Nenhum selecionado está pausado, com falha ou indisponível' : undefined" @click="bulkAction('restart')">
+        <RotateCwIcon aria-hidden="true" />Reiniciar{{ restartable.length ? ` (${restartable.length})` : "" }}
+      </Button>
+      <Button size="sm" variant="outline" @click="bulkAction('revoke_access')"><ShieldOffIcon aria-hidden="true" />Revogar acesso</Button>
+      <Button size="sm" variant="destructive" @click="bulkAction('delete')"><Trash2Icon aria-hidden="true" />Apagar</Button>
+    </BulkBar>
 
     <Dialog v-model:open="createOpen">
       <DialogContent class="sm:max-w-lg">
