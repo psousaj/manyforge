@@ -119,6 +119,9 @@ describe("migration order", () => {
       "0025_project_deletion",
       "0026_artifact_runtime_memory",
       "0027_project_group",
+      "0028_project_name",
+      "0029_preview_id_listing",
+      "0030_dashboard_sessions",
     ]);
   });
 
@@ -162,7 +165,7 @@ describe("upgrade from a populated 0006 database", () => {
       expect(rowsAfter.every((r) => r.hold_reason === null)).toBe(true);
       const ownTrigger = (t: unknown) => {
         const name = (t as { name?: string }).name ?? "";
-        return !name.startsWith("oauth_") && !name.startsWith("artifact_runtimes_") && !name.startsWith("project_env_") && !name.startsWith("runtime_") && !name.startsWith("project_runtime_") && !name.startsWith("project_domains_") && !name.startsWith("previews_") && !name.startsWith("preview_access_codes_") && !name.startsWith("project_app_databases_") && !name.startsWith("preview_slug_reservations_") && !name.startsWith("managed_preview_retries_") && !name.startsWith("projects_") && name !== "project_auth_no_delete";
+        return !name.startsWith("oauth_") && !name.startsWith("artifact_runtimes_") && !name.startsWith("project_env_") && !name.startsWith("runtime_") && !name.startsWith("project_runtime_") && !name.startsWith("project_domains_") && !name.startsWith("previews_") && !name.startsWith("preview_access_codes_") && !name.startsWith("project_app_databases_") && !name.startsWith("preview_slug_reservations_") && !name.startsWith("managed_preview_retries_") && !name.startsWith("projects_") && !name.startsWith("dashboard_sessions_") && name !== "project_auth_no_delete";
       };
       expect(triggersOf(storage.sqlite).filter(ownTrigger)).toEqual(triggersBefore.filter(ownTrigger)); // 0008 and 0010-0015 only add their own triggers; 0017 rebuilds the previews table's triggers
 

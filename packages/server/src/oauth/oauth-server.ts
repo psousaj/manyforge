@@ -6,8 +6,8 @@
  *   ever used to build a URL, a redirect or a token audience.
  * - There is one human, the operator, who proves who they are with a password on the consent page.
  *   The password is verified against an argon2id hash, one verification at a time, and failures lock
- *   the login per address bucket, with a global ceiling and an operator unlock (see `LoginThrottles`).
- *   Nothing here stores or logs the password.
+ *   the login per address bucket, with a global ceiling and an operator unlock (see `OperatorLogin`,
+ *   which the dashboard session login shares, so there is one guard). Nothing here stores or logs the password.
  * - A pending authorization request lives in server memory behind an unguessable id carried by a
  *   `__Host-` cookie and echoed in the form (double submit), plus an `Origin` / `Sec-Fetch-Site` check.
  *   At most three password attempts are allowed per pending request.
@@ -21,13 +21,14 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { OAuthClientMetadataSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
-import { selectClientIp, type PeerInfo } from "@manyforge/gateway";
+import type { PeerInfo } from "@manyforge/gateway";
 import type { DeploymentStore, OAuthClient, OAuthStore } from "@manyforge/storage";
 import { json } from "../errors";
+import { limitKey, OperatorLogin, type LoginAttempt } from "../operator-login";
 import { OPERATOR_PASSWORD_MAX_LENGTH } from "../operator-password";
 import { BoundedBodyReader, deadline, UploadTimeoutError } from "../upload";
 import { consentPage, errorPage, pageHeaders, STYLESHEET, STYLESHEET_PATH } from "./html";
-import { LoginThrottles, SingleFlight, WindowLimiter } from "./limits";
+import { WindowLimiter } from "./limits";
 import { checkRedirectUri, withParams } from "./redirect";
 
 const MINUTE_MS = 60_000;
@@ -100,6 +101,11 @@ export type OAuthServerDeps = {
   /** Only consulted after the operator password is verified: the consent page never lists projects. */
   readonly projects: Pick<DeploymentStore, "projectExists">;
   readonly operatorPasswordHash: string;
+  /**
+   * The operator password guard (verification queue, lockout, audit, unlock). Pass the one the dashboard login uses so both share a
+   * single lockout; when absent one is built from `operatorPasswordHash`, `trustedProxies`, `limits` and `verifyPassword`.
+   */
+  readonly login?: OperatorLogin;
   /** Canonical IP literals of trusted reverse proxies. */
   readonly trustedProxies: ReadonlySet<string>;
   readonly now: () => number;
@@ -142,35 +148,6 @@ function safeEqual(a: string, b: string): boolean {
 
 function randomToken(bytes = 32): string {
   return randomBytes(bytes).toString("base64url");
-}
-
-/** Exact address for limits (IPv6 by /64), `undefined` when unknown. */
-function limitKey(ip: string | undefined): string {
-  if (ip === undefined) return "unknown";
-  const groups = ip.includes(":") ? expandIpv6(ip) : undefined;
-  return groups === undefined ? ip : groups.slice(0, 4).join(":");
-}
-
-/** Coarse bucket recorded in the audit log (IPv4 /24, IPv6 /48); never a full address. */
-function auditBucket(ip: string | undefined): string | undefined {
-  if (ip === undefined) return undefined;
-  if (!ip.includes(":")) {
-    const parts = ip.split(".");
-    return parts.length === 4 ? `${parts[0]}.${parts[1]}.${parts[2]}.0/24` : undefined;
-  }
-  const groups = expandIpv6(ip);
-  return groups === undefined ? undefined : `${groups.slice(0, 3).join(":")}::/48`;
-}
-
-function expandIpv6(ip: string): string[] | undefined {
-  if (ip.includes(".")) return undefined;
-  const halves = ip.split("::");
-  if (halves.length > 2) return undefined;
-  const head = halves[0] === "" || halves[0] === undefined ? [] : halves[0].split(":");
-  const tail = halves.length === 2 && halves[1] !== "" && halves[1] !== undefined ? halves[1].split(":") : [];
-  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0;
-  if (fill < 0 || (halves.length === 1 && head.length !== 8)) return undefined;
-  return [...head, ...Array<string>(fill).fill("0"), ...tail].map((group) => group.toLowerCase().padStart(4, "0"));
 }
 
 type BodyResult =
@@ -253,7 +230,16 @@ export type OAuthServer = {
 export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
   const { issuer, resource, store, projects, now } = deps;
   const limits: OAuthLimits = { ...DEFAULT_OAUTH_LIMITS, ...deps.limits };
-  const verifyPassword = deps.verifyPassword ?? ((password, hash) => Bun.password.verify(password, hash));
+  const login =
+    deps.login ??
+    new OperatorLogin({
+      store,
+      operatorPasswordHash: deps.operatorPasswordHash,
+      trustedProxies: deps.trustedProxies,
+      now,
+      globalFailuresPerHour: limits.globalFailuresPerHour,
+      ...(deps.verifyPassword !== undefined ? { verifyPassword: deps.verifyPassword } : {}),
+    });
 
   const metadataEndpoints = {
     authorization_endpoint: `${issuer}/oauth/authorize`,
@@ -264,27 +250,6 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
 
   const pendings = new Map<string, Pending>();
   const codes = new Map<string, CodeEntry>();
-  const passwordQueue = new SingleFlight(8);
-  const throttles = new LoginThrottles({ now, globalCeiling: limits.globalFailuresPerHour });
-  /** The bucket a login attempt counts against: the audit bucket of its address, or `unknown` without one. */
-  const bucketOf = (ip: string | undefined): string => auditBucket(ip) ?? "unknown";
-  // A restart must not hand a guesser a fresh budget: replay recent failures from the audit log, in order.
-  // An `unlock` row forgets everything before it; a consent clears only the bucket it came from.
-  for (const row of store.recentAudit(now() - 72 * HOUR_MS, ["login_failed", "consent_granted", "unlock"])) {
-    if (row.event === "unlock") throttles.reset();
-    else if (row.event === "login_failed") throttles.recordFailure(row.ipBucket ?? "unknown", row.at);
-    else throttles.recordSuccess(row.ipBucket ?? "unknown");
-  }
-  let seenUnlock = store.latestUnlockId();
-  /** An unlock written by another process (`manyforge unlock`) takes effect on the next login request. */
-  function syncUnlock(): void {
-    const latest = store.latestUnlockId();
-    if (latest > seenUnlock) {
-      seenUnlock = latest;
-      throttles.reset();
-    }
-  }
-
   const registerPerIp = new WindowLimiter({ limit: limits.registerPerIpPerHour, windowMs: HOUR_MS, now });
   const registerGlobal = new WindowLimiter({ limit: limits.registerGlobalPerHour, windowMs: HOUR_MS, now });
   const authorizeGetLimit = new WindowLimiter({ limit: limits.authorizeGetPerIpPer15Min, windowMs: 15 * MINUTE_MS, now });
@@ -304,16 +269,6 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     store.pruneExpiredTokens();
     for (const [id, pending] of pendings) if (pending.expiresAt <= time) pendings.delete(id);
     for (const [key, code] of codes) if (code.expiresAt + CODE_RETENTION_MS <= time) codes.delete(key);
-  }
-
-  function clientIp(request: Request, peer: PeerInfo | undefined): string | undefined {
-    let address: string | undefined;
-    try {
-      address = peer?.requestIP(request)?.address;
-    } catch {
-      address = undefined;
-    }
-    return selectClientIp(address, request.headers.get("x-forwarded-for"), deps.trustedProxies);
   }
 
   // ---- response helpers ---------------------------------------------------------------------------
@@ -474,10 +429,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     return oauthError(400, "invalid_request", "the request body is malformed");
   }
 
-  const auditContext = (ip: string | undefined) => {
-    const ipBucket = auditBucket(ip);
-    return ipBucket === undefined ? {} : { ipBucket };
-  };
+  const auditContext = (ip: string | undefined) => login.auditContext(ip);
 
   // ---- authorization endpoint ---------------------------------------------------------------------
 
@@ -502,7 +454,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     const key = limitKey(ip);
     const wait = authorizeGetLimit.hit(key) ?? authorizeGetGlobal.hit("*");
     if (wait !== undefined) return rateLimited(wait, false);
-    syncUnlock();
+    login.syncUnlock();
     maintenance();
     const params = url.searchParams;
 
@@ -549,7 +501,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
       return fail(stateValue, "invalid_target", "resource must be the MCP endpoint of this server", "The application asked for a resource this server does not offer.");
     }
 
-    const locked = throttles.lockedForSeconds(bucketOf(ip));
+    const locked = login.lockedForSeconds(login.bucketOf(ip));
     if (locked > 0) {
       return page(429, "Sign-in locked", "Too many wrong passwords were entered. Try again later.", { "Retry-After": String(locked) });
     }
@@ -607,7 +559,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
   async function authorizePost(request: Request, ip: string | undefined): Promise<Response> {
     const wait = authorizePostLimit.hit(limitKey(ip)) ?? authorizePostGlobal.hit("*");
     if (wait !== undefined) return rateLimited(wait, false);
-    syncUnlock();
+    login.syncUnlock();
     if (!sameOriginPost(request)) return page(403, "Request refused", "This form can only be submitted from the ManyForge page that showed it.");
     if (mediaType(request) !== "application/x-www-form-urlencoded") return page(415, "Request refused", "Unsupported content type.");
     const body = await readBody(request);
@@ -649,8 +601,8 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
     }
     if (decision !== "allow") return page(400, "Request refused", "The request could not be read.");
 
-    const bucket = bucketOf(ip);
-    const locked = throttles.lockedForSeconds(bucket);
+    const bucket = login.bucketOf(ip);
+    const locked = login.lockedForSeconds(bucket);
     if (locked > 0) {
       pendings.delete(rid);
       return page(429, "Sign-in locked", "Too many wrong passwords were entered. Try again later.", { "Retry-After": String(locked), "Set-Cookie": clearCookie });
@@ -671,26 +623,29 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
       pendings.delete(rid);
       return page(403, "Too many attempts", "Too many incorrect attempts for this request. Start again from the application.", { "Set-Cookie": clearCookie });
     }
-    const queued = passwordQueue.run(() => verifyPassword(password, deps.operatorPasswordHash));
+    const queued = login.attempt(password, { bucket, ip, clientId: client.clientId });
     if (queued === undefined) {
       pending.attempts -= 1;
       return page(503, "Busy", "The server is busy. Try again in a moment.", { "Retry-After": "5" });
     }
-    let valid: boolean;
+    let outcome: LoginAttempt;
     try {
-      valid = await queued;
+      outcome = await queued;
     } catch (error) {
       deps.onInternalError(sanitizeError(error));
       return page(500, "Something went wrong", "The password could not be checked.");
     }
+    if (outcome.kind === "locked") {
+      // The bucket locked while this attempt waited or ran: whatever the password was, nothing is granted.
+      pendings.delete(rid);
+      return page(429, "Sign-in locked", "Too many wrong passwords were entered. Try again later.", { "Retry-After": String(outcome.seconds), "Set-Cookie": clearCookie });
+    }
     if (!pendings.has(rid)) return page(403, "Session expired", "This authorization request is no longer valid. Start again from the application.");
 
-    if (!valid) {
-      store.audit({ event: "login_failed", clientId: client.clientId, ...auditContext(ip) });
-      const lock = throttles.recordFailure(bucket);
+    if (outcome.kind === "wrong") {
+      const lock = outcome.lock;
       if (lock !== undefined) {
         pendings.delete(rid);
-        store.audit({ event: "lockout", ...auditContext(ip) });
         return page(429, "Sign-in locked", "Too many wrong passwords were entered. Try again later.", {
           "Retry-After": String(Math.ceil(lock.lockMs / 1000)),
           "Set-Cookie": clearCookie,
@@ -708,7 +663,6 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
 
     // The operator is who they say they are. Only now is a project id looked at: before this point the
     // form gives no sign of which projects exist.
-    throttles.recordSuccess(bucket);
     if (scope.kind === "project" && !projects.projectExists(scope.projectId)) {
       pending.attempts -= 1; // a right password with a mistyped project id is not a spent attempt
       return consentResponse(400, pending, client, { error: "No project has that id. Check it and enter the password again.", selectedScope: choice });
@@ -939,7 +893,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
 
   async function dispatch(request: Request, peer: PeerInfo | undefined, path: string, url: URL): Promise<Response | undefined> {
     const method = request.method;
-    const ip = clientIp(request, peer);
+    const ip = login.clientIp(request, peer);
     const routes: Record<string, { allow: string; cors: boolean; run: () => Promise<Response> | Response }> = {
       "/.well-known/oauth-protected-resource": { allow: "GET", cors: true, run: protectedResourceMetadata },
       "/.well-known/oauth-protected-resource/mcp": { allow: "GET", cors: true, run: protectedResourceMetadata },
@@ -970,11 +924,7 @@ export function createOAuthServer(deps: OAuthServerDeps): OAuthServer {
   }
 
   return {
-    unlock: () => {
-      store.audit({ event: "unlock" });
-      seenUnlock = store.latestUnlockId();
-      throttles.reset();
-    },
+    unlock: () => login.unlock(),
     handle: async (request, peer) => {
       const url = new URL(request.url);
       const path = url.pathname;

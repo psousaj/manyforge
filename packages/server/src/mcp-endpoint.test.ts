@@ -87,8 +87,8 @@ describe("remote MCP end to end, with the SDK client", () => {
     const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
     expect(names).toEqual([
       "abort_upload", "add_domain", "begin_upload", "create_database", "create_preview", "create_project", "delete_preview", "finish_upload", "get_auth_config", "get_database", "get_domain", "get_domains", "get_guide",
-      "get_logs", "get_releases", "get_rollout", "get_runtime_status", "list_env", "list_oauth_clients", "publish", "put_files", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_oauth_client", "revoke_preview_access", "rollback",
-      "set_auth_enabled", "set_auth_provider", "set_project_group", "update_env", "verify_domain",
+      "get_logs", "get_releases", "get_rollout", "get_runtime_status", "list_env", "list_oauth_clients", "list_previews", "list_projects", "publish", "put_files", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_oauth_client", "revoke_preview_access", "rollback",
+      "set_auth_enabled", "set_auth_provider", "set_project_group", "update_env", "update_project", "verify_domain",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");
@@ -97,7 +97,7 @@ describe("remote MCP end to end, with the SDK client", () => {
     const created = await call(client, "create_project");
     expect(created.isError).toBeUndefined();
     const projectId = created.structuredContent.projectId as string;
-    expect(Object.keys(created.structuredContent).sort()).toEqual(["createdAt", "group", "projectId", "siteUrl"]); // never a project token
+    expect(Object.keys(created.structuredContent).sort()).toEqual(["createdAt", "group", "name", "projectId", "siteUrl"]); // never a project token
     const releases = await call(client, "get_releases", { project_id: projectId });
     expect(releases.structuredContent).toMatchObject({ projectId, current: null, history: [] });
 
@@ -176,6 +176,44 @@ describe("remote MCP end to end, with the SDK client", () => {
     expect(stored()).toBeNull();
     expect(errorOf(await call(client, "set_project_group", { project_id: "prj_00000000-0000-4000-8000-000000000000", group: "x" }))).toMatchObject({ status: 404, code: "project_not_found" });
     expect((await call(client, "create_project")).structuredContent.group).toBeNull();
+  });
+
+  test("project names, list_projects and list_previews through the remote surface; a one-project grant is limited to its own", async () => {
+    const { client } = await authorizedClient();
+    const created = await call(client, "create_project", { name: "  Clínica Vida ", group: "clinicare" });
+    expect(created.structuredContent).toMatchObject({ name: "Clínica Vida", group: "clinicare" });
+    const projectId = created.structuredContent.projectId as string;
+    const other = await call(client, "create_project");
+    expect(other.structuredContent.name).toBeNull();
+    // update_project: name, group, both, clear; needs at least one
+    expect((await call(client, "update_project", { project_id: projectId, name: "Vida 2" })).structuredContent).toEqual({ projectId, name: "Vida 2", group: "clinicare" });
+    expect((await call(client, "update_project", { project_id: projectId, name: null, group: null })).structuredContent).toEqual({ projectId, name: null, group: null });
+    const refused = await call(client, "update_project", { project_id: projectId }).catch((e: Error) => e);
+    expect(refused instanceof Error || (refused as { isError?: boolean }).isError === true).toBe(true);
+    const badName = await call(client, "update_project", { project_id: projectId, name: "a\u0000b" });
+    expect(errorOf(badName)).toMatchObject({ kind: "client", code: "invalid_argument" }); // refused by the SDK before any request
+    expect(errorOf(await call(client, "update_project", { project_id: "prj_00000000-0000-4000-8000-000000000000", name: "x" }))).toMatchObject({ status: 404, code: "project_not_found" });
+    // list_projects
+    await call(client, "update_project", { project_id: projectId, name: "Vida 3" });
+    const listed = await call(client, "list_projects");
+    expect(listed.structuredContent.next_cursor).toBeNull();
+    expect(listed.structuredContent.projects.map((p: { id: string; name: string | null }) => [p.id, p.name]).sort()).toEqual(
+      [[projectId, "Vida 3"], [other.structuredContent.projectId, null]].sort(),
+    );
+    const paged = await call(client, "list_projects", { limit: 1 });
+    expect(paged.structuredContent.projects).toHaveLength(1);
+    expect(paged.structuredContent.next_cursor).toEqual(expect.any(String));
+    expect((await call(client, "list_projects", { limit: 1, cursor: paged.structuredContent.next_cursor })).structuredContent.projects).toHaveLength(1);
+    // list_previews: empty, then one preview listed without an access link
+    expect((await call(client, "list_previews", { project_id: projectId })).structuredContent).toEqual({ projectId, previews: [] });
+    expect(errorOf(await call(client, "list_previews", { project_id: "prj_00000000-0000-4000-8000-000000000000" }))).toMatchObject({ status: 404, code: "project_not_found" });
+    // a one-project grant lists exactly its own project and cannot rename it
+    const narrow = await authorizedClient(`project:${projectId}`);
+    const own = await call(narrow.client, "list_projects");
+    expect(own.structuredContent.projects.map((p: { id: string }) => p.id)).toEqual([projectId]);
+    expect(errorOf(await call(narrow.client, "update_project", { project_id: projectId, name: "Mine" }))).toMatchObject({ status: 403, code: "forbidden" });
+    expect(errorOf(await call(narrow.client, "list_previews", { project_id: other.structuredContent.projectId as string }))).toMatchObject({ status: 404 });
+    expect((await call(narrow.client, "list_previews", { project_id: projectId })).structuredContent).toEqual({ projectId, previews: [] });
   });
 
   test("an admin grant sees the guide as a tool and as a resource, and the server instructions", async () => {
@@ -583,7 +621,7 @@ describe("I1: create_project through MCP mints no project token", () => {
       const without = await app.handle(new Request(`https://${MGMT}/v1/projects`, { method: "POST", headers: { authorization: `Bearer ${credential.secret}`, "x-manyforge-internal": "no-project-token" } }));
       expect(without.status).toBe(201);
       const body = (await without.json()) as Record<string, unknown>;
-      expect(Object.keys(body).sort()).toEqual(["createdAt", "group", "id", "siteUrl"]);
+      expect(Object.keys(body).sort()).toEqual(["createdAt", "group", "id", "name", "siteUrl"]);
       expect(tokenRows()).toBe(before);
       const plain = await app.handle(new Request(`https://${MGMT}/v1/projects`, { method: "POST", headers: { authorization: `Bearer ${credential.secret}` } }));
       expect(((await plain.json()) as { token?: string }).token).toMatch(/^mfk_/);
@@ -597,7 +635,7 @@ describe("I1: create_project through MCP mints no project token", () => {
     const sdk = createClient({ baseUrl: ISSUER, token: env.adminToken, fetch: inProcess as never });
     const normal = await sdk.createProject();
     expect(normal.token).toMatch(/^mfk_/);
-    expect(Object.keys(normal).sort()).toEqual(["createdAt", "group", "id", "siteUrl", "token"]);
+    expect(Object.keys(normal).sort()).toEqual(["createdAt", "group", "id", "name", "siteUrl", "token"]);
   });
 });
 

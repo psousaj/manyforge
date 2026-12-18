@@ -1354,6 +1354,26 @@ describe("M1: the login lockout is per address bucket, with a global ceiling", (
     expect((await failFrom(client, 1, "192.0.2.9")).status).toBe(429);
   });
 
+  test("a correct password already in flight when the fifth wrong one locks the bucket is refused, and grants nothing", async () => {
+    const client = await newClient();
+    const first = await begin(client, {}, "203.0.113.9");
+    const second = await begin(client, {}, "203.0.113.9");
+    // two pending requests (three attempts each): five wrong passwords and then the right one, all submitted together
+    const replies = await Promise.all([
+      submit(first, { password: "wrong" }, {}, "203.0.113.9"),
+      submit(first, { password: "wrong" }, {}, "203.0.113.9"),
+      submit(first, { password: "wrong" }, {}, "203.0.113.9"),
+      submit(second, { password: "wrong" }, {}, "203.0.113.9"),
+      submit(second, { password: "wrong" }, {}, "203.0.113.9"),
+      submit(second, {}, {}, "203.0.113.9"), // the correct operator password
+    ]);
+    expect(replies.map((r) => r.status)).toEqual([403, 403, 403, 403, 429, 429]);
+    expect(replies[5]?.headers.get("location")).toBeNull();
+    expect(env.storage.sqlite.query("SELECT 1 FROM oauth_audit WHERE event = 'consent_granted'").all()).toHaveLength(0);
+    expect(env.storage.sqlite.query("SELECT 1 FROM oauth_grants").all()).toHaveLength(0);
+    expect((await begin(client, {}, "203.0.113.9")).status).toBe(429);
+  });
+
   test("addresses behind an untrusted peer cannot choose their bucket with X-Forwarded-For", async () => {
     const client = await approvedClient();
     const locked = await failFrom(client, 5, "203.0.113.9", (i) => ({ "x-forwarded-for": `198.51.100.${i}` }));

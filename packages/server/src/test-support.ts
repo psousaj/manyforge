@@ -435,6 +435,8 @@ type SetupTuning = TuningOptions & {
     /** Turns the remote MCP authorization server on. */
     readonly mcp?: McpConfig;
     readonly oauthTuning?: NonNullable<CreateServerOptions["oauthTuning"]>;
+    /** Lifetime, live-session cap and attempt limits of the operator dashboard sessions. */
+    readonly dashboardTuning?: NonNullable<CreateServerOptions["dashboardTuning"]>;
     /** Called between the steps of a project deletion; a throw simulates a crash there. */
     readonly projectDeletionAfterStep?: CreateServerOptions["projectDeletionAfterStep"];
     readonly projectDeletionTimeoutMs?: number;

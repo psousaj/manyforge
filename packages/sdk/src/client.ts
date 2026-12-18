@@ -58,15 +58,42 @@ export type CreatePreviewOptions = RequestOptions & {
   readonly slug?: string;
 };
 
-/** `group` is the project's optional group label (a lowercase slug), `null` for none. */
-export type CreatedProject = { id: string; token: string; createdAt: string; siteUrl: string | null; group: string | null };
-/** Options for `createProject`: an optional group label (see {@link ManyForgeClient.setProjectGroup}). */
+/**
+ * `group` is the project's optional group label (a lowercase slug), `null` for none; `name` its optional display name, `null` for none
+ * (and for a server that predates names).
+ */
+export type CreatedProject = { id: string; token: string; createdAt: string; siteUrl: string | null; group: string | null; name: string | null };
+/** Options for `createProject`: an optional group label (see {@link ManyForgeClient.setProjectGroup}) and an optional display name. */
 export type CreateProjectOptions = RequestOptions & {
   /** 1 to 40 lowercase letters, digits and hyphens, none leading or trailing; `null` is the same as none. The server enforces it too (`400 invalid_request`). */
   readonly group?: string | null;
+  /** 1 to 64 characters after trimming, no control characters; `null` is the same as none. The server enforces it too (`400 invalid_request`). */
+  readonly name?: string | null;
 };
 /** What `setProjectGroup` answers: the project and its group after the change (`null` when cleared). */
 export type ProjectGroupInfo = { id: string; group: string | null };
+/** What `updateProject` answers: the project's labels after the change (`null` when none). */
+export type ProjectLabels = { id: string; group: string | null; name: string | null };
+/** One live project in `listProjects`. `live` is what production serves now (`null` until something is published). */
+export type ProjectSummary = {
+  id: string;
+  name: string | null;
+  group: string | null;
+  createdAt: string;
+  siteUrl: string | null;
+  live: { digest: string; seq: number; at: string } | null;
+};
+/** One page of `listProjects`: pass `nextCursor` back as `cursor` for the next page (`null` on the last one). */
+export type ProjectList = { projects: ProjectSummary[]; nextCursor: string | null };
+/** One live preview in `listPreviews`. `previewId`, `url` and `instance` are `null` for a preview whose generated id was never stored (it cannot be addressed). */
+export type PreviewSummary = {
+  previewId: string | null;
+  digest: string;
+  createdAt: string;
+  expiresAt: string;
+  url: string | null;
+  instance: { state: PreviewInstanceState } | null;
+};
 /** What the server understood of a dynamic artifact's `.manyforge/runtime.json` (ADR 0012). */
 export type ArtifactRuntimeSummary = {
   kind: "astro-ssr" | "elysia";
@@ -323,12 +350,26 @@ const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 /** A preview id in a `target` string: a legacy 32-hex id, a 12-char short id or a slug. */
 const PREVIEW_ID_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 const PROJECT_GROUP = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
-/** The group to send on creation: none (absent or `null`) sends no body at all, as before groups existed. */
-function projectGroupOption(opts: CreateProjectOptions | undefined): string | undefined {
+const PROJECT_NAME_FORBIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+/** The name to send: trimmed, 1 to 64 code points, no control characters (the server enforces the same). */
+function projectNameArg(name: string): string {
+  const trimmed = typeof name === "string" ? name.trim() : "";
+  if (trimmed === "" || PROJECT_NAME_FORBIDDEN.test(trimmed) || [...trimmed].length > 64) {
+    invalidArgument("name must be 1 to 64 characters without control characters");
+  }
+  return trimmed;
+}
+/** The body to send on creation: none (no group, no name) sends no body at all, as before groups existed. */
+function createProjectBody(opts: CreateProjectOptions | undefined): { group?: string; name?: string } | undefined {
+  const body: { group?: string; name?: string } = {};
   const group = opts?.group;
-  if (group === undefined || group === null) return undefined;
-  if (typeof group !== "string" || !PROJECT_GROUP.test(group)) invalidArgument("group must be 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
-  return group;
+  if (group !== undefined && group !== null) {
+    if (typeof group !== "string" || !PROJECT_GROUP.test(group)) invalidArgument("group must be 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
+    body.group = group;
+  }
+  const name = opts?.name;
+  if (name !== undefined && name !== null) body.name = projectNameArg(name);
+  return Object.keys(body).length === 0 ? undefined : body;
 }
 const PREVIEW_ID = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 const isPreviewId = (value: unknown): value is string =>
@@ -778,9 +819,8 @@ export function createClient(options: ClientOptions) {
      * (a label that identifies several independent projects together and sums their resource use; nothing else is shared).
      */
     async createProject(opts?: CreateProjectOptions): Promise<CreatedProject> {
-      const group = projectGroupOption(opts);
-      const o = rec((await json("POST", "/v1/projects", group === undefined ? undefined : { group }, opts)).json, "project");
-      return { id: str(o, "id"), token: str(o, "token"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group") };
+      const o = rec((await json("POST", "/v1/projects", createProjectBody(opts), opts)).json, "project");
+      return { id: str(o, "id"), token: str(o, "token"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group"), name: optionalNullableStr(o, "name") };
     },
 
     /**
@@ -790,19 +830,19 @@ export function createClient(options: ClientOptions) {
      * no `token` field here either way.
      */
     async createProjectWithoutToken(opts?: CreateProjectOptions): Promise<Omit<CreatedProject, "token">> {
-      const group = projectGroupOption(opts);
+      const body = createProjectBody(opts);
       const o = rec(
         (
           await send("POST", "/v1/projects", {
-            headers: { "x-manyforge-internal": "no-project-token", ...(group === undefined ? {} : { "content-type": "application/json" }) },
-            ...(group === undefined ? {} : { body: JSON.stringify({ group }) }),
+            headers: { "x-manyforge-internal": "no-project-token", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
             timeoutMs: requestTimeoutMs,
             signal: opts?.signal,
           })
         ).json,
         "project",
       );
-      return { id: str(o, "id"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group") };
+      return { id: str(o, "id"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group"), name: optionalNullableStr(o, "name") };
     },
 
     /**
@@ -815,6 +855,86 @@ export function createClient(options: ClientOptions) {
       if (group !== null && !PROJECT_GROUP.test(group)) invalidArgument("group must be null or 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
       const o = rec((await json("PATCH", `/v1/projects/${segment}`, { group }, opts)).json, "project");
       return { id: str(o, "id"), group: nullableStr(o, "group") };
+    },
+
+    /**
+     * Admin only: changes the project's labels in one request. Give `group` (a slug, `null` clears it) and/or `name` (1 to 64 characters
+     * after trimming, `null` clears it); at least one. Both change together or not at all. A deleted or being-deleted project answers
+     * `project_not_found`.
+     */
+    async updateProject(projectId: string, change: { readonly group?: string | null; readonly name?: string | null }, opts?: RequestOptions): Promise<ProjectLabels> {
+      const segment = projectSegment(projectId);
+      const body: { group?: string | null; name?: string | null } = {};
+      if (change.group !== undefined) {
+        if (change.group !== null && !PROJECT_GROUP.test(change.group)) invalidArgument("group must be null or 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
+        body.group = change.group;
+      }
+      if (change.name !== undefined) body.name = change.name === null ? null : projectNameArg(change.name);
+      if (Object.keys(body).length === 0) invalidArgument("give group and/or name");
+      const o = rec((await json("PATCH", `/v1/projects/${segment}`, body, opts)).json, "project");
+      return { id: str(o, "id"), group: nullableStr(o, "group"), name: optionalNullableStr(o, "name") };
+    },
+
+    /**
+     * The live projects (a project that is being deleted or is deleted is not listed), newest first, with name, group, site URL and what
+     * production serves. An admin credential lists every project (`limit` 1 to 200, default 100; `nextCursor` pages on); a project token
+     * lists exactly its own project.
+     */
+    async listProjects(query: { readonly limit?: number; readonly cursor?: string } = {}, opts?: RequestOptions): Promise<ProjectList> {
+      const params = new URLSearchParams();
+      if (query.limit !== undefined) {
+        if (!Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > 200) invalidArgument("limit must be an integer from 1 to 200");
+        params.set("limit", String(query.limit));
+      }
+      if (query.cursor !== undefined) {
+        if (typeof query.cursor !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(query.cursor)) invalidArgument("cursor is malformed");
+        params.set("cursor", query.cursor);
+      }
+      const suffix = params.size > 0 ? `?${params}` : "";
+      const o = rec((await send("GET", `/v1/projects${suffix}`, { timeoutMs: requestTimeoutMs, signal: opts?.signal })).json, "projects");
+      if (!Array.isArray(o.projects)) invalidResponse("projects");
+      return {
+        projects: (o.projects as unknown[]).map((raw) => {
+          const p = rec(raw, "project");
+          const live = p.live === null ? null : rec(p.live, "live");
+          return {
+            id: str(p, "id"),
+            name: nullableStr(p, "name"),
+            group: nullableStr(p, "group"),
+            createdAt: str(p, "createdAt"),
+            siteUrl: nullableStr(p, "siteUrl"),
+            live: live === null ? null : { digest: str(live, "digest"), seq: int(live, "seq"), at: str(live, "at") },
+          };
+        }),
+        nextCursor: nullableStr(o, "nextCursor"),
+      };
+    },
+
+    /**
+     * The project's live previews (not deleted, not expired), newest first, at most `limit` (1 to 200, default 100). Never an access link:
+     * ask `getPreview` for one preview to get a fresh `accessUrl`.
+     */
+    async listPreviews(projectId: string, query: { readonly limit?: number } = {}, opts?: RequestOptions): Promise<PreviewSummary[]> {
+      const segment = projectSegment(projectId);
+      const params = new URLSearchParams();
+      if (query.limit !== undefined) {
+        if (!Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > 200) invalidArgument("limit must be an integer from 1 to 200");
+        params.set("limit", String(query.limit));
+      }
+      const suffix = params.size > 0 ? `?${params}` : "";
+      const o = rec((await send("GET", `/v1/projects/${segment}/previews${suffix}`, { timeoutMs: requestTimeoutMs, signal: opts?.signal })).json, "previews");
+      if (!Array.isArray(o.previews)) invalidResponse("previews");
+      return (o.previews as unknown[]).map((raw) => {
+        const p = rec(raw, "preview");
+        return {
+          previewId: nullableStr(p, "previewId"),
+          digest: str(p, "digest"),
+          createdAt: str(p, "createdAt"),
+          expiresAt: str(p, "expiresAt"),
+          url: nullableStr(p, "url"),
+          instance: p.instance === null || p.instance === undefined ? null : instanceState(p),
+        };
+      });
     },
 
     /**

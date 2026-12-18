@@ -23,8 +23,8 @@ function setup() {
 describe("project group (migration 0027)", () => {
   test("is the next contiguous migration and a project written before it has no group", () => {
     const ids = MIGRATIONS.map((m) => m.id);
-    expect(ids.at(-1)).toBe("0027_project_group");
-    expect(ids.at(-2)).toBe("0026_artifact_runtime_memory");
+    // 0027 is the one after 0026 (later migrations are appended after it)
+    expect(ids[ids.indexOf("0027_project_group") - 1]).toBe("0026_artifact_runtime_memory");
     const sqlite = new Database(":memory:", { strict: true });
     migrate(sqlite, MIGRATIONS.slice(0, ids.indexOf("0027_project_group")));
     sqlite.exec("INSERT INTO projects (id, created_at) VALUES ('p1', 'x')");
@@ -50,9 +50,9 @@ describe("project group (migration 0027)", () => {
 
   test("createProject with and without a group; an invalid one is refused before anything is written", () => {
     const { store, storage } = setup();
-    expect(store.createProject({ at: AT })).toEqual({ id: "prj_1", createdAt: AT, group: null });
+    expect(store.createProject({ at: AT })).toEqual({ id: "prj_1", createdAt: AT, group: null, name: null });
     expect(store.createProject({ at: AT, group: null }).group).toBeNull();
-    expect(store.createProject({ at: AT, group: "clinicare" })).toEqual({ id: "prj_3", createdAt: AT, group: "clinicare" });
+    expect(store.createProject({ at: AT, group: "clinicare" })).toEqual({ id: "prj_3", createdAt: AT, group: "clinicare", name: null });
     expect(store.projectGroup("prj_1")).toBeNull();
     expect(store.projectGroup("prj_3")).toBe("clinicare");
     expect(() => store.createProject({ at: AT, group: "Bad Group" })).toThrow(RangeError);

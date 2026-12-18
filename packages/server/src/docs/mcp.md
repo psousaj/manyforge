@@ -71,8 +71,11 @@ Todas as ferramentas devolvem `structuredContent`. Um erro volta com `isError: t
 | Ferramenta | Entradas | O que faz |
 | --- | --- | --- |
 | `get_guide` | nenhuma | Devolve o [guia do agente]({{DOCS}}/agent-guide) (somente leitura). |
-| `create_project` | `group?` | Cria um projeto e devolve `projectId` (`prj_...`), `siteUrl`, `createdAt` e `group`. Exige acesso total. `group` é um rótulo opcional (de 1 a 40 letras minúsculas, números e hífens) que identifica vários projetos independentes em conjunto; não compartilham nada. |
+| `create_project` | `group?`, `name?` | Cria um projeto e devolve `projectId` (`prj_...`), `siteUrl`, `createdAt` e `group`. Exige acesso total. `group` é um rótulo opcional (de 1 a 40 letras minúsculas, números e hífens) que identifica vários projetos independentes em conjunto; não compartilham nada. |
 | `set_project_group` | `project_id`, `group` (ou `null` para remover) | Define, troca ou remove o grupo do projeto. Exige acesso total, como `create_project`. |
+| `update_project` | `project_id`, `name?` (1 a 64 caracteres, ou `null` para remover), `group?` (ou `null`); pelo menos um | Troca o nome de exibição e/ou o grupo do projeto, juntos ou nenhum. Exige acesso total, como `create_project`. O nome é só um rótulo: não é único nem endereça o projeto. |
+| `list_projects` | `limit?` (1 a 200, padrão 100), `cursor?` | Somente leitura. Lista os projetos ativos, do mais novo ao mais antigo (`id`, `name`, `group`, `createdAt`, `siteUrl`, `live`) e `next_cursor`. Acesso total lista todos; acesso a um projeto lista só o próprio. Projetos apagados ou em remoção não aparecem. |
+| `list_previews` | `project_id`, `limit?` (1 a 200, padrão 100) | Somente leitura. As prévias ativas do projeto (`previewId`, `digest`, `createdAt`, `expiresAt`, `url`, `instance`). Nunca devolve link de acesso: use `create_preview` para um novo. |
 | `begin_upload` | `project_id` | Abre um envio e devolve `uploadId`, `expiresAt` e `limits`. |
 | `put_files` | `upload_id`, `files` (1 a 50 itens de `{path, offset, data_base64, size?, sha256?, last?}`) | Acrescenta pedaços de arquivos ao envio. |
 | `finish_upload` | `upload_id` | Fecha o envio como um artefato imutável e devolve o `digest`. Espera até 20 s; se ainda estiver gravando, devolve `status: "committing"` e pode ser chamada de novo. |

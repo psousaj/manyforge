@@ -59,7 +59,7 @@ describe("creating a project with a group", () => {
     const e = await start();
     const none = await api(e.server, "/v1/projects", e.adminToken, "POST");
     expect([none.status, none.json.group]).toEqual([201, null]);
-    expect(Object.keys(none.json).sort()).toEqual(["createdAt", "group", "id", "siteUrl", "token"]);
+    expect(Object.keys(none.json).sort()).toEqual(["createdAt", "group", "id", "name", "siteUrl", "token"]);
     const nulled = await api(e.server, "/v1/projects", e.adminToken, "POST", { group: null });
     expect([nulled.status, nulled.json.group]).toEqual([201, null]);
     const grouped = await api(e.server, "/v1/projects", e.adminToken, "POST", { group: "clinicare" });
@@ -107,14 +107,14 @@ describe("PATCH /v1/projects/:id", () => {
     const e = await start();
     const { id, token } = await createProject(e);
     const set = await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { group: "clinicare" });
-    expect([set.status, set.json]).toEqual([200, { id, group: "clinicare" }]);
+    expect([set.status, set.json]).toEqual([200, { id, group: "clinicare", name: null }]);
     expect(groupOf(e, id)).toBe("clinicare");
     expect((await api(e.server, `/v1/projects/${id}/runtime`, token)).json.group).toBe("clinicare");
     const again = await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { group: "clinicare" }); // idempotent
     expect([again.status, again.json.group]).toEqual([200, "clinicare"]);
     expect((await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { group: "other" })).json.group).toBe("other");
     const cleared = await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { group: null });
-    expect([cleared.status, cleared.json]).toEqual([200, { id, group: null }]);
+    expect([cleared.status, cleared.json]).toEqual([200, { id, group: null, name: null }]);
     expect(groupOf(e, id)).toBeNull();
     expect((await api(e.server, `/v1/projects/${id}/runtime`, token)).json.group).toBeNull();
   });

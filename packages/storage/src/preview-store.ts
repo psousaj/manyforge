@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { SecretBox } from "@manyforge/secrets";
 import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { StorageDb } from "./database";
 import { previewAccessCodes, previewSlugReservations, previews, projects } from "./schema";
@@ -20,9 +21,17 @@ export const MIN_PREVIEW_TTL_MS = 1000;
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
+/** HKDF info of the box that seals preview ids (`previews.preview_id_enc`, migration 0029). */
+export const PREVIEW_ID_HKDF_INFO = "mf-preview-id-v1";
+
 export type PreviewStoreOptions = {
   /** Trusted epoch-millisecond clock; defaults to `Date.now`. Injectable for tests. */
   readonly clock?: () => number;
+  /**
+   * Seals each new preview's id (an `PREVIEW_ID_HKDF_INFO` box) so `listForProject` can return it. Without it nothing but the hash is
+   * stored and a listing reports `previewId: null` for generated ids (an agent-chosen slug is always known).
+   */
+  readonly idBox?: SecretBox;
 };
 
 export type CreatePreviewInput = {
@@ -63,23 +72,50 @@ export type ResolvedPreview = {
   readonly slug: string | null;
 };
 
+const previewIdAad = (idHash: string): string => `previews.preview_id_enc|${idHash}`;
+
+/** A live preview as the project's preview listing reports it. */
+export type ListedPreview = {
+  readonly generationId: number;
+  /** The preview id, or `null` when it was never stored (see `PreviewStore.listForProject`). */
+  readonly previewId: string | null;
+  readonly digest: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly slug: string | null;
+};
+
 export function hashPreviewId(previewId: string): string {
   return createHash("sha256").update(previewId, "utf8").digest("hex");
 }
 
 /**
- * Maps an opaque preview id to one (projectId, digest). The id is never stored, only its
- * SHA-256, and a preview id alone is not an access credential. A preview is unresolvable
- * once expired or deleted; rows are kept for audit. The store does not check that the
- * artifact exists; the serving layer verifies that on every resolution.
+ * Maps an opaque preview id to one (projectId, digest). The id is never stored in the clear: its SHA-256
+ * is the lookup key, and with an `idBox` it is also kept sealed so the operator dashboard can list previews.
+ * A preview id alone is not an access credential. A preview is unresolvable once expired or deleted; rows
+ * are kept for audit. The store does not check that the artifact exists; the serving layer verifies that
+ * on every resolution.
  */
 export class PreviewStore {
   readonly #db: StorageDb;
   readonly #clock: () => number;
+  readonly #idBox: SecretBox | undefined;
 
   constructor(db: StorageDb, options: PreviewStoreOptions = {}) {
     this.#db = db;
     this.#clock = options.clock ?? Date.now;
+    this.#idBox = options.idBox;
+  }
+
+  /** The sealed id of a row, `null` when there is none or it cannot be opened (another key, tampering): never an error, a listing just lacks the id. */
+  #openId(row: { readonly idHash: string; readonly previewIdEnc: string | null }): string | null {
+    if (this.#idBox === undefined || row.previewIdEnc === null) return null;
+    try {
+      const id = this.#idBox.open(row.previewIdEnc, previewIdAad(row.idHash), this.#idBox.keyVersion);
+      return isPreviewId(id) && hashPreviewId(id) === row.idHash ? id : null;
+    } catch {
+      return null;
+    }
   }
 
   #now(): number {
@@ -179,6 +215,7 @@ export class PreviewStore {
             createdAt,
             expiresAt,
             slug: slug ?? null,
+            ...(this.#idBox !== undefined ? { previewIdEnc: this.#idBox.seal(previewId, previewIdAad(hashPreviewId(previewId))) } : {}),
           })
           .returning({ generationId: previews.id })
           .get();
@@ -187,6 +224,36 @@ export class PreviewStore {
       },
       { behavior: "immediate" },
     );
+  }
+
+  /**
+   * The project's live previews (not deleted, not expired, not quarantined as an ambiguous slug), newest first, at most `limit` (1 to 200).
+   * `previewId` is `null` for a preview created before migration 0029 whose generated id was never stored (only an agent-chosen slug is
+   * recoverable then); such a preview cannot be addressed and expires within seven days. Never returns an access code.
+   */
+  listForProject(projectId: string, limit: number): ListedPreview[] {
+    if (typeof projectId !== "string" || !PROJECT_ID.test(projectId)) return [];
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new RangeError("limit must be an integer from 1 to 200");
+    const rows = this.#db
+      .select()
+      .from(previews)
+      .where(and(eq(previews.projectId, projectId), isNull(previews.deletedAt), gt(previews.expiresAt, this.#now())))
+      .orderBy(desc(previews.id))
+      .limit(limit)
+      .all();
+    const listed: ListedPreview[] = [];
+    for (const row of rows) {
+      if (this.#isAmbiguousSlug(row.slug) || this.#hasAmbiguousIdentity(row.idHash)) continue;
+      listed.push({
+        generationId: row.id,
+        previewId: this.#openId(row) ?? row.slug,
+        digest: row.digest,
+        createdAt: row.createdAt,
+        expiresAt: row.expiresAt,
+        slug: row.slug,
+      });
+    }
+    return listed;
   }
 
   /** Returns the target only for a well-formed, known, unexpired and undeleted preview. */

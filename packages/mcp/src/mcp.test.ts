@@ -30,6 +30,8 @@ const TOOL_NAMES = [
   "get_rollout",
   "get_runtime_status",
   "list_env",
+  "list_previews",
+  "list_projects",
   "publish",
   "remove_auth_provider",
   "remove_domain",
@@ -40,6 +42,7 @@ const TOOL_NAMES = [
   "set_auth_provider",
   "set_project_group",
   "update_env",
+  "update_project",
   "upload_artifact",
   "verify_domain",
 ];

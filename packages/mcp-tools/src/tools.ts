@@ -17,6 +17,9 @@ const PROJECT_GROUP = z
   .string()
   .regex(/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/, "malformed group")
   .describe("Group label: 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen, for example clinicare");
+/** A project display name; the server trims it and refuses control characters. */
+const PROJECT_NAME = z.string().min(1).max(128).describe("Display name: 1 to 64 characters after trimming, no control characters, for example Clínica Vida");
+const NAME_NOTE = "A name is only a label for people and the operator dashboard: it is not unique and never used to address the project.";
 const GROUP_NOTE = "A group only identifies several independent projects together (for example clinicare-api, clinicare-web) so get_runtime_status without project_id sums their instances and memory; it shares no routing, publishing, environment, database or permission.";
 const DIGEST = z.string().regex(/^[0-9a-f]{64}$/, "must be 64 lowercase hex characters");
 /** A preview id: a legacy 32-hex id, a 12-character short id, or a slug (lowercase letters, digits and hyphens, no `--`). */
@@ -288,26 +291,29 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_project",
       title: "Create project",
       description:
-        "Create a hosting project (requires an admin token; 403 forbidden otherwise). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project. Optional group puts it in a project group. " + GROUP_NOTE + " Next: upload the compiled site (which gives an artifact digest), then create_preview.",
+        "Create a hosting project (requires an admin token; 403 forbidden otherwise). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project. Optional group puts it in a project group, optional name gives it a display name. " + GROUP_NOTE + " " + NAME_NOTE + " Next: upload the compiled site (which gives an artifact digest), then create_preview.",
       inputSchema: z.strictObject({
         include_project_token: z.boolean().optional().describe("Return the one-time project token (a secret). Default false."),
         group: PROJECT_GROUP.optional(),
+        name: PROJECT_NAME.optional(),
       }),
       outputSchema: {
         projectId: z.string(),
         siteUrl: z.string().nullable(),
         createdAt: timestamp,
         group: z.string().nullable().describe("The project's group label, null for none"),
+        name: z.string().nullable().describe("The project's display name, null for none"),
         projectToken: z.string().optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      run: async ({ include_project_token, group }) => {
-        const project = await client.createProject(group === undefined ? undefined : { group });
+      run: async ({ include_project_token, group, name }) => {
+        const project = await client.createProject({ ...(group !== undefined ? { group } : {}), ...(name !== undefined ? { name } : {}) });
         return {
           projectId: project.id,
           siteUrl: project.siteUrl,
           createdAt: project.createdAt,
           group: project.group,
+          name: project.name,
           ...(include_project_token === true ? { projectToken: project.token } : {}),
         };
       },
@@ -316,14 +322,20 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_project",
       title: "Create project",
       description:
-        "Create a hosting project (requires a full-access grant; a one-project grant gets 403 forbidden). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. Project-scoped tokens are never returned on this surface; the grant already works for the project. Optional group puts it in a project group. " + GROUP_NOTE + " Next: upload the compiled site with begin_upload, put_files and finish_upload (which gives an artifact digest), then create_preview.",
-      inputSchema: z.strictObject({ group: PROJECT_GROUP.optional() }),
-      outputSchema: { projectId: z.string(), siteUrl: z.string().nullable(), createdAt: timestamp, group: z.string().nullable().describe("The project's group label, null for none") },
+        "Create a hosting project (requires a full-access grant; a one-project grant gets 403 forbidden). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. Project-scoped tokens are never returned on this surface; the grant already works for the project. Optional group puts it in a project group, optional name gives it a display name. " + GROUP_NOTE + " " + NAME_NOTE + " Next: upload the compiled site with begin_upload, put_files and finish_upload (which gives an artifact digest), then create_preview.",
+      inputSchema: z.strictObject({ group: PROJECT_GROUP.optional(), name: PROJECT_NAME.optional() }),
+      outputSchema: {
+        projectId: z.string(),
+        siteUrl: z.string().nullable(),
+        createdAt: timestamp,
+        group: z.string().nullable().describe("The project's group label, null for none"),
+        name: z.string().nullable().describe("The project's display name, null for none"),
+      },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      run: async ({ group }) => {
+      run: async ({ group, name }) => {
         // This surface never shows a project token, so none is minted (the grant already works for the project).
-        const project = await client.createProjectWithoutToken(group === undefined ? undefined : { group });
-        return { projectId: project.id, siteUrl: project.siteUrl, createdAt: project.createdAt, group: project.group };
+        const project = await client.createProjectWithoutToken({ ...(group !== undefined ? { group } : {}), ...(name !== undefined ? { name } : {}) });
+        return { projectId: project.id, siteUrl: project.siteUrl, createdAt: project.createdAt, group: project.group, name: project.name };
       },
     }),
     defineTool({
@@ -337,6 +349,53 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       run: async ({ project_id, group }) => {
         const updated = await client.setProjectGroup(project_id, group);
         return { projectId: updated.id, group: updated.group };
+      },
+    }),
+    defineTool({
+      name: "update_project",
+      title: "Update project labels",
+      description:
+        "Set, change or clear (null) a project's display name and/or group label, together or not at all; give at least one of name and group. Requires what create_project requires: an admin token on the local server, a full-access grant on the remote one (a one-project grant or project token gets 403 forbidden). " + NAME_NOTE + " " + GROUP_NOTE + " Idempotent. 404 project_not_found for an unknown, deleted or being-deleted project; 400 invalid_request for a malformed name or group.",
+      inputSchema: z
+        .strictObject({
+          project_id: PROJECT_ID,
+          name: PROJECT_NAME.nullable().optional().describe("The display name, or null to remove it"),
+          group: PROJECT_GROUP.nullable().optional().describe("The group label, or null to remove the project from its group"),
+        })
+        .refine((input) => input.name !== undefined || input.group !== undefined, { message: "give name and/or group" }),
+      outputSchema: { projectId: z.string(), name: z.string().nullable(), group: z.string().nullable() },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, name, group }) => {
+        const updated = await client.updateProject(project_id, { ...(name !== undefined ? { name } : {}), ...(group !== undefined ? { group } : {}) });
+        return { projectId: updated.id, name: updated.name, group: updated.group };
+      },
+    }),
+    defineTool({
+      name: "list_projects",
+      title: "List projects",
+      description:
+        "Read-only. The live projects, newest first: id, display name, group, creation time, production site URL and what production serves now (live: digest, seq, at; null until something is published). A full-access grant or admin token lists every project, at most limit (1 to 200, default 100) per page: pass next_cursor back as cursor for the next page. A one-project grant or project token lists exactly its own project. A project that is being deleted or is deleted is not listed.",
+      inputSchema: z.strictObject({
+        limit: z.number().int().min(1).max(200).optional().describe("Page size, 1 to 200. Default 100."),
+        cursor: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/, "malformed cursor").optional().describe("next_cursor of the previous page"),
+      }),
+      outputSchema: {
+        projects: z.array(
+          z.object({
+            id: z.string(),
+            name: z.string().nullable(),
+            group: z.string().nullable(),
+            createdAt: timestamp,
+            siteUrl: z.string().nullable(),
+            live: z.object({ digest: z.string(), seq: z.number().int(), at: timestamp }).nullable(),
+          }),
+        ),
+        next_cursor: z.string().nullable().describe("Pass as cursor for the next page; null on the last page"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ limit, cursor }) => {
+        const list = await client.listProjects({ ...(limit !== undefined ? { limit } : {}), ...(cursor !== undefined ? { cursor } : {}) });
+        return { projects: list.projects, next_cursor: list.nextCursor };
       },
     }),
     ...(options.surface === "local" ? [
@@ -496,6 +555,31 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       run: async ({ project_id, to_digest, expected_current_digest }) => ({
         projectId: project_id,
         ...(await client.rollback(project_id, to_digest, expected_current_digest)),
+      }),
+    }),
+    defineTool({
+      name: "list_previews",
+      title: "List previews",
+      description:
+        "Read-only. The project's live previews (not deleted, not expired), newest first, at most limit (1 to 200, default 100): preview id, artifact digest, creation and expiry time, the preview URL and its instance state. It never returns an access link (those are credentials): use the preview id with delete_preview or revoke_preview_access, or call create_preview again for a fresh link. A preview created before the server stored preview ids, whose id was generated, has preview_id null and cannot be addressed; it expires within seven days.",
+      inputSchema: z.strictObject({ project_id: PROJECT_ID, limit: z.number().int().min(1).max(200).optional().describe("Most previews to return, 1 to 200. Default 100.") }),
+      outputSchema: {
+        projectId: z.string(),
+        previews: z.array(
+          z.object({
+            previewId: z.string().nullable(),
+            digest: z.string(),
+            createdAt: timestamp,
+            expiresAt: timestamp,
+            url: z.string().nullable(),
+            instance: z.object({ state: z.string() }).nullable(),
+          }),
+        ),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      run: async ({ project_id, limit }) => ({
+        projectId: project_id,
+        previews: await client.listPreviews(project_id, limit === undefined ? {} : { limit }),
       }),
     }),
     defineTool({

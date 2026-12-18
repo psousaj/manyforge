@@ -15,3 +15,4 @@ export * from "./artifact-runtime-store";
 export * from "./project-env-store";
 export * from "./runtime-store";
 export * from "./domain-store";
+export * from "./dashboard-session-store";

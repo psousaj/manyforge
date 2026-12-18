@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import {
   receiveDeployment,
   transitionDeployment,
@@ -37,7 +37,28 @@ export type StoredDeployment = {
   readonly deployment: DeploymentPreparation;
 };
 
-export type CreateProjectResult = { readonly id: string; readonly createdAt: string; readonly group: string | null };
+export type CreateProjectResult = { readonly id: string; readonly createdAt: string; readonly group: string | null; readonly name: string | null };
+
+/** The longest project name, in Unicode code points. Migration 0028 repeats the bound. */
+export const PROJECT_NAME_MAX_LENGTH = 64;
+/** Control, format (bidi overrides, zero-width), unpaired-surrogate and line/paragraph-separator characters: never in a name. */
+const PROJECT_NAME_FORBIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+
+/**
+ * The stored form of a project name: `value` trimmed, or `undefined` when it is not a valid name (not a string, empty after trimming,
+ * longer than 64 code points, or containing a control, format or separator character).
+ */
+export function normalizeProjectName(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > PROJECT_NAME_MAX_LENGTH * 2 + 64) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || PROJECT_NAME_FORBIDDEN.test(trimmed)) return undefined;
+  let codePoints = 0;
+  for (const _ of trimmed) codePoints++;
+  return codePoints <= PROJECT_NAME_MAX_LENGTH ? trimmed : undefined;
+}
+
+/** One live project as the project listing reports it. */
+export type ListedProject = { readonly id: string; readonly createdAt: string; readonly group: string | null; readonly name: string | null };
 
 /** The shape of a project group label: 1 to 40 lowercase letters, digits and hyphens, none leading or trailing. Migration 0027 repeats it. */
 export const PROJECT_GROUP = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
@@ -151,14 +172,80 @@ export class DeploymentStore {
     this.#clock = options.clock ?? Date.now;
   }
 
-  createProject(input: { readonly at: string; readonly group?: string | null }): CreateProjectResult {
+  createProject(input: { readonly at: string; readonly group?: string | null; readonly name?: string | null }): CreateProjectResult {
     const group = input.group ?? null;
     if (group !== null && !isProjectGroup(group)) throw new RangeError("group is not a valid project group label");
-    const row = { id: this.#generateId("prj"), createdAt: input.at, group };
-    // Without a group, only the two columns every schema version has: the deletion marks (migration 0025) and the group (0027) start NULL.
-    if (group === null) this.#db.run(sql`INSERT INTO projects (id, created_at) VALUES (${row.id}, ${row.createdAt})`);
-    else this.#db.run(sql`INSERT INTO projects (id, created_at, group_label) VALUES (${row.id}, ${row.createdAt}, ${group})`);
+    let name: string | null = null;
+    if (input.name !== undefined && input.name !== null) {
+      const normalized = normalizeProjectName(input.name);
+      if (normalized === undefined) throw new RangeError("name is not a valid project name");
+      name = normalized;
+    }
+    const row = { id: this.#generateId("prj"), createdAt: input.at, group, name };
+    // Without a group or a name, only the two columns every schema version has: the deletion marks (migration 0025), the group (0027) and
+    // the name (0028) start NULL.
+    if (group === null && name === null) this.#db.run(sql`INSERT INTO projects (id, created_at) VALUES (${row.id}, ${row.createdAt})`);
+    else this.#db.run(sql`INSERT INTO projects (id, created_at, group_label, name) VALUES (${row.id}, ${row.createdAt}, ${group}, ${name})`);
     return row;
+  }
+
+  /**
+   * Sets (a name) or clears (`null`) the display name of a live project; the name is trimmed and validated like `normalizeProjectName`
+   * (`RangeError` otherwise). `false` for an unknown project or one that is being deleted or is deleted.
+   */
+  setProjectName(projectId: string, name: string | null): boolean {
+    let stored: string | null = null;
+    if (name !== null) {
+      const normalized = normalizeProjectName(name);
+      if (normalized === undefined) throw new RangeError("name is not a valid project name");
+      stored = normalized;
+    }
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return false;
+    return (
+      this.#db
+        .update(projects)
+        .set({ name: stored })
+        .where(and(eq(projects.id, projectId), isNull(projects.deletingAt)))
+        .returning({ id: projects.id })
+        .all().length > 0
+    );
+  }
+
+  /** The name of a project, `null` when it has none or is unknown. */
+  projectName(projectId: string): string | null {
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return null;
+    return this.#db.select({ name: projects.name }).from(projects).where(eq(projects.id, projectId)).get()?.name ?? null;
+  }
+
+  /** One live project (not being deleted, not deleted), or `undefined`. */
+  getProject(projectId: string): ListedProject | undefined {
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return undefined;
+    return this.#db
+      .select({ id: projects.id, createdAt: projects.createdAt, group: projects.groupLabel, name: projects.name })
+      .from(projects)
+      .where(and(eq(projects.id, projectId), isNull(projects.deletingAt)))
+      .get();
+  }
+
+  /**
+   * The live projects, newest first (creation time, then id), at most `limit` of them (1 to 500), after the keyset cursor `after` (the
+   * `createdAt` and `id` of the last project of the previous page). A project that is being deleted or is deleted is not listed.
+   */
+  listProjects(options: { readonly limit: number; readonly after?: { readonly createdAt: string; readonly id: string } }): ListedProject[] {
+    const { limit, after } = options;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new RangeError("limit must be an integer from 1 to 500");
+    const live = isNull(projects.deletingAt);
+    const where =
+      after === undefined
+        ? live
+        : and(live, or(lt(projects.createdAt, after.createdAt), and(eq(projects.createdAt, after.createdAt), lt(projects.id, after.id))));
+    return this.#db
+      .select({ id: projects.id, createdAt: projects.createdAt, group: projects.groupLabel, name: projects.name })
+      .from(projects)
+      .where(where)
+      .orderBy(desc(projects.createdAt), desc(projects.id))
+      .limit(limit)
+      .all();
   }
 
   /**

@@ -6,8 +6,9 @@
  * - Tenant data (artifact paths and bytes, request URLs) is untrusted; nothing is executed or
  *   interpreted. Only files named by the verified manifest are ever served; request paths are
  *   resolved against the manifest map, never by probing the filesystem.
- * - Random preview ids are stored only as hashes. Readable slugs are stored verbatim and permanently
- *   reserved to a project. Neither is a credential. New access codes/cookies bind to the immutable preview row, project and digest; old
+ * - Random preview ids are looked up by their hash and never stored in the clear: the control plane keeps a copy sealed under a key
+ *   derived from the preview secret (`previews.preview_id_enc`, so the operator dashboard can list previews). Readable slugs are stored
+ *   verbatim and permanently reserved to a project. Neither is a credential. New access codes/cookies bind to the immutable preview row, project and digest; old
  *   HMAC credentials remain accepted only for legacy random ids. The secret is trusted configuration.
  *   Unauthorized requests get an empty 404 or, for rate-limited attempts, 429. Unknown, expired,
  *   deleted and unauthorized previews remain indistinguishable.

@@ -2,12 +2,23 @@
  * Management REST API (`/v1`), static-artifact-only mode (ADR 0007).
  *
  * Trust and security assumptions (read before changing anything):
- * - Every route except unknown paths authenticates a bearer token first (401), then authorizes
+ * - Every route except unknown paths authenticates a credential first (401), then authorizes
  *   the project: a project token reaches only its own project, an unknown project and a project
  *   the token is not scoped to are the same 404 (no existence oracle). Admin tokens may act on
  *   any existing project and are the only ones that may create projects.
- * - Auth is by header, never by cookie, so cross-site request forgery does not apply. Responses
- *   are `no-store`. There is no brute-force throttling here; the token space is 256 bits.
+ * - Auth is by `Authorization: Bearer` header, with ONE exception: the operator dashboard's session
+ *   cookie (`dashboard-session.ts`). A request that carries no `Authorization` header at all but a
+ *   live `__Host-mf_dash` cookie is authenticated as the operator, i.e. as an admin API token
+ *   (`credential` below is the single place; no route knows about cookies, so there is no privileged
+ *   bypass and every authorization rule is the one an `mfk_` admin token meets, including the
+ *   operator-only routes). Because a cookie is sent by the browser on its own, that path is guarded
+ *   against cross-site request forgery: `deps.dashboardSession.authenticate` accepts the cookie only
+ *   when `Origin` is `https://<management host>` (or `Sec-Fetch-Site: same-origin`) AND the header
+ *   `X-ManyForge-Dashboard: 1` is present, for every method including GET; otherwise the cookie is
+ *   ignored and the request is the 401 an anonymous one gets. A request with an `Authorization`
+ *   header never consults the cookie: bearer authentication is exactly what it always was, and
+ *   for it CSRF does not apply. Responses are `no-store`. There is no brute-force throttling here;
+ *   the token space is 256 bits (the cookie's login has its own, shared with OAuth).
  * - Request bodies are untrusted: JSON is size-capped and strictly validated (unknown keys are
  *   rejected); artifact uploads are streamed, never buffered or unpacked, capped by a declared
  *   exact length, a deadline and bounded concurrency (see `upload.ts`).
@@ -45,6 +56,7 @@ import {
   ENV_SCOPES,
   isPreviewId,
   isProjectGroup,
+  normalizeProjectName,
   type AppDatabaseRow,
   type AppDatabaseScope,
   type ArtifactRuntimeStore,
@@ -170,10 +182,21 @@ export type ManagementDeps = {
   readonly storage: Pick<Storage, "sqlite">;
   readonly projects: Pick<
     DeploymentStore,
-    "createProject" | "projectExists" | "projectLifecycle" | "beginProjectDeletion" | "completeProjectDeletion" | "setProjectGroup" | "projectGroup" | "groupedProjects"
+    | "createProject"
+    | "projectExists"
+    | "projectLifecycle"
+    | "beginProjectDeletion"
+    | "completeProjectDeletion"
+    | "setProjectGroup"
+    | "projectGroup"
+    | "groupedProjects"
+    | "setProjectName"
+    | "projectName"
+    | "listProjects"
+    | "getProject"
   >;
   readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken" | "revokeForProject">;
-  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "deleteForProjectGeneration" | "resolve" | "generationForProject" | "createAccessCode" | "revokeAccessCodes" | "retireAllForProject">;
+  readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "deleteForProjectGeneration" | "resolve" | "generationForProject" | "createAccessCode" | "revokeAccessCodes" | "retireAllForProject" | "listForProject">;
   readonly releases: Pick<ReleaseStore, "publish" | "rollback" | "current" | "history">;
   readonly artifacts: Pick<AnyArtifactStore, "commit" | "lookup">;
   /** The validated runtime descriptors of dynamic artifacts (ADR 0012), recorded when an artifact is accepted. */
@@ -196,6 +219,11 @@ export type ManagementDeps = {
   readonly projectDeletionAfterStep?: ProjectDeletionDeps["afterStep"];
   /** How long `DELETE /v1/projects/:id` waits before answering 504 (the deletion keeps running). Defaults to {@link DEFAULT_PROJECT_DELETION_TIMEOUT_MS}. */
   readonly projectDeletionTimeoutMs?: number;
+  /**
+   * The operator dashboard's session cookie as a credential (see the trust model above). Absent when the dashboard is not configured
+   * (no operator password): then a cookie is never looked at.
+   */
+  readonly dashboardSession?: { readonly authenticate: (request: Request) => boolean } | undefined;
   /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
   readonly unlockLogin: () => void;
   /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
@@ -219,6 +247,40 @@ export function maxManifestBytes(limits: ArtifactLimits): number {
 /** Largest acceptable upload body for these limits; also the transport-level request cap. */
 export function maxUploadBodyBytes(limits: ArtifactLimits): number {
   return UPLOAD_HEADER_BYTES + maxManifestBytes(limits) + limits.maxTotalBytes;
+}
+
+/** Most projects one `GET /v1/projects` page returns, and how many it returns without `limit`. */
+export const MAX_PROJECT_LIST_LIMIT = 200;
+export const DEFAULT_PROJECT_LIST_LIMIT = 100;
+/** Most previews `GET /v1/projects/:id/previews` returns, and how many it returns without `limit`. */
+export const MAX_PREVIEW_LIST_LIMIT = 200;
+export const DEFAULT_PREVIEW_LIST_LIMIT = 100;
+
+/** An optional integer query parameter in `[min, max]`; absent is `undefined`, anything else outside is the fixed 400. */
+function queryInt(query: URLSearchParams, name: string, min: number, max: number): number | undefined {
+  const raw = query.get(name);
+  if (raw === null) return undefined;
+  const value = /^[0-9]{1,9}$/.test(raw) ? Number(raw) : NaN;
+  if (!(value >= min && value <= max)) throw new ApiError(400, "invalid_request", `${name} must be an integer from ${min} to ${max}`);
+  return value;
+}
+
+const encodeProjectCursor = (project: { readonly createdAt: string; readonly id: string }): string =>
+  Buffer.from(JSON.stringify([project.createdAt, project.id]), "utf8").toString("base64url");
+
+/** The keyset cursor `encodeProjectCursor` made; anything else (not ours, tampered, oversized) is the fixed 400. */
+function parseProjectCursor(cursor: string): { readonly createdAt: string; readonly id: string } {
+  const invalid = () => new ApiError(400, "invalid_request", "cursor is not one this server returned");
+  if (cursor.length > 200 || !/^[A-Za-z0-9_-]+$/.test(cursor)) throw invalid();
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+  } catch {
+    throw invalid();
+  }
+  if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== "string" || typeof value[1] !== "string") throw invalid();
+  if (value[0].length > 40 || !PROJECT_ID.test(value[1])) throw invalid();
+  return { createdAt: value[0], id: value[1] };
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -311,6 +373,21 @@ function groupField(body: Record<string, unknown>, required: boolean): string | 
     throw new ApiError(400, "invalid_request", "group must be null or a lowercase slug of 1 to 40 letters, digits and hyphens, not starting or ending with a hyphen");
   }
   return value;
+}
+
+/**
+ * A project name from a request body: 1 to 64 characters after trimming, no control, format or separator character
+ * (`normalizeProjectName`). `null` clears it. Absent is `undefined`. Anything else is the same fixed 400.
+ */
+function nameField(body: Record<string, unknown>): string | null | undefined {
+  if (!Object.hasOwn(body, "name")) return undefined;
+  const value = body.name;
+  if (value === null) return null;
+  const name = normalizeProjectName(value);
+  if (name === undefined) {
+    throw new ApiError(400, "invalid_request", "name must be null or 1 to 64 characters without control characters");
+  }
+  return name;
 }
 
 /** Optional boolean flag: absent means false; anything but a JSON boolean is a 400 (never coerced). */
@@ -773,27 +850,35 @@ export function createManagementApp(deps: ManagementDeps) {
     return run;
   }
 
-  function authenticate(request: Request): TokenScope {
+  /**
+   * Who is calling: the scope of the credential and whether it is the operator's. THE place credentials are read. An `Authorization`
+   * header decides alone (a bearer token, an `mfk_` one being the operator's); only a request with no such header at all may be
+   * authenticated by the dashboard cookie, and then as the operator (an admin scope), if `dashboardSession` accepts it.
+   */
+  function credential(request: Request): { readonly scope: TokenScope; readonly operator: boolean } {
     const secret = parseBearer(request);
-    const scope = secret === undefined ? undefined : tokens.authenticate(secret);
-    if (!scope) {
-      throw new ApiError(401, "unauthorized", "a valid bearer token is required", {
-        headers: { "WWW-Authenticate": 'Bearer realm="manyforge"' },
-      });
+    if (secret !== undefined) {
+      const scope = tokens.authenticate(secret);
+      if (scope) return { scope, operator: secret.startsWith("mfk_") && scope.kind === "admin" };
+    } else if (request.headers.get("authorization") === null && deps.dashboardSession?.authenticate(request) === true) {
+      return { scope: { kind: "admin" }, operator: true };
     }
-    return scope;
+    throw new ApiError(401, "unauthorized", "a valid bearer token is required", {
+      headers: { "WWW-Authenticate": 'Bearer realm="manyforge"' },
+    });
+  }
+
+  function authenticate(request: Request): TokenScope {
+    return credential(request).scope;
   }
 
   /**
-   * The operator routes: a long-lived admin API token (`mfk_`) and nothing else. An agent's OAuth
+   * The operator routes: a long-lived admin API token (`mfk_`) or the operator's dashboard session, and nothing else. An agent's OAuth
    * credential, even one with admin scope, must not be able to manage who else has access.
    */
   function authenticateOperator(request: Request): void {
-    const scope = authenticate(request); // 401 for a missing or unknown credential
-    const secret = parseBearer(request);
-    if (secret === undefined || !secret.startsWith("mfk_") || scope.kind !== "admin") {
-      throw new ApiError(403, "forbidden", "an admin API token is required");
-    }
+    const who = credential(request); // 401 for a missing or unknown credential
+    if (!who.operator) throw new ApiError(403, "forbidden", "an admin API token is required");
   }
 
   /** Authenticates, then confines the token to the project. Unknown and foreign are both 404. */
@@ -1128,9 +1213,11 @@ export function createManagementApp(deps: ManagementDeps) {
         if (authenticate(request).kind !== "admin") {
           throw new ApiError(403, "forbidden", "an admin token is required");
         }
-        // The body is optional (it always was empty): only `group` may be given, validated before anything is created.
+        // The body is optional (it always was empty): only `group` and `name` may be given, validated before anything is created.
         const hasBody = request.body !== null && request.headers.get("content-length") !== "0";
-        const group = hasBody ? groupField(await readJsonObject(request, ["group"]), false) : undefined;
+        const fields = hasBody ? await readJsonObject(request, ["group", "name"]) : undefined;
+        const group = fields === undefined ? undefined : groupField(fields, false);
+        const name = fields === undefined ? undefined : nameField(fields);
         // The remote MCP endpoint calls this in-process with an `mfi_` credential and never uses the
         // project token (its grant already works for the project), so it can ask for none. The option
         // exists only for that internal credential: from anyone else the header is ignored.
@@ -1139,11 +1226,15 @@ export function createManagementApp(deps: ManagementDeps) {
         // Project and token are created together or not at all.
         const created = deps.storage.sqlite
           .transaction(() => {
-            const project = projects.createProject({ at: iso(deps.now()), ...(group !== undefined ? { group } : {}) });
-            if (withoutToken) return { id: project.id, createdAt: project.createdAt, group: project.group };
+            const project = projects.createProject({
+              at: iso(deps.now()),
+              ...(group !== undefined ? { group } : {}),
+              ...(name !== undefined ? { name } : {}),
+            });
+            if (withoutToken) return { id: project.id, createdAt: project.createdAt, group: project.group, name: project.name };
             const issued = tokens.issueProjectToken(project.id);
             if (!issued.ok) throw new Error("project vanished inside its own transaction");
-            return { id: project.id, token: issued.secret, createdAt: project.createdAt, group: project.group };
+            return { id: project.id, token: issued.secret, createdAt: project.createdAt, group: project.group, name: project.name };
           })
           .immediate();
         return json(201, { ...created, siteUrl: siteUrl(created.id) });
@@ -1154,14 +1245,66 @@ export function createManagementApp(deps: ManagementDeps) {
     .patch(
       "/v1/projects/:id",
       async ({ request, params }) => {
-        // Authorized like project creation (an admin credential, never a project token). Only the group label can change: it identifies
-        // several independent projects together for resource accounting and gives them nothing in common.
+        // Authorized like project creation (an admin credential, never a project token). Only labels can change: the group (it identifies
+        // several independent projects together for resource accounting and gives them nothing in common) and the display name.
         if (authenticate(request).kind !== "admin") throw new ApiError(403, "forbidden", "an admin token is required");
         if (!PROJECT_ID.test(params.id) || !projects.projectExists(params.id)) throw notFound();
-        const group = groupField(await readJsonObject(request, ["group"]), true) ?? null;
-        // A project deleted since the check above is refused here as well (the store only updates a live project).
-        if (!projects.setProjectGroup(params.id, group)) throw notFound();
-        return json(200, { id: params.id, group });
+        const body = await readJsonObject(request, ["group", "name"]);
+        const group = groupField(body, false);
+        const name = nameField(body);
+        if (group === undefined && name === undefined) {
+          throw new ApiError(400, "invalid_request", "provide group (a lowercase slug, or null to clear it) and/or name (1 to 64 characters, or null to clear it)");
+        }
+        // Both labels change together or not at all. A project deleted since the check above is refused here as well (the store only
+        // updates a live project).
+        const changed = deps.storage.sqlite
+          .transaction(() => {
+            if (group !== undefined && !projects.setProjectGroup(params.id, group)) return false;
+            if (name !== undefined && !projects.setProjectName(params.id, name)) return false;
+            return true;
+          })
+          .immediate();
+        if (!changed) throw notFound();
+        return json(200, { id: params.id, group: projects.projectGroup(params.id), name: projects.projectName(params.id) });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects",
+      ({ request }) => {
+        // The operator's overview. An admin credential lists every live project; a project token lists exactly its own project (never
+        // another one, and nothing about their number). A project that is being deleted or is deleted is not listed.
+        const scope = authenticate(request);
+        const query = new URL(request.url).searchParams;
+        const limit = queryInt(query, "limit", 1, MAX_PROJECT_LIST_LIMIT) ?? DEFAULT_PROJECT_LIST_LIMIT;
+        const view = (project: { readonly id: string; readonly createdAt: string; readonly group: string | null; readonly name: string | null }) => {
+          const live = releases.current(project.id);
+          return {
+            id: project.id,
+            name: project.name,
+            group: project.group,
+            createdAt: project.createdAt,
+            siteUrl: siteUrl(project.id),
+            // What production serves right now; null until something is published.
+            live: live === undefined ? null : { digest: live.digest, seq: live.seq, at: iso(live.at) },
+          };
+        };
+        if (scope.kind === "project") {
+          const own = projects.getProject(scope.projectId);
+          return json(200, { projects: own === undefined ? [] : [view(own)], nextCursor: null });
+        }
+        const cursor = query.get("cursor");
+        const rows = projects.listProjects({
+          limit: limit + 1,
+          ...(cursor !== null ? { after: parseProjectCursor(cursor) } : {}),
+        });
+        const page = rows.slice(0, limit);
+        const last = page[page.length - 1];
+        return json(200, {
+          projects: page.map(view),
+          nextCursor: rows.length > limit && last !== undefined ? encodeProjectCursor(last) : null,
+        });
       },
       { parse: "none" },
     )
@@ -1286,6 +1429,29 @@ export function createManagementApp(deps: ManagementDeps) {
           accessUrl: urls.accessUrl,
           expiresAt: iso(created.expiresAt),
           instance,
+        });
+      },
+      { parse: "none" },
+    )
+
+    .get(
+      "/v1/projects/:id/previews",
+      ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const query = new URL(request.url).searchParams;
+        const limit = queryInt(query, "limit", 1, MAX_PREVIEW_LIST_LIMIT) ?? DEFAULT_PREVIEW_LIST_LIMIT;
+        // The project's live previews, newest first. No `accessUrl`: that is a credential, and listing must not mint one per row; ask for
+        // one preview (`GET .../previews/:previewId`) to get a fresh access link. A preview created before migration 0029 whose generated
+        // id was never stored has `previewId: null` (it cannot be addressed and expires within seven days).
+        return json(200, {
+          previews: previews.listForProject(params.id, limit).map((preview) => ({
+            previewId: preview.previewId,
+            digest: preview.digest,
+            createdAt: iso(preview.createdAt),
+            expiresAt: iso(preview.expiresAt),
+            url: preview.previewId === null ? null : `https://${previewHostname(preview.previewId, deps.previewBaseDomain, deps.hostLayout)}/`,
+            instance: preview.previewId === null ? null : { state: previewInstanceState(deps.hosting, preview.previewId) },
+          })),
         });
       },
       { parse: "none" },

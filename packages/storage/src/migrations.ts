@@ -1963,6 +1963,135 @@ ALTER TABLE projects ADD COLUMN group_label TEXT CHECK (
 );
 `,
   },
+  {
+    id: "0028_project_name",
+    // An optional display name of a project (the operator dashboard lists projects by it). It is only a label: it is not unique and
+    // is never part of any identity, routing or authorization. NULL means no name, so every project that exists before this migration
+    // keeps its meaning. The CHECK repeats the API's shape as a backstop (1 to 64 characters, already trimmed, no ASCII control
+    // character); the API additionally refuses Unicode control, format and line/paragraph-separator characters. Like `group_label` it
+    // may change (the projects_guard_update trigger only protects the identity and the deletion marks).
+    sql: `
+ALTER TABLE projects ADD COLUMN name TEXT CHECK (
+  name IS NULL OR (
+    length(name) BETWEEN 1 AND 64
+    AND name = trim(name)
+    AND name NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*')
+    AND instr(name, char(0)) = 0
+  )
+);
+`,
+  },
+  {
+    id: "0029_preview_id_listing",
+    // The operator dashboard lists a project's live previews, which needs the preview id (the host label) back. Until now only its
+    // SHA-256 was stored and the id itself never was. It still is never stored in the clear: the new immutable `preview_id_enc` column
+    // holds it as an AES-256-GCM envelope ('mfe1.<key version>.<...>', HKDF info 'mf-preview-id-v1' over the server's preview secret,
+    // AAD bound to the row's id_hash), so a database read does not list preview hostnames. A preview created before this migration, or
+    // by a store opened without the box, has NULL there; the store then falls back to `slug` (the id for an agent-chosen slug, which is
+    // stored in the clear already), and a generated id created earlier cannot be recovered, so such a preview is listed without an id
+    // (it expires within seven days). `id_hash` stays the lookup key. The update guard is recreated to cover the new column.
+    sql: `
+ALTER TABLE previews ADD COLUMN preview_id_enc TEXT CHECK (
+  preview_id_enc IS NULL OR (substr(preview_id_enc, 1, 5) = 'mfe1.' AND length(preview_id_enc) <= 512)
+);
+
+DROP TRIGGER previews_guard_update;
+CREATE TRIGGER previews_guard_update
+BEFORE UPDATE ON previews
+WHEN OLD.deleted_at IS NOT NULL
+  OR NEW.id <> OLD.id
+  OR NEW.id_hash <> OLD.id_hash
+  OR NEW.project_id <> OLD.project_id
+  OR NEW.digest <> OLD.digest
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+  OR NEW.slug IS NOT OLD.slug
+  OR NEW.preview_id_enc IS NOT OLD.preview_id_enc
+BEGIN
+  SELECT RAISE(ABORT, 'previews: only deletion may be recorded');
+END;
+`,
+  },
+  {
+    id: "0030_dashboard_sessions",
+    // Operator dashboard sessions (docs/api.md, "Operator dashboard session"). The cookie value is 256 random bits; only its SHA-256 is
+    // stored, so a database read cannot be replayed as a credential, and a session survives a restart. A session has an absolute expiry
+    // and is revoked by writing `revoked_at` (logout, or making room when too many are live); expired and revoked rows may be deleted.
+    // Identity never changes and a revocation is final.
+    //
+    // oauth_audit gets the 'dashboard_login' and 'dashboard_logout' events: the dashboard login shares the operator password, its lockout
+    // and the audit log with the OAuth consent page, so the startup replay of the lockout state must see a dashboard success (it clears
+    // the bucket, like a consent). SQLite cannot alter a CHECK, so the table is rebuilt exactly as 0009 did: same columns, same ids
+    // (the AUTOINCREMENT sequence continues), same append-only triggers.
+    sql: `
+CREATE TABLE dashboard_sessions (
+  id_hash TEXT PRIMARY KEY NOT NULL CHECK (length(id_hash) = 64 AND id_hash NOT GLOB '*[^0-9a-f]*'),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+  revoked_at INTEGER CHECK (revoked_at IS NULL OR revoked_at >= created_at)
+) STRICT;
+
+CREATE INDEX dashboard_sessions_expires ON dashboard_sessions (expires_at);
+
+CREATE TRIGGER dashboard_sessions_no_replace
+BEFORE INSERT ON dashboard_sessions
+WHEN EXISTS (SELECT 1 FROM dashboard_sessions WHERE id_hash = NEW.id_hash) OR NEW.revoked_at IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'dashboard_sessions: rows are never replaced and start unrevoked');
+END;
+
+CREATE TRIGGER dashboard_sessions_guard_update
+BEFORE UPDATE ON dashboard_sessions
+WHEN OLD.revoked_at IS NOT NULL
+  OR NEW.revoked_at IS NULL
+  OR NEW.id_hash <> OLD.id_hash
+  OR NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+BEGIN
+  SELECT RAISE(ABORT, 'dashboard_sessions: only revocation may be recorded');
+END;
+
+CREATE TABLE oauth_audit_v3 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+  at INTEGER NOT NULL CHECK (at >= 0),
+  event TEXT NOT NULL CHECK (event IN (
+    'client_registered', 'client_pruned', 'consent_granted', 'consent_denied', 'login_failed',
+    'lockout', 'token_issued', 'token_refreshed', 'refresh_reuse', 'code_reuse',
+    'grant_revoked', 'client_revoked', 'unlock', 'dashboard_login', 'dashboard_logout'
+  )),
+  client_id TEXT CHECK (client_id IS NULL OR (length(client_id) = 26 AND substr(client_id, 1, 4) = 'mfc_')),
+  grant_id TEXT CHECK (grant_id IS NULL OR (length(grant_id) = 26 AND substr(grant_id, 1, 4) = 'mfg_')),
+  ip_bucket TEXT CHECK (ip_bucket IS NULL OR (length(ip_bucket) BETWEEN 1 AND 64 AND instr(ip_bucket, char(0)) = 0))
+) STRICT;
+
+INSERT INTO oauth_audit_v3 (id, at, event, client_id, grant_id, ip_bucket)
+SELECT id, at, event, client_id, grant_id, ip_bucket FROM oauth_audit ORDER BY id;
+
+DROP TABLE oauth_audit;
+ALTER TABLE oauth_audit_v3 RENAME TO oauth_audit;
+
+CREATE INDEX oauth_audit_at ON oauth_audit (at);
+
+CREATE TRIGGER oauth_audit_no_replace
+BEFORE INSERT ON oauth_audit
+WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM oauth_audit WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+
+CREATE TRIGGER oauth_audit_no_update
+BEFORE UPDATE ON oauth_audit
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+
+CREATE TRIGGER oauth_audit_no_delete
+BEFORE DELETE ON oauth_audit
+BEGIN
+  SELECT RAISE(ABORT, 'oauth_audit is append-only');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

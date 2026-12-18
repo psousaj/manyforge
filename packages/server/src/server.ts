@@ -40,6 +40,7 @@ import {
 import {
   ArtifactRuntimeStore,
   type AppDatabaseRow,
+  DashboardSessionStore,
   DeploymentStore,
   DomainStore,
   ENV_HKDF_INFO,
@@ -49,6 +50,7 @@ import {
   ProjectAuthStore,
   ProjectDataStore,
   PreviewStore,
+  PREVIEW_ID_HKDF_INFO,
   ProjectEnvStore,
   ReleaseStore,
   TokenStore,
@@ -63,9 +65,11 @@ import {
   createCertificateDecider,
   type CertificateDecision,
 } from "./certificate-ask";
-import { createSecretBox, type SecretBox } from "@manyforge/secrets";
+import { createSecretBox, MIN_KEY_BYTES, type SecretBox } from "@manyforge/secrets";
 import { ARTIFACT_HOSTING_MODE, type McpConfig, type ServerConfig } from "./config";
-import { createOAuthServer, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
+import { createOAuthServer, DEFAULT_OAUTH_LIMITS, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
+import { createDashboardSessions, type DashboardSessions } from "./dashboard-session";
+import { OperatorLogin } from "./operator-login";
 import { createDocsSite } from "./docs-site";
 import { InternalCredentials } from "./internal-credentials";
 import { createMcpEndpoint, type McpEndpoint } from "./mcp-endpoint";
@@ -149,8 +153,15 @@ export type CreateServerOptions = TuningOptions & {
   readonly mcpStagingRoot?: string;
   /** Limits and timings of the remote upload staging; for tests and tuning. */
   readonly uploadTuning?: Partial<Omit<UploadStagingOptions, "root" | "limits" | "now">>;
-  /** Limits and the password verifier of the authorization server; for tests and tuning. */
+  /** Limits and the password verifier of the authorization server (and so of the dashboard login, which shares its guard); for tests and tuning. */
   readonly oauthTuning?: Partial<Pick<OAuthServerDeps, "limits" | "verifyPassword">>;
+  /** Tuning of the operator dashboard sessions (lifetime, live-session cap, login attempt limits); for tests. */
+  readonly dashboardTuning?: {
+    readonly ttlMs?: number;
+    readonly maxLive?: number;
+    readonly attemptsPerIpPer15Min?: number;
+    readonly attemptsGlobalPer15Min?: number;
+  };
   /**
    * Customer-owned domains (issue #15, ADR 0013). Without it the `/domains` routes answer `503 domains_unavailable` and no
    * custom host is ever served. `startServer` builds it from `MANYFORGE_DOMAIN_PROVIDER` and the settings next to it.
@@ -233,7 +244,16 @@ export function createServer(options: CreateServerOptions): Server {
 
   const projects = new DeploymentStore(storage.db);
   const tokens = new TokenStore(storage.db, { clock });
-  const previews = new PreviewStore(storage.db, { clock });
+  // New previews' ids are kept sealed (never in the clear) so the operator dashboard can list them; the key derives from the preview
+  // secret (HKDF info `mf-preview-id-v1`). A secret under 32 bytes is refused here, loudly, with a TypeError at startup (the
+  // configuration loader and the gateways refuse it too), so sealing can never be silently off.
+  if (!(config.previewSecret instanceof Uint8Array) || config.previewSecret.byteLength < MIN_KEY_BYTES) {
+    throw new TypeError(`previewSecret must be a Uint8Array of at least ${MIN_KEY_BYTES} bytes`);
+  }
+  const previews = new PreviewStore(storage.db, {
+    clock,
+    idBox: createSecretBox({ masterKey: config.previewSecret, info: PREVIEW_ID_HKDF_INFO }),
+  });
   const releases = new ReleaseStore(storage.db, { clock });
   const oauth = new OAuthStore(storage.db, { clock });
   const runtimes = new ArtifactRuntimeStore(storage.db, { clock });
@@ -344,6 +364,37 @@ export function createServer(options: CreateServerOptions): Server {
       : {}),
     ...authOptions,
   });
+  // The operator password guard (verification queue, lockout, audit, unlock) exists once and is shared by the OAuth consent page and the
+  // dashboard session login, so neither is a weaker way around the other's lockout. Both need the operator password hash, so both exist
+  // exactly when remote MCP is configured; without it `/dashboard/api/session` is an unknown path (404).
+  const operatorLogin =
+    options.mcp === undefined
+      ? undefined
+      : new OperatorLogin({
+          store: oauth,
+          operatorPasswordHash: options.mcp.operatorPasswordHash,
+          trustedProxies,
+          now: clock,
+          globalFailuresPerHour: { ...DEFAULT_OAUTH_LIMITS, ...options.oauthTuning?.limits }.globalFailuresPerHour,
+          ...(options.oauthTuning?.verifyPassword !== undefined ? { verifyPassword: options.oauthTuning.verifyPassword } : {}),
+        });
+  const dashboard: DashboardSessions | undefined =
+    operatorLogin === undefined
+      ? undefined
+      : createDashboardSessions({
+          origin: `https://${config.managementHost.toLowerCase()}`,
+          sessions: new DashboardSessionStore(storage.db, {
+            clock,
+            ...(options.dashboardTuning?.ttlMs !== undefined ? { ttlMs: options.dashboardTuning.ttlMs } : {}),
+            ...(options.dashboardTuning?.maxLive !== undefined ? { maxLive: options.dashboardTuning.maxLive } : {}),
+          }),
+          login: operatorLogin,
+          audit: oauth,
+          now: clock,
+          onInternalError,
+          ...(options.dashboardTuning?.attemptsPerIpPer15Min !== undefined ? { attemptsPerIpPer15Min: options.dashboardTuning.attemptsPerIpPer15Min } : {}),
+          ...(options.dashboardTuning?.attemptsGlobalPer15Min !== undefined ? { attemptsGlobalPer15Min: options.dashboardTuning.attemptsGlobalPer15Min } : {}),
+        });
   // The in-process REST client of `/mcp` presents short-lived `mfi_` credentials; they resolve before
   // the token store, and only inside this process (see `route`, which refuses them from outside).
   const internal = new InternalCredentials();
@@ -377,7 +428,8 @@ export function createServer(options: CreateServerOptions): Server {
     ...(options.projectDeletionTimeoutMs !== undefined ? { projectDeletionTimeoutMs: options.projectDeletionTimeoutMs } : {}),
     ...(domainService !== undefined ? { domains: domainService } : {}),
     oauth,
-    unlockLogin: () => (oauthServer === undefined ? oauth.audit({ event: "unlock" }) : oauthServer.unlock()),
+    ...(dashboard !== undefined ? { dashboardSession: { authenticate: dashboard.authenticate } } : {}),
+    unlockLogin: () => (operatorLogin === undefined ? oauth.audit({ event: "unlock" }) : operatorLogin.unlock()),
     limits,
     maxConcurrentUploadsPerProject: options.maxConcurrentUploadsPerProject ?? 2,
     maxConcurrentUploads: options.maxConcurrentUploads ?? 8,
@@ -402,6 +454,7 @@ export function createServer(options: CreateServerOptions): Server {
           store: oauth,
           projects,
           operatorPasswordHash: options.mcp.operatorPasswordHash,
+          ...(operatorLogin !== undefined ? { login: operatorLogin } : {}),
           trustedProxies,
           now: clock,
           onInternalError,
@@ -447,6 +500,8 @@ export function createServer(options: CreateServerOptions): Server {
       if (mcpResponse !== undefined) return mcpResponse;
       const oauthResponse = await oauthServer?.handle(request, peer);
       if (oauthResponse !== undefined) return oauthResponse;
+      const dashboardResponse = await dashboard?.handle(request, peer);
+      if (dashboardResponse !== undefined) return dashboardResponse;
       // `mfi_` credentials exist only inside this process; one arriving over the network is never valid.
       if (/^Bearer mfi_/i.test(request.headers.get("authorization") ?? "")) {
         return errorResponse(

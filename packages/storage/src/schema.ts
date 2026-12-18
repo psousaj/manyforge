@@ -50,6 +50,8 @@ export const projects = sqliteTable("projects", {
   deletedAt: integer("deleted_at"),
   /** Migration 0027. Optional group label (a lowercase slug); null for a project with none. Only a label: no shared behaviour. */
   groupLabel: text("group_label"),
+  /** Migration 0028. Optional display name (1 to 64 characters, trimmed); null for none. Only a label: not unique, never an identity. */
+  name: text("name"),
 });
 
 export const deployments = sqliteTable(
@@ -154,6 +156,8 @@ export const previews = sqliteTable("previews", {
   deletedAt: integer("deleted_at"),
   /** The agent-chosen slug (migration 0017), which is the preview id when set; NULL for generated ids. */
   slug: text("slug"),
+  /** Migration 0029. The preview id sealed under `mf-preview-id-v1` (never in the clear), so the dashboard can list previews. NULL before the migration or without a box; then `slug` or nothing. */
+  previewIdEnc: text("preview_id_enc"),
 });
 
 /** A short `?k=` access code of a preview (migration 0017); only SHA-256 is stored. Times are epoch milliseconds. */
@@ -392,6 +396,8 @@ export const OAUTH_AUDIT_EVENTS = [
   "grant_revoked",
   "client_revoked",
   "unlock",
+  "dashboard_login",
+  "dashboard_logout",
 ] as const;
 export type OAuthAuditEvent = (typeof OAUTH_AUDIT_EVENTS)[number];
 
@@ -452,4 +458,12 @@ export const oauthAudit = sqliteTable("oauth_audit", {
   clientId: text("client_id"),
   grantId: text("grant_id"),
   ipBucket: text("ip_bucket"),
+});
+
+/** Migration 0030. Operator dashboard sessions: only the SHA-256 of the 256-bit cookie value; absolute expiry; revocation is final. Times are epoch milliseconds. */
+export const dashboardSessions = sqliteTable("dashboard_sessions", {
+  idHash: text("id_hash").primaryKey(),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  revokedAt: integer("revoked_at"),
 });
