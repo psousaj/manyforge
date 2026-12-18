@@ -1,6 +1,6 @@
 /**
  * `manyforge hash-password` (or `bun run hash-password`): reads the operator password from stdin
- * without echoing it and prints the argon2id PHC string for `MANYFORGE_OPERATOR_PASSWORD_HASH` on
+ * without echoing it and prints the argon2id PHC string for `MANYFORGE_OPERATOR_PASSWORD_HASH` (the alternative to `MANYFORGE_OPERATOR_PASSWORD`) on
  * stdout. On a terminal it asks twice; with piped input it reads one line. Nothing else is written
  * to stdout, and the password is never written anywhere.
  */

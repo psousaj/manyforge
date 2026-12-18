@@ -1,10 +1,10 @@
 import { tlsWarnings } from "./caddyfile";
-import { ConfigError, loadConfig } from "./config";
+import { ConfigError, loadProcessConfig } from "./config";
 import { startServer } from "./server";
 
 let config;
 try {
-  config = loadConfig(process.env);
+  config = loadProcessConfig();
 } catch (error) {
   if (error instanceof ConfigError) {
     console.error(error.message);

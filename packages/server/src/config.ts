@@ -13,7 +13,12 @@ import {
   type HostLayout,
 } from "@manyforge/gateway";
 import { HOSTING_ENV_NAMES, HostingConfigError, readHostingConfig, type HostingConfig } from "@manyforge/hosting";
-import { isAcceptableOperatorPasswordHash } from "./operator-password";
+import {
+  hashOperatorPasswordSync,
+  isAcceptableOperatorPasswordHash,
+  OPERATOR_PASSWORD_MAX_LENGTH,
+  OPERATOR_PASSWORD_MIN_LENGTH,
+} from "./operator-password";
 import { DOMAIN_ENV_NAMES, readDomains, type DomainsConfig } from "./domains/config";
 
 export { DOMAIN_ENV_NAMES, type DomainsConfig } from "./domains/config";
@@ -66,11 +71,14 @@ export const TLS_ENV_NAMES = [
 ] as const;
 
 /**
- * The remote MCP authorization server (`MANYFORGE_OPERATOR_PASSWORD_HASH`). Absent means every OAuth,
- * well-known and `/mcp` path answers 404.
+ * The remote MCP authorization server (`MANYFORGE_OPERATOR_PASSWORD` or `MANYFORGE_OPERATOR_PASSWORD_HASH`).
+ * Absent means every OAuth, well-known and `/mcp` path answers 404.
  */
 export type McpConfig = {
-  /** argon2id PHC string of the operator password. Non-enumerable: logging the config cannot leak it. */
+  /**
+   * argon2id PHC string of the operator password (given, or computed at startup from `MANYFORGE_OPERATOR_PASSWORD`,
+   * whose plaintext is never kept). Non-enumerable: logging the config cannot leak it.
+   */
   readonly operatorPasswordHash: string;
   /** Exact `Origin` values (besides requests with none) the `/mcp` endpoint accepts; empty by default. */
   readonly allowedOrigins: readonly string[];
@@ -81,7 +89,12 @@ export type McpConfig = {
   readonly allowStaticTokens: boolean;
 };
 
-export const MCP_ENV_NAMES = ["MANYFORGE_OPERATOR_PASSWORD_HASH", "MANYFORGE_MCP_ALLOWED_ORIGINS", "MANYFORGE_MCP_ALLOW_STATIC_TOKENS"] as const;
+export const MCP_ENV_NAMES = [
+  "MANYFORGE_OPERATOR_PASSWORD",
+  "MANYFORGE_OPERATOR_PASSWORD_HASH",
+  "MANYFORGE_MCP_ALLOWED_ORIGINS",
+  "MANYFORGE_MCP_ALLOW_STATIC_TOKENS",
+] as const;
 
 
 /**
@@ -413,13 +426,30 @@ function isLoopbackOriginHost(hostname: string): boolean {
 
 /** Parses the remote MCP settings. Values are never echoed in problems. */
 function readMcp(env: Readonly<Record<string, string | undefined>>, problems: string[]): McpConfig | undefined {
-  const hash = env.MANYFORGE_OPERATOR_PASSWORD_HASH;
+  // An empty value means unset for both (Coolify passes a blank variable as ""), so remote MCP and the dashboard are simply off.
+  const password = env.MANYFORGE_OPERATOR_PASSWORD;
+  const givenHash = env.MANYFORGE_OPERATOR_PASSWORD_HASH;
   const originsText = env.MANYFORGE_MCP_ALLOWED_ORIGINS;
-  const hashSet = hash !== undefined && hash !== "";
+  const passwordSet = password !== undefined && password !== "";
+  const givenHashSet = givenHash !== undefined && givenHash !== "";
+  const hashSet = passwordSet || givenHashSet;
   const originsSet = originsText !== undefined && originsText !== "";
-  if (hash === "") problems.push("MANYFORGE_OPERATOR_PASSWORD_HASH must not be empty (leave it unset to disable remote MCP)");
   let valid = hashSet;
-  if (hashSet && !isAcceptableOperatorPasswordHash(hash)) {
+  let hash: string | undefined = givenHashSet ? givenHash : undefined;
+  if (passwordSet && givenHashSet) {
+    valid = false;
+    problems.push("MANYFORGE_OPERATOR_PASSWORD and MANYFORGE_OPERATOR_PASSWORD_HASH are mutually exclusive; set only one");
+  } else if (passwordSet) {
+    // The plaintext is hashed once here and goes no further: only the hash is kept. Problems never echo the value.
+    try {
+      hash = hashOperatorPasswordSync(password);
+    } catch {
+      valid = false;
+      problems.push(
+        `MANYFORGE_OPERATOR_PASSWORD must be ${OPERATOR_PASSWORD_MIN_LENGTH} to ${OPERATOR_PASSWORD_MAX_LENGTH} characters (leave it empty to disable remote MCP and the dashboard)`,
+      );
+    }
+  } else if (givenHashSet && !isAcceptableOperatorPasswordHash(givenHash)) {
     valid = false;
     problems.push(
       "MANYFORGE_OPERATOR_PASSWORD_HASH must be an argon2id PHC string ($argon2id$v=19$m=<memory KiB>,t=<iterations>,p=<lanes>$<salt>$<hash>) with m >= 19456 and t >= 2; create one with `hash-password`",
@@ -427,7 +457,7 @@ function readMcp(env: Readonly<Record<string, string | undefined>>, problems: st
   }
   const origins: string[] = [];
   if (originsSet) {
-    if (!hashSet) problems.push("MANYFORGE_MCP_ALLOWED_ORIGINS requires MANYFORGE_OPERATOR_PASSWORD_HASH");
+    if (!hashSet) problems.push("MANYFORGE_MCP_ALLOWED_ORIGINS requires MANYFORGE_OPERATOR_PASSWORD or MANYFORGE_OPERATOR_PASSWORD_HASH");
     const items = originsText.split(",").map((item) => item.trim());
     let bad = items.length > MAX_ALLOWED_ORIGINS;
     for (const item of items) {
@@ -451,10 +481,10 @@ function readMcp(env: Readonly<Record<string, string | undefined>>, problems: st
   let allowStaticTokens = false;
   if (staticText !== undefined && staticText !== "") {
     if (staticText !== "1") problems.push('MANYFORGE_MCP_ALLOW_STATIC_TOKENS must be exactly "1" to accept static API tokens at /mcp (leave it unset to refuse them)');
-    else if (!hashSet) problems.push("MANYFORGE_MCP_ALLOW_STATIC_TOKENS requires MANYFORGE_OPERATOR_PASSWORD_HASH");
+    else if (!hashSet) problems.push("MANYFORGE_MCP_ALLOW_STATIC_TOKENS requires MANYFORGE_OPERATOR_PASSWORD or MANYFORGE_OPERATOR_PASSWORD_HASH");
     else allowStaticTokens = true;
   }
-  if (!valid || !hashSet) return undefined;
+  if (!valid || !hashSet || hash === undefined) return undefined;
   const config = { allowedOrigins: Object.freeze(origins), allowStaticTokens } as { allowedOrigins: readonly string[]; allowStaticTokens: boolean };
   Object.defineProperty(config, "operatorPasswordHash", { value: hash, enumerable: false });
   return Object.freeze(config) as McpConfig;
@@ -685,6 +715,18 @@ export function loadBlobMigrationConfig(env: Readonly<Record<string, string | un
   const blobStore = readBlobStore({ ...env, MANYFORGE_BLOB_STORE: "s3" }, problems);
   if (problems.length > 0 || dataRoot === undefined || blobStore === undefined) throw new ConfigError(problems);
   return { dataRoot, blobStore };
+}
+
+/**
+ * `loadConfig` over `process.env` (or the given object), then removes `MANYFORGE_OPERATOR_PASSWORD` from it, success
+ * or failure: the plaintext has been hashed by then, and nothing this process spawns may inherit it.
+ */
+export function loadProcessConfig(env: Record<string, string | undefined> = process.env): ServerConfig {
+  try {
+    return loadConfig(env);
+  } finally {
+    delete env.MANYFORGE_OPERATOR_PASSWORD;
+  }
 }
 
 /**

@@ -9,6 +9,7 @@ export {
   DEFAULT_LISTEN_ADDRESS,
   BLOB_ENV_NAMES,
   loadConfig,
+  loadProcessConfig,
   MCP_ENV_NAMES,
   readRuntimeConfig,
   RUNTIME_ENV_NAMES,

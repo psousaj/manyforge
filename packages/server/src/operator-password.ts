@@ -1,7 +1,8 @@
 /**
- * The operator password of the remote MCP authorization server. Only an argon2id hash is ever
- * configured (`MANYFORGE_OPERATOR_PASSWORD_HASH`, a PHC string); the password itself is never stored
- * or logged. `hash-password` produces the string.
+ * The operator password of the remote MCP authorization server and the dashboard. Only an argon2id hash is
+ * ever kept: configured directly (`MANYFORGE_OPERATOR_PASSWORD_HASH`, a PHC string, which `hash-password`
+ * produces) or computed once at startup from `MANYFORGE_OPERATOR_PASSWORD`, whose plaintext is then dropped.
+ * The password itself is never stored or logged.
  */
 
 /** Weakest accepted argon2id cost (the OWASP minimum profile m=19 MiB, t=2). */
@@ -32,13 +33,28 @@ export function isAcceptableOperatorPasswordHash(value: string): boolean {
   );
 }
 
-/** Hashes a password with argon2id at m=64 MiB, t=3. Throws `RangeError` for a password that is too short or too long. */
-export async function hashOperatorPassword(password: string): Promise<string> {
+const HASH_OPTIONS = { algorithm: "argon2id", memoryCost: 65_536, timeCost: 3 } as const;
+
+function assertAcceptablePasswordLength(password: string): void {
   if (password.length < OPERATOR_PASSWORD_MIN_LENGTH) {
     throw new RangeError(`the password must be at least ${OPERATOR_PASSWORD_MIN_LENGTH} characters`);
   }
   if (password.length > OPERATOR_PASSWORD_MAX_LENGTH) {
     throw new RangeError(`the password must be at most ${OPERATOR_PASSWORD_MAX_LENGTH} characters`);
   }
-  return Bun.password.hash(password, { algorithm: "argon2id", memoryCost: 65_536, timeCost: 3 });
+}
+
+/** Hashes a password with argon2id at m=64 MiB, t=3. Throws `RangeError` for a password that is too short or too long. */
+export async function hashOperatorPassword(password: string): Promise<string> {
+  assertAcceptablePasswordLength(password);
+  return Bun.password.hash(password, HASH_OPTIONS);
+}
+
+/**
+ * Same hash and parameters as `hashOperatorPassword`, synchronously: used once at startup, by the configuration
+ * (`MANYFORGE_OPERATOR_PASSWORD`), which is read synchronously. Throws `RangeError` like the async form.
+ */
+export function hashOperatorPasswordSync(password: string): string {
+  assertAcceptablePasswordLength(password);
+  return Bun.password.hashSync(password, HASH_OPTIONS);
 }

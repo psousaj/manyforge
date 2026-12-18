@@ -9,7 +9,7 @@ export function loginFailureMessage(error: unknown): string {
       const wait = error.retryAfterSeconds ? ` Aguarde cerca de ${Math.ceil(error.retryAfterSeconds / 60)} min.` : "";
       return `Login bloqueado por excesso de tentativas, tente mais tarde.${wait}`;
     }
-    if (error.status === 404) return "O login do painel está desativado neste servidor (defina MANYFORGE_OPERATOR_PASSWORD_HASH).";
+    if (error.status === 404) return "O login do painel está desativado neste servidor (defina MANYFORGE_OPERATOR_PASSWORD ou MANYFORGE_OPERATOR_PASSWORD_HASH).";
   }
   const { title, description } = describeError(error);
   return description ? `${title} (${description})` : title;

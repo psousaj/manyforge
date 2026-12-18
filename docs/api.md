@@ -29,7 +29,7 @@ Order of checks on every route: missing, malformed, unknown or revoked token is 
 
 ## Dashboard session
 
-`/dashboard/api/session`, on the management host, exists only when the operator password hash (`MANYFORGE_OPERATOR_PASSWORD_HASH`, the same one the [OAuth consent page](mcp.md) uses) is configured; without it the path is `404 not_found`. Responses are `no-store` with fixed messages.
+`/dashboard/api/session`, on the management host, exists only when the operator password (`MANYFORGE_OPERATOR_PASSWORD`, hashed at startup, or its hash in `MANYFORGE_OPERATOR_PASSWORD_HASH`; the same credential the [OAuth consent page](mcp.md) uses) is configured; with neither set (empty counts as unset) the path is `404 not_found`. Responses are `no-store` with fixed messages.
 
 | Request | Result |
 | --- | --- |
@@ -45,7 +45,7 @@ Order of checks on every route: missing, malformed, unknown or revoked token is 
 
 ## Dashboard files
 
-The operator dashboard (Vue + Vite, `packages/dashboard`) is served by the same process, on the **management host only**, from `/dashboard/`. It exists exactly when the session API above does (it needs `MANYFORGE_OPERATOR_PASSWORD_HASH`); without that, `/dashboard/*` is `404`. Only `GET` and `HEAD` are answered (`405` with `Allow: GET, HEAD` otherwise). Every response, errors and redirects included, carries the security headers below.
+The operator dashboard (Vue + Vite, `packages/dashboard`) is served by the same process, on the **management host only**, from `/dashboard/`. It exists exactly when the session API above does (it needs `MANYFORGE_OPERATOR_PASSWORD` or `MANYFORGE_OPERATOR_PASSWORD_HASH`); without one, `/dashboard/*` is `404`. Only `GET` and `HEAD` are answered (`405` with `Allow: GET, HEAD` otherwise). Every response, errors and redirects included, carries the security headers below.
 
 | Path | Result |
 | --- | --- |
@@ -381,7 +381,7 @@ Configuration comes only from environment variables and is validated strictly; u
 | `MANYFORGE_LISTEN_ADDRESS` | Optional IP literal. Defaults to `127.0.0.1`; it is never a wildcard unless the operator sets one. |
 | `MANYFORGE_SECRETS_KEY` | Hex, at least 32 bytes. **Required with `MANYFORGE_MODE=artifact-hosting`, refused in every other mode.** The master key of per-project [environment values](#environment-values). Back it up: without it the values are lost. See [Docker deployment](deploy-docker.md#manyforge_secrets_key-and-its-backup). |
 | `MANYFORGE_AUTH_DATABASE_URL`, `MANYFORGE_AUTH_KEY`, `MANYFORGE_TRUSTED_PROXIES` | Optional, enable and configure ManyForge Auth; all-or-nothing, validated at startup. See [ManyForge Auth](auth.md#configuration). |
-| `MANYFORGE_OPERATOR_PASSWORD_HASH`, `MANYFORGE_MCP_ALLOWED_ORIGINS`, `MANYFORGE_MCP_ALLOW_STATIC_TOKENS` | Optional, turn on the remote MCP endpoint and its OAuth authorization server. See [MCP](mcp.md#remote-mcp-the-authorization-server). `MANYFORGE_TRUSTED_PROXIES` is independent of auth. |
+| `MANYFORGE_OPERATOR_PASSWORD` (or `MANYFORGE_OPERATOR_PASSWORD_HASH`, not both), `MANYFORGE_MCP_ALLOWED_ORIGINS`, `MANYFORGE_MCP_ALLOW_STATIC_TOKENS` | Optional, turn on the remote MCP endpoint and its OAuth authorization server. See [MCP](mcp.md#remote-mcp-the-authorization-server). `MANYFORGE_TRUSTED_PROXIES` is independent of auth. |
 | `MANYFORGE_TLS_ASK_PORT`, `MANYFORGE_TLS_CA`, `MANYFORGE_TLS_ACME_EMAIL`, `MANYFORGE_TLS_HTTP_PORT`, `MANYFORGE_TLS_HTTPS_PORT`, `MANYFORGE_TLS_CADDY_STORAGE` | Optional, turn on TLS termination by Caddy in front of the listener: a loopback-only `ask` listener for on-demand certificates and the inputs of the generated Caddyfile. The listener address must then be exactly `127.0.0.1` or `::1`. See [TLS and Caddy](tls.md#configuration). |
 | `MANYFORGE_BLOB_STORE`, `MANYFORGE_S3_ENDPOINT`, `MANYFORGE_S3_BUCKET`, `MANYFORGE_S3_REGION`, `MANYFORGE_S3_ACCESS_KEY_ID`, `MANYFORGE_S3_SECRET_ACCESS_KEY`, `MANYFORGE_BLOB_CACHE_BYTES` | Optional. `MANYFORGE_BLOB_STORE=fs` (default) keeps artifacts on disk; `s3` stores them in an S3-compatible bucket such as Cloudflare R2 with a bounded local cache. With `s3` the endpoint, bucket and both credentials are required; without it any `MANYFORGE_S3_*` or cache variable is an error. See [Artifact storage in Cloudflare R2](deploy-docker.md#artifact-storage-in-cloudflare-r2-opt-in) and [ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md). |
 | `MANYFORGE_DOMAIN_PROVIDER`, `MANYFORGE_DOMAIN_CNAME_TARGET`, `MANYFORGE_CF_API_TOKEN`, `MANYFORGE_CF_ZONE_ID`, `MANYFORGE_CF_ZONE_NAME` | Optional, turn on customer-owned domains. See [Custom domains](#custom-domains) and the [owner setup](deploy-docker.md#custom-domains-cloudflare-for-saas). |

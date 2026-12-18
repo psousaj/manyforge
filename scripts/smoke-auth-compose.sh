@@ -51,6 +51,7 @@ export MANYFORGE_HOST_LAYOUT=flat
 export MANYFORGE_BASE_DOMAIN="$SITE_BASE"
 export MANYFORGE_MANAGEMENT_HOST="$API_HOST"
 export MANYFORGE_PREVIEW_SECRET="$PREVIEW_SECRET"
+export MANYFORGE_OPERATOR_PASSWORD=
 export MANYFORGE_OPERATOR_PASSWORD_HASH=
 export MANYFORGE_TRUSTED_PROXIES=
 export MANYFORGE_BLOB_STORE=
@@ -88,6 +89,7 @@ services:
   manyforge:
     image: ${IMAGE}
     environment:
+      MANYFORGE_OPERATOR_PASSWORD: !reset null
       MANYFORGE_OPERATOR_PASSWORD_HASH: !reset null
     ports: !override
       - "127.0.0.1:${HOST_PORT}:8080"
@@ -176,7 +178,7 @@ checks = {
     "unique PostgreSQL image": sys.argv[4] in text,
     "unique gate image": sys.argv[5] in text,
     "app database address unset": 'MANYFORGE_APP_DATABASE_ADDRESS: ""' in text,
-    "operator password hash unset": "MANYFORGE_OPERATOR_PASSWORD_HASH" not in text,
+    "operator password and hash unset": "MANYFORGE_OPERATOR_PASSWORD" not in text,
     "isolated disposable volumes": all(f"name: {name}" in text for name in sys.argv[6:9]),
 }
 for label, ok in checks.items():

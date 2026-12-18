@@ -444,7 +444,9 @@ describe("docker-compose.coolify.yml", () => {
       MANYFORGE_DATA_ROOT: "/data",
       MANYFORGE_LISTEN_PORT: "8080",
     });
-    delete env.MANYFORGE_OPERATOR_PASSWORD_HASH; // an empty hash is refused by design (leave it unset)
+    // Both operator-password variables are passed, and an empty value is the same as unset (remote MCP and the dashboard off).
+    expect(manyforge?.environment?.MANYFORGE_OPERATOR_PASSWORD).toBe("${MANYFORGE_OPERATOR_PASSWORD:-}");
+    expect(manyforge?.environment?.MANYFORGE_OPERATOR_PASSWORD_HASH).toBe("${MANYFORGE_OPERATOR_PASSWORD_HASH:-}");
     let problems: readonly string[] = [];
     try {
       loadConfig(env);

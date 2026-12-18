@@ -165,7 +165,7 @@ async function session(over: Record<string, unknown> = {}, scope = "admin") {
   return { client, flow, tokens: tokens.json as { access_token: string; refresh_token: string; expires_in: number } };
 }
 
-describe("when MANYFORGE_OPERATOR_PASSWORD_HASH is not configured", () => {
+describe("when neither MANYFORGE_OPERATOR_PASSWORD nor MANYFORGE_OPERATOR_PASSWORD_HASH is configured", () => {
   test("every OAuth, well-known and /mcp path is a 404 like any unknown path", async () => {
     await env.cleanup();
     env = await setup({}); // no `mcp`

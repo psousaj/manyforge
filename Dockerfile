@@ -37,7 +37,7 @@ RUN bun run --cwd packages/dashboard build \
 # has no health endpoint: it succeeds when the listener answers any HTTP request (even a 404 for an
 # unknown Host) with a non-5xx status, and fails on a refused connection, a timeout or a 5xx.
 # `hash-password` reads the operator password from stdin without echo (use `docker run -it`) and prints
-# the argon2id string for MANYFORGE_OPERATOR_PASSWORD_HASH; it starts no server. `unlock` clears the OAuth
+# the argon2id string for MANYFORGE_OPERATOR_PASSWORD_HASH (the alternative to setting the plain MANYFORGE_OPERATOR_PASSWORD); it starts no server. `unlock` clears the OAuth
 # login lockout (`docker exec <container> /usr/local/bin/manyforge unlock`); it needs MANYFORGE_DATA_ROOT.
 # `runtime prepare` creates, starts and destroys one box per runtime catalog image so the first preview does not
 # pay for the image pull (artifact-hosting settings; run it where no manyforge holds the data volume).
