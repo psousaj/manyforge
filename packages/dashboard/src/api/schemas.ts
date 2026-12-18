@@ -15,12 +15,27 @@ export type Session = z.output<typeof sessionSchema>;
 
 // Projects -----------------------------------------------------------------------------------------
 
+/**
+ * The site's addresses (docs/api.md "Site hosts"): `siteUrl` is the canonical one (the slug URL, else the short-id URL),
+ * `siteUrls` every URL the site answers at, canonical first and the legacy `prj-` one last. A server from before site slugs
+ * sends none of the other three: `siteSlug`/`siteShortId` are then `null` and `siteUrls` is empty.
+ */
+const siteHostFields = {
+  siteSlug: nullableString.optional().transform((v) => v ?? null),
+  siteShortId: nullableString.optional().transform((v) => v ?? null),
+  siteUrls: z
+    .array(z.string())
+    .optional()
+    .transform((v) => v ?? []),
+};
+
 export const projectSummarySchema = z.object({
   id: z.string().min(1),
   name: nullableString.optional().transform((v) => v ?? null),
   group: nullableString.optional().transform((v) => v ?? null),
   createdAt: iso.nullable().optional().transform((v) => v ?? null),
   siteUrl: nullableString.optional().transform((v) => v ?? null),
+  ...siteHostFields,
   /** What production serves now; `null` until the first publish. */
   live: z
     .object({ digest, seq: z.number().int(), at: iso })
@@ -43,6 +58,7 @@ export const createdProjectSchema = z.object({
   siteUrl: nullableString,
   group: nullableString.optional().transform((v) => v ?? null),
   name: nullableString.optional().transform((v) => v ?? null),
+  ...siteHostFields,
 });
 export type CreatedProject = z.output<typeof createdProjectSchema>;
 
@@ -50,6 +66,8 @@ export const projectPatchedSchema = z.object({
   id: z.string(),
   group: nullableString.optional().transform((v) => v ?? null),
   name: nullableString.optional().transform((v) => v ?? null),
+  siteUrl: nullableString.optional().transform((v) => v ?? null),
+  ...siteHostFields,
 });
 
 // Artifacts ----------------------------------------------------------------------------------------

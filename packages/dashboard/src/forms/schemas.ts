@@ -7,6 +7,8 @@ import { z } from "zod";
 
 export const PROJECT_GROUP = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 export const PREVIEW_SLUG = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+/** Site slug: 1 to 40 lowercase letters, digits and single hyphens, none at either end (the server folds upper case). */
+export const SITE_SLUG = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 export const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 const RESERVED_ENV = new Set(["PORT", "HOST", "NODE_ENV", "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS"]);
 const PRINTABLE = (max: number) => new RegExp(`^[\\x21-\\x7e]{1,${max}}$`);
@@ -34,6 +36,24 @@ const nameField = optionalText.pipe(
     .refine((v) => !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(v), "Sem caracteres de controle ou quebras de linha"),
 );
 
+/**
+ * The site address field: empty means "no slug" (the site answers at its short id). Upper case is folded like the server
+ * does; the reserved names are the server's to refuse (`site_slug_reserved`), since part of that list is server config.
+ */
+const siteSlugField = optionalText.pipe(
+  z.union([
+    z.literal(""),
+    z
+      .string()
+      .toLowerCase()
+      .refine((v) => v.length <= 40, "No máximo 40 caracteres")
+      .refine((v) => /^[a-z0-9-]+$/.test(v), "Use só letras minúsculas, dígitos e hífens")
+      .refine((v) => !v.startsWith("-") && !v.endsWith("-"), "Sem hífen no começo ou no fim")
+      .refine((v) => !v.includes("--"), "Sem hífens duplos")
+      .refine((v) => SITE_SLUG.test(v), "Endereço inválido"),
+  ]),
+);
+
 /** A number typed into an `<input type="number">`, which reports a string or a number. */
 const numberInput = (message: string) => z.union([z.number(), z.string()]).pipe(z.coerce.number({ message }));
 
@@ -46,12 +66,13 @@ const digestField = z
 export const loginSchema = z.object({ password: z.string().min(1, "Informe a senha") });
 
 export const createProjectSchema = z
-  .object({ name: nameField, group: groupField })
-  .transform(({ name, group }) => ({ ...(name ? { name } : {}), ...(group ? { group } : {}) }));
+  .object({ name: nameField, group: groupField, slug: siteSlugField })
+  .transform(({ name, group, slug }) => ({ ...(name ? { name } : {}), ...(group ? { group } : {}), ...(slug ? { slug } : {}) }));
 
+/** `slug` is `null` to clear it; the screen sends it only when it changed (and only to a server that has site slugs). */
 export const projectSettingsSchema = z
-  .object({ name: nameField, group: groupField })
-  .transform(({ name, group }) => ({ name: name || null, group: group || null }));
+  .object({ name: nameField, group: groupField, slug: siteSlugField })
+  .transform(({ name, group, slug }) => ({ name: name || null, group: group || null, slug: slug || null }));
 
 /** Bulk "definir grupo": an empty group takes the selected projects out of their groups (`null`). */
 export const bulkGroupSchema = z.object({ group: groupField }).transform(({ group }) => ({ group: group || null }));

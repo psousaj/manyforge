@@ -6,7 +6,7 @@
  */
 import { expect, type Locator, type Page, test as base } from "@playwright/test";
 import { routeFixtures } from "./fixtures";
-import { OPERATOR_PASSWORD } from "./global-setup";
+import { sessionFile, signedIn, signInOnce } from "./session";
 
 const test = base.extend<{ violations: string[] }>({
   violations: [
@@ -31,6 +31,10 @@ const test = base.extend<{ violations: string[] }>({
 
 test.describe.configure({ mode: "serial" });
 
+const SESSION = sessionFile("mobile");
+test.beforeAll(async ({ browser }, testInfo) => signInOnce(browser, testInfo, SESSION));
+test.use({ storageState: SESSION });
+
 const TABS = [
   { path: "releases", label: "Releases" },
   { path: "previews", label: "Previews" },
@@ -45,12 +49,6 @@ const TABS = [
 let projectId = "";
 let digestA = "";
 let digestB = "";
-
-async function login(page: Page): Promise<void> {
-  await page.getByLabel("Senha").fill(OPERATOR_PASSWORD);
-  await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).not.toHaveURL(/\/login/);
-}
 
 /** A same-origin API call made by the page (its cookie, the dashboard header). */
 async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<{ status: number; body: T }> {
@@ -135,8 +133,8 @@ async function expectReachable(page: Page, control: Locator, what: string): Prom
 
 test("seed: a project with two releases and three previews", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/dashboard/login");
-  await login(page);
+  await page.goto("/dashboard/");
+  await signedIn(page);
   const created = await api<{ id: string }>(page, "POST", "/v1/projects", { name: "Clínica Odontológica Sorriso Perfeito, Unidade Centro (mobile)" });
   expect(created.status).toBe(201);
   projectId = created.body.id;
@@ -158,10 +156,16 @@ for (const viewport of [
   test.describe(`at ${viewport.width}x${viewport.height}`, () => {
     test.use({ viewport });
 
+    test.describe("signed out", () => {
+      test.use({ storageState: { cookies: [], origins: [] } });
+      test("the login screen does not scroll sideways", async ({ page }) => {
+        await page.goto("/dashboard/login");
+        await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible();
+        await expectNoSidewaysScroll(page, "login");
+      });
+    });
+
     test("no screen scrolls sideways and controls are touch-sized", async ({ page }) => {
-      await page.goto("/dashboard/login");
-      await expectNoSidewaysScroll(page, "login");
-      await login(page);
       for (const path of ["/dashboard/", "/dashboard/projetos"]) {
         await page.goto(path);
         await settled(page);
@@ -184,7 +188,7 @@ for (const viewport of [
 
     test("the menu drawer navigates and closes", async ({ page }) => {
       await page.goto(`/dashboard/projetos/${projectId}/releases`);
-      await login(page);
+      await signedIn(page);
       // The desktop sidebar is not shown on a phone.
       await expect(page.getByRole("complementary")).toBeHidden();
       await page.getByRole("button", { name: "Abrir menu" }).click();
@@ -201,13 +205,21 @@ for (const viewport of [
 
     test("every row action of every list is on screen and clickable", async ({ page }) => {
       await page.goto("/dashboard/projetos");
-      await login(page);
+      await signedIn(page);
       await settled(page);
       const projectCards = page.getByRole("list", { name: "Projetos" }).getByRole("listitem");
       expect(await projectCards.count()).toBeGreaterThan(0);
       for (const card of await projectCards.all()) {
-        await expectReachable(page, card.getByRole("link"), "project card link");
+        await expectReachable(page, card.locator('a[href*="/dashboard/projetos/"]'), "project card link");
         await expectReachable(page, card.getByRole("checkbox"), "project card checkbox");
+        // The site address sits above the card's stretched link: its link, copy button and disclosure take their own taps.
+        const site = card.getByRole("button", { name: /^Copiar endereço do site/ });
+        if ((await site.count()) > 0) {
+          await expectReachable(page, site, "project card site copy");
+          await expectReachable(page, card.locator('a[target="_blank"]').first(), "project card site link");
+          const more = card.locator("summary");
+          if ((await more.count()) > 0) await expectReachable(page, more, "project card other addresses");
+        }
       }
 
       await page.goto(`/dashboard/projetos/${projectId}/previews`);
@@ -240,7 +252,7 @@ test("with data the static server cannot produce (fixture GETs), Env, Auth, Dom�
   await page.setViewportSize({ width: 360, height: 740 });
   await routeFixtures(page);
   await page.goto(`/dashboard/projetos/${projectId}/env`);
-  await login(page);
+  await signedIn(page);
   await settled(page);
   const production = page.getByRole("region", { name: "Produção" });
   await production.getByRole("button", { name: /Editar PUBLIC_SITE_URL/ }).click();
@@ -283,7 +295,7 @@ test("with data the static server cannot produce (fixture GETs), Env, Auth, Dom�
 test("bulk: select previews on a phone and delete them at once", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto(`/dashboard/projetos/${projectId}/previews`);
-  await login(page);
+  await signedIn(page);
   await settled(page);
   const probe = await api(page, "POST", `/v1/projects/${projectId}/previews/batch`, { action: "restart", previewIds: [] });
   if (probe.status === 404 || probe.status === 405) {
@@ -336,7 +348,7 @@ test("the online docs the guides link to exist, with the anchors used", async ({
 });
 
 test("cleanup: delete the project", async ({ page }) => {
-  await page.goto("/dashboard/login");
-  await login(page);
+  await page.goto("/dashboard/");
+  await signedIn(page);
   expect((await api(page, "DELETE", `/v1/projects/${projectId}`, { confirm: projectId })).status).toBe(204);
 });

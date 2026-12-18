@@ -4,13 +4,15 @@ import { computed, nextTick, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import CopyValue from "@/components/CopyValue.vue";
 import QueryState from "@/components/QueryState.vue";
+import SiteAddresses from "@/components/SiteAddresses.vue";
 import { useProject, useReleases } from "@/composables/queries";
 import { cn } from "@/lib/utils";
 
 const props = defineProps<{ id: string }>();
 const { project, isPending, error, refetch, data } = useProject(() => props.id);
 const releases = useReleases(() => props.id);
-const siteUrl = computed(() => releases.data.value?.siteUrl ?? project.value?.siteUrl ?? null);
+/** The project list is refetched after a slug change; the releases answer carries the same canonical URL for older servers. */
+const siteUrl = computed(() => project.value?.siteUrl ?? releases.data.value?.siteUrl ?? null);
 const missing = computed(() => Boolean(data.value) && project.value === null);
 
 const tabs = [
@@ -58,9 +60,9 @@ watch(
             <h1 class="text-xl font-semibold tracking-tight break-all">{{ project.name || "Sem nome" }}</h1>
             <span v-if="project.group" class="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs">grupo {{ project.group }}</span>
           </div>
-          <div class="text-muted-foreground flex min-w-0 flex-wrap items-center gap-x-4 gap-y-0 text-sm">
+          <div class="text-muted-foreground flex min-w-0 flex-wrap items-start gap-x-4 gap-y-0 text-sm">
             <CopyValue :value="project.id" label="Copiar id do projeto" />
-            <CopyValue v-if="siteUrl" :value="siteUrl" :href="siteUrl" label="Copiar endereço do site" class="hover:text-foreground" />
+            <SiteAddresses :site-url="siteUrl" :site-urls="project.siteUrls" />
           </div>
         </header>
 

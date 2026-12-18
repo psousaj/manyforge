@@ -35,8 +35,8 @@ describe("project forms", () => {
   });
 
   it("settings: empty clears (null)", () => {
-    expect(projectSettingsSchema.parse({ name: "", group: "" })).toEqual({ name: null, group: null });
-    expect(projectSettingsSchema.parse({ name: "Site", group: "g-1" })).toEqual({ name: "Site", group: "g-1" });
+    expect(projectSettingsSchema.parse({ name: "", group: "" })).toEqual({ name: null, group: null, slug: null });
+    expect(projectSettingsSchema.parse({ name: "Site", group: "g-1", slug: "site" })).toEqual({ name: "Site", group: "g-1", slug: "site" });
   });
 });
 

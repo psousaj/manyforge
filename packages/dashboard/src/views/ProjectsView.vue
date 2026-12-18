@@ -3,13 +3,15 @@ import { PlusIcon, SearchIcon, TagIcon } from "@lucide/vue";
 import { useForm } from "vee-validate";
 import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
-import { api } from "@/api";
+import { api, isApiError } from "@/api";
 import type { CreatedProject } from "@/api/schemas";
 import BulkBar from "@/components/BulkBar.vue";
 import CopyButton from "@/components/CopyButton.vue";
 import FormField from "@/components/FormField.vue";
 import QueryState from "@/components/QueryState.vue";
 import SelectBox from "@/components/SelectBox.vue";
+import SiteAddresses from "@/components/SiteAddresses.vue";
+import SiteSlugField from "@/components/SiteSlugField.vue";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -18,6 +20,7 @@ import { keys, useAction, useProjects } from "@/composables/queries";
 import { useBulkRun, useSelection } from "@/composables/selection";
 import { bulkGroupSchema, createProjectSchema } from "@/forms/schemas";
 import { zodForm } from "@/forms/typed-schema";
+import { describeError } from "@/lib/errors";
 import { formatDateTime, shortDigest } from "@/lib/format";
 
 const router = useRouter();
@@ -28,22 +31,30 @@ const filtered = computed(() => {
   const term = search.value.trim().toLowerCase();
   const list = [...(projects.data.value ?? [])].sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
   if (!term) return list;
-  return list.filter((p) => [p.id, p.name ?? "", p.group ?? ""].some((v) => v.toLowerCase().includes(term)));
+  return list.filter((p) => [p.id, p.name ?? "", p.group ?? "", p.siteSlug ?? "", p.siteShortId ?? ""].some((v) => v.toLowerCase().includes(term)));
 });
 
 const createOpen = ref(false);
 const created = ref<CreatedProject | null>(null);
 const showToken = ref(false);
 
-const { defineField, handleSubmit, errors, resetForm } = useForm({
+const { defineField, handleSubmit, errors, resetForm, setFieldError } = useForm({
   validationSchema: zodForm(createProjectSchema),
-  initialValues: { name: "", group: "" },
+  initialValues: { name: "", group: "", slug: "" },
 });
 const [name, nameAttrs] = defineField("name");
 const [group, groupAttrs] = defineField("group");
+const [slug, slugAttrs] = defineField("slug");
+/** Any project's canonical URL gives the site base for the address preview. */
+const anySiteUrl = computed(() => projects.data.value?.find((p) => p.siteUrl)?.siteUrl ?? null);
+/** Offered unless every listed project comes from a server without site slugs (no short ids). */
+const supportsSlug = computed(() => {
+  const list = projects.data.value ?? [];
+  return list.length === 0 || list.some((p) => p.siteShortId);
+});
 
 const create = useAction({
-  run: (input: { name?: string; group?: string }) => api.createProject(input),
+  run: (input: { name?: string; group?: string; slug?: string }) => api.createProject(input),
   success: "Projeto criado",
   invalidate: () => [keys.projects],
   onSuccess: (result) => {
@@ -52,7 +63,13 @@ const create = useAction({
   },
 });
 
-const submit = handleSubmit((values) => create.mutateAsync(values).catch(() => undefined));
+const submit = handleSubmit(async (values) => {
+  try {
+    await create.mutateAsync(values);
+  } catch (error) {
+    if (isApiError(error) && error.code.startsWith("site_slug_")) setFieldError("slug", describeError(error).title.replace(/\.$/, ""));
+  }
+});
 
 function openCreate(): void {
   resetForm();
@@ -106,7 +123,7 @@ function closeCreated(open: boolean): void {
 
     <div class="relative w-full max-w-sm">
       <SearchIcon class="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" aria-hidden="true" />
-      <Input v-model="search" type="search" placeholder="Buscar por nome, id ou grupo" aria-label="Buscar projetos" class="pl-8" />
+      <Input v-model="search" type="search" placeholder="Nome, id, grupo ou endereço" aria-label="Buscar projetos" class="pl-8" />
     </div>
 
     <QueryState
@@ -135,6 +152,8 @@ function closeCreated(open: boolean): void {
             <span v-if="p.group" class="bg-muted text-muted-foreground shrink-0 rounded-full px-2 py-0.5 text-xs">{{ p.group }}</span>
           </div>
           <code class="text-muted-foreground truncate font-mono text-xs">{{ p.id }}</code>
+          <!-- Above the card's stretched link, so the address opens, copies and unfolds on its own. -->
+          <SiteAddresses :site-url="p.siteUrl" :site-urls="p.siteUrls" :subject="p.name || p.id" class="relative z-10" />
           <div class="text-muted-foreground flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
             <span v-if="p.live" class="inline-flex items-center gap-1.5">
               <span class="bg-success size-1.5 rounded-full" aria-hidden="true" />
@@ -152,6 +171,7 @@ function closeCreated(open: boolean): void {
               <TableHead class="w-10"><span class="sr-only">Seleção</span></TableHead>
               <TableHead>Nome</TableHead>
               <TableHead>Id</TableHead>
+              <TableHead>Site</TableHead>
               <TableHead>Grupo</TableHead>
               <TableHead>No ar</TableHead>
               <TableHead>Criado em</TableHead>
@@ -165,7 +185,8 @@ function closeCreated(open: boolean): void {
                   {{ p.name || "Sem nome" }}
                 </RouterLink>
               </TableCell>
-              <TableCell><code class="text-muted-foreground font-mono text-xs">{{ p.id }}</code></TableCell>
+              <TableCell class="max-w-44"><code class="text-muted-foreground block truncate font-mono text-xs" :title="p.id">{{ p.id }}</code></TableCell>
+              <TableCell class="max-w-96 min-w-72"><SiteAddresses :site-url="p.siteUrl" :site-urls="p.siteUrls" :subject="p.name || p.id" /><span v-if="!p.siteUrl" class="text-muted-foreground">—</span></TableCell>
               <TableCell>{{ p.group ?? "—" }}</TableCell>
               <TableCell>
                 <span v-if="p.live" class="inline-flex items-center gap-1.5 text-sm">
@@ -218,7 +239,7 @@ function closeCreated(open: boolean): void {
         <template v-if="!created">
           <DialogHeader>
             <DialogTitle>Criar projeto</DialogTitle>
-            <DialogDescription>O nome é só para você se orientar. O grupo soma o uso de recursos de projetos relacionados.</DialogDescription>
+            <DialogDescription>O nome é só para você se orientar. O grupo soma o uso de recursos de projetos relacionados. O endereço pode ser definido depois.</DialogDescription>
           </DialogHeader>
           <form id="create-project" class="grid gap-4" novalidate @submit="submit">
             <FormField id="project-name" v-slot="{ describedby, invalid }" label="Nome" :error="errors.name" hint="Opcional, até 64 caracteres. Ex.: Loja do Zé">
@@ -227,6 +248,7 @@ function closeCreated(open: boolean): void {
             <FormField id="project-group" v-slot="{ describedby, invalid }" label="Grupo" :error="errors.group" hint="Opcional. Letras minúsculas, dígitos e hífens. Ex.: clinicare">
               <Input id="project-group" v-model="group" v-bind="groupAttrs" autocomplete="off" spellcheck="false" :aria-invalid="invalid || undefined" :aria-describedby="describedby" />
             </FormField>
+            <SiteSlugField v-if="supportsSlug" id="project-slug" v-model="slug" :field-attrs="slugAttrs" :error="errors.slug" :site-url="anySiteUrl" />
           </form>
           <DialogFooter>
             <Button variant="outline" @click="createOpen = false">Cancelar</Button>
@@ -247,7 +269,7 @@ function closeCreated(open: boolean): void {
             </div>
             <div v-if="created.siteUrl">
               <dt class="text-muted-foreground">Endereço do site</dt>
-              <dd class="font-mono text-xs break-all">{{ created.siteUrl }}</dd>
+              <dd class="min-w-0"><SiteAddresses :site-url="created.siteUrl" :site-urls="created.siteUrls" /></dd>
             </div>
             <div>
               <dt class="text-muted-foreground">Token do projeto</dt>

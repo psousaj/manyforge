@@ -125,7 +125,7 @@ describe("Zod parsing", () => {
       json(200, { projects: [{ id: "prj_1", name: "Loja", group: null, createdAt: "2026-12-18T10:00:00Z", futureField: { x: 1 } }], nextCursor: null }),
     );
     const list = await api.listProjects();
-    expect(list).toEqual([{ id: "prj_1", name: "Loja", group: null, createdAt: "2026-12-18T10:00:00Z", siteUrl: null, live: null }]);
+    expect(list).toEqual([{ id: "prj_1", name: "Loja", group: null, createdAt: "2026-12-18T10:00:00Z", siteUrl: null, siteSlug: null, siteShortId: null, siteUrls: [], live: null }]);
   });
 
   it("follows nextCursor until the last page", async () => {

@@ -75,9 +75,9 @@ export function createApi(http: Http) {
       }
       return all;
     },
-    createProject: (input: { name?: string; group?: string }) =>
+    createProject: (input: { name?: string; group?: string; slug?: string }) =>
       request({ method: "POST", path: "/v1/projects", body: input, schema: createdProjectSchema }),
-    updateProject: (id: string, input: { name?: string | null; group?: string | null }) =>
+    updateProject: (id: string, input: { name?: string | null; group?: string | null; slug?: string | null }) =>
       request({ method: "PATCH", path: project(id), body: input, schema: projectPatchedSchema }),
     deleteProject: (id: string, confirm: string) =>
       request({ method: "DELETE", path: project(id), body: { confirm }, schema: null }),
