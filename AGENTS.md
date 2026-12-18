@@ -23,7 +23,7 @@ See ROADMAP.md and GitHub issues for work breakdown. Do not wait for the full pl
 ## Mandatory architecture
 
 - TypeScript, Bun, Elysia, Bun Workspaces; native ManyForge executable via bun build --compile.
-- Native BoxLite SDK for hardware-isolated builds and dynamic workloads; Caddy for static hosting, reverse proxy and TLS; SQLite + Drizzle for control-plane state; filesystem artifact store; Astro dashboard.
+- Native BoxLite SDK for hardware-isolated builds and dynamic workloads; Caddy for static hosting, reverse proxy and TLS; SQLite + Drizzle for control-plane state; filesystem artifact store; Vue + Vite operator dashboard served by ManyForge (ADR 0001).
 - Application scope: Astro SSG, Astro SSR, Elysia. No Next.js or NestJS.
 - Single-node, agent-first, artifact-first, immutable deployments. Publishing must not rebuild an approved artifact.
 - Native Linux and Docker OCI distribution. Docker packages ManyForge; it is not the tenant execution runtime. No Docker socket, blanket privileged mode, Kubernetes, Coolify or Dokploy.

@@ -12,7 +12,7 @@ FR-07 REST/MCP expose project/deploy/status/log/publish/rollback/delete/domain o
 FR-08 Durable asynchronous jobs, cancellation, idempotency and crash reconciliation.
 FR-09 Dynamic workloads use hardware isolation; readiness-gated routing and resource quotas.
 FR-10 Native Linux and OCI distribution; doctor, upgrade, consistent backup/restore.
-FR-11 Astro dashboard consumes same authorized API; no privileged bypass.
+FR-11 Operator dashboard (Vue + Vite, ADR 0001) consumes same authorized API; no privileged bypass.
 FR-12 Optional database/storage provisioning and scale-to-zero only after core validation.
 
 ## Nonfunctional
