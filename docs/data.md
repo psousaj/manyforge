@@ -1,3 +1,5 @@
+> **Superseded (2026-12-18).** ManyForge Data is not pursued: projects use their own database through `DATABASE_URL` ([app databases](app-databases.md), ADR 0014). This page documents the dormant provisioning code (off unless `MANYFORGE_DATA_ENABLED=1`).
+
 # ManyForge Data: provisioning, roles and the security model
 
 Implements Block 1 of [ADR 0009](adr/0009-manyforge-data-v1.md) (package `@manyforge/data-service`): per-project PostgreSQL provisioning for ManyForge Data. **Only provisioning exists.** There is no query endpoint, no migration runner, no management API, SDK or MCP tool and no browser client yet (Block 2 and later). Nothing here is exposed to customers, and enabling it only creates databases and roles.

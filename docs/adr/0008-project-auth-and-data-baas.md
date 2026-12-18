@@ -1,5 +1,5 @@
 # ADR 0008 — Project Auth and Data (BaaS)
-Status: Accepted by the owner (current conversation: "ManyForge Auth" plug-and-play like Supabase/Firebase; data "na mesma pegada"; policy model "o mais profissional"). Implementation pending. Pulls issue #20 forward because the owner states actual demand.
+Status: Accepted by the owner (current conversation: "ManyForge Auth" plug-and-play like Supabase/Firebase; data "na mesma pegada"; policy model "o mais profissional"). Implementation pending. Pulls issue #20 forward because the owner states actual demand. **Amended 2026-12-18 (owner): the Data half is replaced by [ADR 0014](0014-app-databases.md)** — see the end of this ADR.
 
 ## Decision
 ManyForge offers a built-in backend-as-a-service to hosted projects. A project plugs in a ManyForge client and gets authentication and a database with no per-project server code.
@@ -22,3 +22,7 @@ MCP/SDK (#12), then ManyForge Auth, then ManyForge Data. None is exposed to cust
 - Email/password ships without email verification or password reset in v1; email delivery will use Resend and is added next. Until then sign-up can reveal whether an email is registered.
 - Preview and production share the project's user store; sessions stay separate because cookies are host-only.
 - The auth and data services are platform code; they run no tenant code, so ADR 0007's ban on tenant dynamic workloads is unaffected. Customer exposure still follows ADR 0007's gates, and requires a configured trusted proxy list so rate limits see real client IPs.
+
+## Amendment 2026-12-18 (owner decision): data is a plain database, auth becomes an SDK
+- **Data:** ManyForge does not offer a browser data API (`/api/data`, `from(table)`, RLS policies managed by the platform). A project gets **its own PostgreSQL database** and a `DATABASE_URL` ([ADR 0014](0014-app-databases.md)), Neon-style, and uses whatever it wants on the server side (Drizzle, TypeORM, plain SQL). The "ManyForge Data" design of [ADR 0009](0009-manyforge-data-v1.md) is not pursued; its provisioning code stays off (`MANYFORGE_DATA_ENABLED` unset) until it is removed.
+- **Auth:** stays a platform service as decided above, and its browser client (`@manyforge/auth`, today workspace-only) is to become a published SDK that any project can install (future work).
