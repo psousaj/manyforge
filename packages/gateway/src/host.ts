@@ -1,4 +1,4 @@
-import { isPreviewId } from "@manyforge/storage";
+import { SITE_SHORT_ID, isPreviewId } from "@manyforge/storage";
 
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const PORT_SUFFIX = /:([0-9]{1,5})$/;
@@ -17,12 +17,12 @@ export function normalizeBaseDomain(baseDomain: string): string {
  * How hosts are laid out under the configured base domains.
  *
  * - `nested` (default): previews are `<id>.preview.<previewBase>`, sites are
- *   `prj-<uuid>.<siteBase>`, and the management host lives on its own domain.
+ *   `<slug | s-<id> | prj-<uuid>>.<siteBase>`, and the management host lives on its own domain.
  * - `flat`: one shared base domain and every host is exactly ONE label under it, for operators
- *   whose only certificate is a single-level wildcard (`*.<base>`). Sites are `prj-<uuid>.<base>`,
- *   previews are `pv-<id>.<base>` and management is one other label that starts with neither
- *   prefix. The patterns are disjoint by construction, so routing by exact pattern can never serve
- *   a host as the wrong surface.
+ *   whose only certificate is a single-level wildcard (`*.<base>`). Sites are one label (`<slug>`,
+ *   `s-<12 characters>` or the legacy `prj-<uuid>`), previews are `pv-<id>.<base>` and management is
+ *   one other label that starts with neither prefix. Site slugs may never start with `pv-`, `prj-` or
+ *   `s-` nor equal the management label, so no host is ever claimed by two surfaces.
  *
  * The preview id is one of: a legacy 32-hex id, a 12-character short id, or an agent-chosen slug
  * (see `isPreviewId` in `@manyforge/storage`).
@@ -117,6 +117,37 @@ export function parseSiteHost(authority: string, siteBaseDomain: string): string
   return match ? `prj_${match[1]}` : undefined;
 }
 
+/**
+ * The single DNS label of a request authority of the form `<label>.<siteBaseDomain>`, or `undefined` (a different domain, extra
+ * labels, userinfo, trailing dot, a malformed label). It does not say whether the label belongs to a project: the legacy
+ * `prj-<uuid>` shape is `parseSiteHost`, a site slug or short id is looked up (`DeploymentStore.resolveSiteLabel`).
+ * Case-insensitive; the port is stripped. `siteBaseDomain` must already be normalized.
+ */
+export function siteHostLabel(authority: string, siteBaseDomain: string): string | undefined {
+  const host = stripPort(authority);
+  if (host === undefined) return undefined;
+  const suffix = `.${siteBaseDomain}`;
+  if (!host.endsWith(suffix)) return undefined;
+  const label = host.slice(0, host.length - suffix.length);
+  return DNS_LABEL.test(label) ? label : undefined;
+}
+
+/**
+ * Every host label a project's site answers at, canonical first: its slug (when it has one), its short id, and the legacy
+ * `prj-<uuid>` label (when the id is canonical). The canonical label is the first one.
+ */
+export function projectSiteLabels(
+  projectId: string,
+  hosts: { readonly slug: string | null; readonly shortId: string | null },
+): string[] {
+  const labels: string[] = [];
+  if (hosts.slug !== null) labels.push(hosts.slug);
+  if (hosts.shortId !== null) labels.push(hosts.shortId);
+  const legacy = projectSiteLabel(projectId);
+  if (legacy !== undefined) labels.push(legacy);
+  return labels;
+}
+
 /** True when the names are equal or one is a subdomain of the other. Both must be normalized (lowercase, no trailing dot). */
 export function domainsOverlap(a: string, b: string): boolean {
   return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
@@ -172,6 +203,8 @@ export function assertFlatLayout(managementHost: string, baseDomain: string): st
   if (label.startsWith(SITE_LABEL_PREFIX) || label.startsWith(FLAT_PREVIEW_PREFIX)) {
     throw new TypeError(`managementHost label must not start with "${SITE_LABEL_PREFIX}" or "${FLAT_PREVIEW_PREFIX}"`);
   }
+  // A project's site short id (`s-` and 12 characters) is a host label too; a management host of that exact shape could be claimed twice.
+  if (SITE_SHORT_ID.test(label)) throw new TypeError("managementHost label must not have the shape of a site short id");
   return host;
 }
 

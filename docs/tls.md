@@ -16,10 +16,11 @@ Caddy obtains a certificate on the first handshake for a name, and only after Ma
 | --- | --- |
 | `MANYFORGE_MANAGEMENT_HOST` | always (exact match) |
 | `prj-<uuid>.<site base domain>` | the project exists (a project without a release still has a site host, ManyForge Auth lives there) |
+| `<site slug>.<site base domain>`, `s-<12 characters>.<site base domain>` | a **live** project holds that slug or short id ([Site hosts](api.md#site-hosts)); a project being deleted or deleted does not qualify, and a label nobody holds is refused |
 | `<preview id>.preview.<preview base domain>` | the preview is live: known, not expired, not deleted (`PreviewStore.resolve`); id may be legacy 32-hex, 12-character or a slug |
 | a customer's own domain (`custom`) | **only with `MANYFORGE_DOMAIN_PROVIDER=caddy`**, and only while a project holds the claim on the name (`verifying` or `active`: its owner proved control of the DNS). With `cloudflare` the CDN holds the certificate and Caddy is never asked. |
 
-With `MANYFORGE_HOST_LAYOUT=flat` ([REST API](api.md#flat-host-layout)) the preview row is `pv-<preview id>.<base>` instead, sites stay `prj-<uuid>.<base>`, and the nested preview shape `<preview id>.preview.<base>` is refused. Preview ids may be a legacy 32-hex id, a 12-character short id or a slug.
+With `MANYFORGE_HOST_LAYOUT=flat` ([REST API](api.md#flat-host-layout)) the preview row is `pv-<preview id>.<base>` instead, sites stay `<slug>.<base>`, `s-<id>.<base>` and `prj-<uuid>.<base>`, and the nested preview shape `<preview id>.preview.<base>` is refused. Preview ids may be a legacy 32-hex id, a 12-character short id or a slug.
 
 Everything else is refused with `403`: unknown projects and previews, the base domains themselves, other subdomains, wildcards, IP literals (a client sending no SNI), names with a port or a trailing dot, whitespace, control bytes, non-ASCII (an IDN arrives from browsers as punycode, matches no pattern and is refused too; its Unicode form is refused outright). Matching is case-insensitive, like the gateways. The answer never says why. An expired or deleted preview stops qualifying immediately; a certificate already issued stays in Caddy's storage until it expires, which is harmless because the gateway answers that host with an empty 404 without a valid credential.
 

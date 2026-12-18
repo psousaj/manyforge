@@ -302,7 +302,7 @@ describe("the cookie as the operator credential on /v1", () => {
     const listed = await asDashboard(e, "/v1/projects", cookie);
     expect(listed.json.projects.map((p: { id: string }) => p.id)).toEqual([id]);
     const patched = await asDashboard(e, `/v1/projects/${id}`, cookie, { method: "PATCH", headers: JSON_BODY, body: JSON.stringify({ name: "Loja 2" }) });
-    expect([patched.status, patched.json]).toEqual([200, { id, group: "clinicare", name: "Loja 2" }]);
+    expect([patched.status, patched.json]).toMatchObject([200, { id, group: "clinicare", name: "Loja 2" }]);
     expect((await asDashboard(e, `/v1/projects/${id}/previews`, cookie)).json).toEqual({ previews: [] });
     expect((await asDashboard(e, `/v1/projects/${id}/releases`, cookie)).status).toBe(200);
     // operator-only routes accept it too (the operator is the one human): unlock needs an operator credential

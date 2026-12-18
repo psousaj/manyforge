@@ -50,9 +50,9 @@ describe("project group (migration 0027)", () => {
 
   test("createProject with and without a group; an invalid one is refused before anything is written", () => {
     const { store, storage } = setup();
-    expect(store.createProject({ at: AT })).toEqual({ id: "prj_1", createdAt: AT, group: null, name: null });
+    expect(store.createProject({ at: AT })).toMatchObject({ id: "prj_1", createdAt: AT, group: null, name: null, siteSlug: null });
     expect(store.createProject({ at: AT, group: null }).group).toBeNull();
-    expect(store.createProject({ at: AT, group: "clinicare" })).toEqual({ id: "prj_3", createdAt: AT, group: "clinicare", name: null });
+    expect(store.createProject({ at: AT, group: "clinicare" })).toMatchObject({ id: "prj_3", createdAt: AT, group: "clinicare", name: null, siteSlug: null });
     expect(store.projectGroup("prj_1")).toBeNull();
     expect(store.projectGroup("prj_3")).toBe("clinicare");
     expect(() => store.createProject({ at: AT, group: "Bad Group" })).toThrow(RangeError);

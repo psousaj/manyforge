@@ -114,7 +114,7 @@ Keeping the key next to the database backup defeats the encryption. Treat a lost
 
 | Option | Value |
 | --- | --- |
-| `baseURL`, `basePath` | the site origin `https://prj-<uuid>.<siteBase>` (static, no `allowedHosts`), `/api/auth` |
+| `baseURL`, `basePath` | the site origin: the project's canonical site host `https://<slug or s-id>.<siteBase>` (its primary custom domain when it has one; see [Site hosts](api.md#site-hosts)); static, no `allowedHosts`; the instance is rebuilt when the slug changes, `/api/auth` |
 | `secret`, `secrets` | the decrypted project secret as `secret` and as `[{version: secret_version, value}]`, so no `BETTER_AUTH_SECRET`/`AUTH_SECRET` is ever consulted |
 | `emailAndPassword` | enabled, min 8, max 128, `autoSignIn: true`, no email verification (owner decision) |
 | `socialProviders` | enabled provider rows, secrets decrypted, `redirectURI` the full site callback `<siteOrigin>/api/auth/callback/<provider>` |
@@ -130,7 +130,7 @@ Keeping the key next to the database backup defeats the encryption. Treat a lost
 
 `/api/auth` and `/api/auth/*` are reserved on **both** the site host and the preview host, on the raw request target, before any release or artifact lookup. `/api/authx` is not reserved. A reserved path with an encoded slash or backslash, a dot segment, an empty segment or a control character is invalid, and so is the encoded spelling of the prefix itself (`/api/%61uth/...`), so no spelling reaches an artifact file. On a **site** host an invalid reserved path is `400` whether or not auth is configured. On a **preview** host it is `404` until the request carries a valid preview cookie for a live preview, and `400` after. A valid reserved path answers an empty `404`, and the artifact is never consulted, when auth is not configured or is not enabled and `ready` for the project (a file `api/auth/sign-in/email` in an artifact is unreachable by design).
 
-- **Site host** (`prj-<uuid>.<siteBase>`): the project is the one in the host label. No published release is required.
+- **Site host** (`<slug>`, `s-<id>` or the legacy `prj-<uuid>` label under `<siteBase>`): the project is the live one that holds the label. No published release is required.
 - **Preview host**: needs a valid `__Host-mf_preview` cookie and a live preview; the project is the preview's. Without them the usual empty `404`. The `mf_token` exchange is not offered on these paths. Everything that belongs to OAuth is `404` here (matched case-insensitively): social sign-in and its callbacks (`/sign-in/social`, `/sign-in/oauth2`, `/callback/*`, `/oauth2/*`), account linking (`/link-social`) and the endpoints that hand out or refresh a provider's tokens or profile (`/get-access-token`, `/refresh-token`, `/account-info`, `/list-accounts`; paths as in better-auth 1.7.30). OAuth works on the site host only.
 - Only `GET` and `POST` (else `405`, `Allow: GET, POST`; no `HEAD`, no `OPTIONS`, no CORS).
 - **Body:** at most 16 KiB (`413`), a malformed `Content-Length` is `400`, and the read has a 10 s deadline (`408`).

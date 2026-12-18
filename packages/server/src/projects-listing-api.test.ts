@@ -39,13 +39,13 @@ describe("project names", () => {
     expect(names(e, id)).toBe("Clínica Vida");
     expect((await api(e.server, "/v1/projects", e.adminToken, "POST")).json.name).toBeNull();
     const renamed = await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { name: "Vida 2" });
-    expect([renamed.status, renamed.json]).toEqual([200, { id, group: null, name: "Vida 2" }]);
+    expect([renamed.status, renamed.json]).toMatchObject([200, { id, group: null, name: "Vida 2" }]);
     // group and name together, atomically
     const both = await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { name: "Vida 3", group: "clinicare" });
-    expect(both.json).toEqual({ id, group: "clinicare", name: "Vida 3" });
+    expect(both.json).toMatchObject({ id, group: "clinicare", name: "Vida 3" });
     // changing only the group keeps the name
-    expect((await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { group: null })).json).toEqual({ id, group: null, name: "Vida 3" });
-    expect((await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { name: null })).json).toEqual({ id, group: null, name: null });
+    expect((await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { group: null })).json).toMatchObject({ id, group: null, name: "Vida 3" });
+    expect((await api(e.server, `/v1/projects/${id}`, e.adminToken, "PATCH", { name: null })).json).toMatchObject({ id, group: null, name: null });
     expect(names(e, id)).toBeNull();
   });
 
@@ -101,9 +101,19 @@ describe("GET /v1/projects", () => {
     expect(listed.headers.get("cache-control")).toBe("no-store");
     expect(listed.json.nextCursor).toBeNull();
     const [a, b] = listed.json.projects;
-    expect(a).toEqual({ id: second.id, name: "Second", group: "g", createdAt: expect.any(String), siteUrl: expect.stringMatching(/^https:\/\//), live: null });
+    expect(a).toEqual({
+      id: second.id,
+      name: "Second",
+      group: "g",
+      createdAt: expect.any(String),
+      siteUrl: expect.stringMatching(/^https:\/\/s-[a-z0-9]{12}\./),
+      siteSlug: null,
+      siteShortId: expect.stringMatching(/^s-[a-z0-9]{12}$/),
+      siteUrls: [expect.stringMatching(/^https:\/\/s-/), expect.stringMatching(/^https:\/\/prj-/)],
+      live: null,
+    });
     expect(b).toMatchObject({ id: first.id, name: null, group: null, live: { digest, seq: 1, at: expect.any(String) } });
-    expect(Object.keys(b).sort()).toEqual(["createdAt", "group", "id", "live", "name", "siteUrl"]);
+    expect(Object.keys(b).sort()).toEqual(["createdAt", "group", "id", "live", "name", "siteShortId", "siteSlug", "siteUrl", "siteUrls"]);
     // nothing secret in the list
     expect(listed.text).not.toContain(first.token);
     expect(listed.text).not.toContain("mfk_");

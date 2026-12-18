@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { providerSecretColumn, createAuthCrypto, type ProvisionError } from "@manyforge/auth-service";
 import { AUTH_PROVIDERS } from "@manyforge/storage";
-import { api, call, createProject, fakeAuthAdmin, FAKE_AUTH_KEY, MGMT, setup, SITE_BASE, siteHost, type Env } from "./test-support";
+import { api, call, canonicalSiteHost, createProject, fakeAuthAdmin, FAKE_AUTH_KEY, MGMT, setup, SITE_BASE, siteHost, type Env } from "./test-support";
 
 const SECRET_VALUE = "GOCSPX-super-secret-value-0123456789";
 const UNKNOWN_PROJECT = "prj_00000000-0000-4000-8000-000000000000";
@@ -131,7 +131,7 @@ describe("GET /v1/projects/:id/auth", () => {
   test("a project that never enabled auth is disabled, with the endpoints it would use", async () => {
     const env = await make();
     const project = await createProject(env);
-    const origin = `https://${siteHost(project.id)}`;
+    const origin = `https://${canonicalSiteHost(env, project.id)}`;
     const reply = await auth(env, project.id, project.token);
     expect(reply.status).toBe(200);
     expect(reply.json).toEqual({

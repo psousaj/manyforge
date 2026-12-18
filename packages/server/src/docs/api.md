@@ -22,9 +22,9 @@ Um token ausente, malformado, desconhecido ou revogado responde `401 unauthorize
 
 | Rota | Quem | Resultado |
 | --- | --- | --- |
-| `POST /v1/projects` | admin | Corpo opcional `{group?, name?}` (um [grupo de projetos](#grupos-de-projetos) e um nome de exibição de 1 a 64 caracteres). `201 {id, token, createdAt, siteUrl, group, name}` (`group` e `name` são `null` quando ausentes). `400 invalid_request` para `group` ou `name` malformado |
-| `GET /v1/projects` | admin/projeto | Lista os projetos ativos, do mais novo ao mais antigo: `{projects: [{id, name, group, createdAt, siteUrl, live}], nextCursor}` (`live` é `{digest, seq, at}` ou `null`). Token admin lista todos; token de projeto lista só o próprio. Projetos apagados ou em remoção não aparecem. `limit` de 1 a 200 (padrão 100) e `cursor` |
-| `PATCH /v1/projects/:id` | admin | Corpo `{"group"?: "<slug>" \| null, "name"?: "<nome>" \| null}`, pelo menos um: define, troca ou remove o [grupo](#grupos-de-projetos) e/ou o nome do projeto. `200 {id, group, name}`. `404 project_not_found` para um projeto inexistente ou apagado |
+| `POST /v1/projects` | admin | Corpo opcional `{group?, name?, slug?}` (um [grupo de projetos](#grupos-de-projetos), um nome de exibição de 1 a 64 caracteres e um [slug do site](#hosts-do-site)). `201 {id, token, createdAt, group, name, siteUrl, siteSlug, siteShortId, siteUrls}` (`group`, `name` e `siteSlug` são `null` quando ausentes). `400 invalid_request` para `group` ou `name` malformado; `422 site_slug_invalid`/`site_slug_reserved` e `409 site_slug_taken` para um slug recusado (nada é criado) |
+| `GET /v1/projects` | admin/projeto | Lista os projetos ativos, do mais novo ao mais antigo: `{projects: [{id, name, group, createdAt, siteUrl, siteSlug, siteShortId, siteUrls, live}], nextCursor}` (`live` é `{digest, seq, at}` ou `null`). Token admin lista todos; token de projeto lista só o próprio. Projetos apagados ou em remoção não aparecem. `limit` de 1 a 200 (padrão 100) e `cursor` |
+| `PATCH /v1/projects/:id` | admin | Corpo `{"group"?: "<slug>" \| null, "name"?: "<nome>" \| null, "slug"?: "<slug do site>" \| null}`, pelo menos um: define, troca ou remove o [grupo](#grupos-de-projetos), o nome e/ou o [slug do site](#hosts-do-site), tudo junto ou nada (um slug recusado não altera o grupo nem o nome). `200 {id, group, name, siteUrl, siteSlug, siteShortId, siteUrls}`. `404 project_not_found` para um projeto inexistente ou apagado; `422 site_slug_invalid`/`site_slug_reserved`, `409 site_slug_taken` |
 | `POST /v1/projects/:id/artifacts` | projeto/admin | Envio de artefato (abaixo). `201 {digest, created, fileCount, totalBytes}` |
 | `POST /v1/projects/:id/previews` | projeto/admin | Corpo `{digest, ttlSeconds, slug?}`. Slug opcional de 1–40 caracteres minúsculos, números e hífens simples; nomes reservados e formatos que parecem ids gerados são recusados. O primeiro projeto que reivindica um slug o reserva permanentemente; pode reutilizá-lo após apagar/expirar, mas outro projeto recebe `409 preview_slug_taken`. Slugs históricos com propriedade ambígua são isolados; escolha outro endereço. `201 {previewId, digest, url, accessUrl, expiresAt}`; `422 preview_slug_invalid | preview_slug_reserved`. `accessUrl` usa `?k=` vinculado à geração imutável, ao projeto e ao digest. Reabra o novo link após recriar a prévia; cookies antigos de slug não funcionam. Tokens/cookies seguros de ids aleatórios legados continuam compatíveis. |
 | `DELETE /v1/projects/:id/previews/:previewId` | projeto/admin | `204` |
@@ -60,6 +60,8 @@ Um token ausente, malformado, desconhecido ou revogado responde `401 unauthorize
 
 **Apps dinâmicos.** Publicar ou voltar para um app dinâmico sobe a nova versão ao lado da atual, com as variáveis de `production`, e ela só assume depois de passar na verificação de saúde. A chamada espera até 45 s: terminou, `200` com `rolloutId`; ainda rodando, `202 {rolloutId, state}` (acompanhe em `GET .../rollouts/:rolloutId`). `409 health_check_failed` quer dizer que a versão no ar não mudou. Outros erros: `409 env_incomplete` (`details.missing`), `409 rollout_in_progress`, `503 runtime_capacity` e `503 runtime_unavailable`. `PATCH /v1/projects/:id/env` aceita `apply` (padrão `true` para `production`) para aplicar a mudança do mesmo jeito.
 
+**Variáveis secretas.** Cada variável tem a marca `secret` (padrão `true`, inclusive para as que já existiam). `GET /v1/projects/:id/env` devolve, em cada escopo, `variables: [{name, secret, value?}]`: o `value` só vem quando `secret` é `false`; o valor de uma variável secreta nunca é devolvido. `PATCH` aceita em `set` um texto (a variável mantém a marca; uma nova é secreta) ou `{value, secret}`, e `secret: {NOME: true}` marca variáveis existentes como secretas sem mudar o valor (nome desconhecido = `400`). Para tornar não secreta uma variável é preciso enviar o novo valor com `secret: false`; `secret: {NOME: false}` é `400`. Use `secret: false` só para o que não é credencial.
+
 **Bancos de app.** `state` é o ciclo de provisionamento (`provisioning`, `ready`, `failed`, `suspended`); `suspended` quer dizer acima da cota e só um operador reabre (nunca volta sozinho). `measurementStale` indica que a última medição de tamanho falta ou tem mais de dez minutos. Não há rotação de senha nem banco de prévia; nenhuma resposta devolve a senha.
 
 ### Exemplo: criar projeto, prévia e publicação
@@ -70,7 +72,7 @@ TOKEN=mfk_...   # token de administrador
 
 # 1. projeto
 curl -s -X POST "$BASE/v1/projects" -H "Authorization: Bearer $TOKEN"
-# {"id":"prj_...","token":"mfk_...","createdAt":"...","siteUrl":"https://prj-....../"}
+# {"id":"prj_...","token":"mfk_...","createdAt":"...","siteUrl":"https://s-....../","siteShortId":"s-...","siteSlug":null,"siteUrls":["https://s-....../","https://prj-....../"]}
 
 # 2. prévia de um digest já enviado
 curl -s -X POST "$BASE/v1/projects/$ID/previews" \
@@ -83,6 +85,17 @@ curl -s -X POST "$BASE/v1/projects/$ID/publish" \
   -d '{"digest":"<64 hex>","expectedCurrentDigest":null}'
 ```
 
+## Ações em lote
+
+Quatro rotas repetem uma operação para vários itens numa só chamada (de 1 a 50 itens distintos, sem repetição):
+
+- `POST /v1/projects/batch` (só admin): `{action: "set_group", projectIds, group}` (`group` é um slug ou `null`, obrigatório). Não existe exclusão em lote de projetos.
+- `POST /v1/projects/:id/previews/batch`: `{action: "delete" | "revoke_access" | "restart", previewIds}`.
+- `POST /v1/projects/:id/domains/batch`: `{action: "verify" | "remove", hostnames}`.
+- `POST /v1/projects/:id/auth/providers/batch`: `{action: "remove", providers}`.
+
+A resposta é sempre `200 {results: [{id, ok, error?: {code, message}}]}`, **uma entrada por item e na ordem do pedido**: leia todos os resultados. Não é atômico: um item que falha não impede nem desfaz os outros. Cada item passa exatamente pelo mesmo código da rota individual (mesma autorização, mesmos erros, mesmos efeitos), e os limites valem por item: por exemplo, um projeto só inicia 10 prévias dinâmicas a cada 10 minutos, e os itens `restart` que passarem disso respondem `too_many_previews`. Lista vazia, mais de 50 itens, itens repetidos, `action` desconhecida ou campo desconhecido são `400 invalid_request` e nada é executado. A autorização é a da rota individual: um token de projeto só alcança o próprio projeto (`404 project_not_found` para os outros) e `POST /v1/projects/batch` exige token de admin (`403 forbidden`).
+
 ## Grupos de projetos
 
 Um projeto pode ter um **grupo** opcional: um rótulo que identifica vários projetos separados em conjunto (por exemplo `clinicare-api`, `clinicare-web` e `clinicare-landing` no grupo `clinicare`) para somar o uso de recursos. **É só um rótulo**: os projetos continuam independentes e não compartilham rotas, publicação, variáveis, banco nem permissões.
@@ -90,6 +103,20 @@ Um projeto pode ter um **grupo** opcional: um rótulo que identifica vários pro
 - Formato: de 1 a 40 letras minúsculas, números e hífens, sem hífen no começo nem no fim (`^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$`).
 - Define-se na criação (`POST /v1/projects` com `{"group": "clinicare"}`) ou depois com `PATCH /v1/projects/:id` (`{"group": "clinicare"}` para trocar, `{"group": null}` para remover). Só o operador (token admin), como criar projeto. Valor malformado: `400 invalid_request`.
 - `GET /v1/runtime` (admin) soma por grupo: `groups: [{group, projectIds, instances, memoryMiB}]`, com a memória de cada instância no seu próprio tamanho. Um projeto só estático do grupo aparece com zero.
+
+## Hosts do site
+
+O site de produção de um projeto responde em `https://<rótulo>.<domínio-base-dos-sites>/`, e o rótulo é um destes três nomes do **mesmo** site (todos levam à mesma publicação ativa):
+
+- o **slug**, opcional, escolhido pelo operador (`meu-judoca` vira `meu-judoca.<domínio-base>`): é o endereço canônico quando existe;
+- o **id curto do site**, `s-` mais 12 caracteres `[a-z0-9]`, gerado na criação do projeto, único e que **nunca muda**: é o endereço canônico quando não há slug;
+- o endereço **legado** `prj-<uuid>`, mantido para que links e certificados já entregues continuem funcionando.
+
+`siteUrl` é o endereço canônico; `siteSlug` e `siteShortId` mostram o slug (ou `null`) e o id curto; `siteUrls` lista todos os endereços, o canônico primeiro e o legado por último.
+
+- Slug: de 1 a 40 letras, números e hífens simples, sem hífen no começo nem no fim (maiúsculas viram minúsculas); fora disso `422 site_slug_invalid`. É único entre os projetos ativos, sem diferenciar maiúsculas (`409 site_slug_taken`). São reservados (`422 site_slug_reserved`) nomes da plataforma (`www`, `api`, `admin`, `mail`, `forge`, `dashboard`, `docs`, `mcp`, `auth`, `data`, `preview`, `status`), o rótulo do host de gerenciamento, os nomes que o operador listou em `MANYFORGE_SITE_RESERVED_LABELS`, tudo que começa com `s-`, `prj-` ou `pv-` e tudo que tem o formato de um id gerado (12 caracteres `[a-z0-9]` ou 32 hexadecimais).
+- Define-se na criação (`{"slug": "meu-judoca"}`) ou com `PATCH /v1/projects/:id` (`{"slug": "..."}` para trocar, `{"slug": null}` para remover; então o site passa a responder no id curto). Só admin, como o grupo e o nome.
+- Um slug liberado (removido, trocado ou de um projeto que começou a ser apagado) pode ser usado por outro projeto na hora, e quem guardou o endereço antigo passa a ver o site do novo dono: avise o cliente do endereço novo. Trocar o slug também muda as URLs de retorno do ManyForge Auth.
 
 ## Publicar sem prévia (`direct`)
 
@@ -142,8 +169,8 @@ Estas rotas aceitam **somente** um token de administrador `mfk_` (um token de pr
 | 403 | `forbidden` | O token não permite a ação |
 | 404 | `project_not_found`, `artifact_not_found`, `preview_not_found`, `domain_not_found`, `client_not_found`, `grant_not_found`, `not_found` | Não existe (ou não é seu) |
 | 408 | `upload_timeout`, `request_timeout` | Tempo esgotado |
-| 409 | `stale_current`, `digest_not_publishable`, `digest_not_published`, `digest_not_retained`, `auth_not_enabled`, `auth_conflict`, `domain_taken`, `primary_exists`, `primary_in_use`, `primary_required`, `domain_not_active` | Conflito de estado |
+| 409 | `stale_current`, `digest_not_publishable`, `digest_not_published`, `digest_not_retained`, `auth_not_enabled`, `auth_conflict`, `site_slug_taken`, `domain_taken`, `primary_exists`, `primary_in_use`, `primary_required`, `domain_not_active` | Conflito de estado |
 | 413 | `payload_too_large`, `artifact_too_large` | Grande demais |
-| 422 | `invalid_manifest`, `artifact_invalid`, `invalid_hostname`, `reserved_hostname` | Manifesto, arquivos ou domínio inválidos |
+| 422 | `invalid_manifest`, `artifact_invalid`, `invalid_hostname`, `reserved_hostname`, `site_slug_invalid`, `site_slug_reserved` | Manifesto, arquivos ou domínio inválidos |
 | 429 | `too_many_uploads`, `domain_limit` | Muitos envios (`Retry-After`) ou domínios demais |
 | 502 / 503 / 504 | `auth_provisioning_failed`, `static_mode_disabled`, `auth_unavailable`, `auth_provisioning_timeout`, `domains_unavailable` | Falhas de serviço |

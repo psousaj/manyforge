@@ -192,7 +192,12 @@ describe("provisioning", () => {
     const envList = await api(env.server, `/v1/projects/${project.id}/env`, project.token);
     expect(envList.status).toBe(200);
     expect(envList.json.scopes).toHaveLength(2);
-    for (const scope of envList.json.scopes) expect(scope.managed).toEqual(["DATABASE_URL"]);
+    for (const scope of envList.json.scopes) {
+      expect(scope.managed).toEqual(["DATABASE_URL"]);
+      // the managed variable is listed as a secret one, with no value, and is not part of `names`
+      expect(scope.variables).toEqual([{ name: "DATABASE_URL", secret: true }]);
+      expect(scope.names).toEqual([]);
+    }
   });
 
   test("create is refused at the total quota budget (409 app_database_capacity)", async () => {
@@ -389,6 +394,11 @@ describe("env name conflict", () => {
       expect(reply.status).toBe(409);
       expect(reply.json.error.code).toBe("env_name_managed");
     }
+    // Marking it secret is refused too (it is managed: there is nothing of the tenant's to mark), and nothing is written.
+    const marked = await api(env.server, `/v1/projects/${project.id}/env`, project.token, "PATCH", { scope: "production", secret: { DATABASE_URL: true } });
+    expect([marked.status, marked.json.error.code]).toEqual([409, "env_name_managed"]);
+    const objectForm = await api(env.server, `/v1/projects/${project.id}/env`, project.token, "PATCH", { scope: "production", set: { DATABASE_URL: { value: "postgres://x", secret: false } } });
+    expect([objectForm.status, objectForm.json.error.code]).toEqual([409, "env_name_managed"]);
     // Setting any other name still works.
     const ok = await api(env.server, `/v1/projects/${project.id}/env`, project.token, "PATCH", { scope: "production", set: { OTHER: "v" }, unset: [] });
     expect(ok.status).toBe(200);

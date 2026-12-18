@@ -7,7 +7,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createClient } from "@manyforge/sdk";
 import { BASE_URL, inProcessFetch, makeTree, type TempTree } from "@manyforge/sdk/test-support";
-import { call, fakeAuthAdmin, setup, siteHost, type Env } from "@manyforge/server/test-support";
+import { call, canonicalSiteHost, fakeAuthAdmin, setup, siteHost, type Env } from "@manyforge/server/test-support";
 import { createTools, runTool } from "@manyforge/mcp-tools";
 import { createMcpServer, loadMcpConfig, McpConfigError, resolveUploadRoot, UploadRootError } from "./index";
 
@@ -138,7 +138,7 @@ describe("agent journey through MCP tools", () => {
     expect(created.isError).toBeUndefined();
     const { projectId, siteUrl } = created.structuredContent;
     expect(projectId).toMatch(/^prj_/);
-    expect(siteUrl).toBe(`https://${siteHost(projectId)}/`);
+    expect(siteUrl).toBe(`https://${created.structuredContent.siteShortId}.forge-sites.example/`);
     expect(created.structuredContent.projectToken).toBeUndefined(); // secrets are opt-in
     expect(JSON.parse(created.content[0]?.text as string)).toEqual(created.structuredContent);
 
@@ -189,7 +189,7 @@ describe("auth tools", () => {
     const projectId = await create();
     const initial = await use("get_auth_config", { project_id: projectId });
     expect(initial.structuredContent).toMatchObject({ projectId, enabled: false, state: "disabled", providers: [] });
-    const origin = `https://${siteHost(projectId)}`;
+    const origin = `https://${canonicalSiteHost(env, projectId)}`;
     expect(initial.structuredContent.authUrl).toBe(`${origin}/api/auth`);
     expect(initial.structuredContent.callbackUrls.google).toBe(`${origin}/api/auth/callback/google`);
 
@@ -538,5 +538,42 @@ describe("stdio process", () => {
     expect(out).toBe("");
     expect(err).toContain("MANYFORGE_URL is required");
     expect(err).not.toContain("mfk_stdio_secret");
+  });
+});
+
+describe("site slugs through MCP tools", () => {
+  test("create_project and update_project take a slug and answer every site host; list_projects reads them back", async () => {
+    const created = await use("create_project", { slug: "meu-judoca", name: "Judoca" });
+    expect(created.isError).toBeUndefined();
+    const { projectId, siteUrl, siteSlug, siteShortId, siteUrls } = created.structuredContent;
+    expect([siteSlug, siteUrl]).toEqual(["meu-judoca", "https://meu-judoca.forge-sites.example/"]);
+    expect(siteShortId).toMatch(/^s-[a-z0-9]{12}$/);
+    expect(siteUrls).toEqual(["https://meu-judoca.forge-sites.example/", `https://${siteShortId}.forge-sites.example/`, `https://${siteHost(projectId)}/`]);
+
+    const cleared = await use("update_project", { project_id: projectId, slug: null });
+    expect(cleared.structuredContent).toMatchObject({ projectId, name: "Judoca", siteSlug: null, siteShortId, siteUrl: `https://${siteShortId}.forge-sites.example/` });
+    const set = await use("update_project", { project_id: projectId, slug: "Loja-Nova", name: "Nova" });
+    expect(set.structuredContent).toMatchObject({ name: "Nova", siteSlug: "loja-nova", siteUrl: "https://loja-nova.forge-sites.example/" });
+    expect((await use("update_project", { project_id: projectId, group: "g" })).structuredContent).toMatchObject({ siteSlug: "loja-nova" });
+
+    const listed = await use("list_projects", {});
+    expect(listed.structuredContent.projects.find((p: { id: string }) => p.id === projectId)).toMatchObject({ siteSlug: "loja-nova", siteShortId, siteUrl: "https://loja-nova.forge-sites.example/", siteUrls: expect.any(Array) });
+  });
+
+  test("a refused slug is a typed tool error with the server's code and changes nothing", async () => {
+    const a = (await use("create_project", { slug: "loja" })).structuredContent.projectId as string;
+    const b = (await use("create_project", { name: "B" })).structuredContent.projectId as string;
+    expect(errorOf(await use("create_project", { slug: "loja" })).code).toBe("site_slug_taken");
+    expect(errorOf(await use("create_project", { slug: "www" })).code).toBe("site_slug_reserved");
+    const refused = await use("update_project", { project_id: b, slug: "LOJA", name: "Changed" });
+    expect(errorOf(refused).code).toBe("site_slug_taken");
+    const after = (await use("list_projects", {})).structuredContent.projects as { id: string; name: string; siteSlug: string | null }[];
+    expect(after.find((p) => p.id === b)).toMatchObject({ name: "B", siteSlug: null });
+    expect(after.find((p) => p.id === a)?.siteSlug).toBe("loja");
+    // a malformed slug never reaches the server: the tool's input schema refuses it
+    for (const slug of ["", "a b", "-a", "a--b", "x".repeat(41)]) {
+      const reply = (await mcp.callTool({ name: "create_project", arguments: { slug } }).catch((e: Error) => e)) as Error | Result;
+      expect(reply instanceof Error || (reply as Result).isError === true, slug).toBe(true);
+    }
   });
 });

@@ -74,7 +74,9 @@ describe("full agent journey from a real dist directory", () => {
     const created = await admin.createProject();
     expect(created.id).toMatch(/^prj_/);
     expect(created.token).toMatch(/^mfk_/);
-    expect(created.siteUrl).toBe(`https://${siteHost(created.id)}/`);
+    expect(created.siteUrl).toBe(`https://${created.siteShortId}.forge-sites.example/`);
+    expect(created.siteSlug).toBeNull();
+    expect(created.siteUrls).toEqual([`https://${created.siteShortId}.forge-sites.example/`, `https://${siteHost(created.id)}/`]);
     const agent = clientFor(created.token); // a project-scoped token is enough from here on
 
     const v1 = await tree(SITE_V1);
@@ -557,7 +559,7 @@ describe("auth", () => {
   test("enable, configure, read and remove a provider; the secret never comes back", async () => {
     const project = await admin.createProject();
     const forge = clientFor(project.token);
-    const origin = `https://${siteHost(project.id)}`;
+    const origin = `https://${project.siteShortId}.forge-sites.example`;
     expect(await forge.getAuth(project.id)).toEqual({
       enabled: false,
       state: "disabled",

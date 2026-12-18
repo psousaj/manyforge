@@ -62,18 +62,38 @@ export type CreatePreviewOptions = RequestOptions & {
  * `group` is the project's optional group label (a lowercase slug), `null` for none; `name` its optional display name, `null` for none
  * (and for a server that predates names).
  */
-export type CreatedProject = { id: string; token: string; createdAt: string; siteUrl: string | null; group: string | null; name: string | null };
+export type CreatedProject = {
+  id: string;
+  token: string;
+  createdAt: string;
+  /** The canonical production URL: the slug's when the project has one, else the short id's. `null` only from a server that predates short site ids. */
+  siteUrl: string | null;
+  group: string | null;
+  name: string | null;
+} & SiteHosts;
+/**
+ * Where a project's production site is served. `siteSlug` is the operator-chosen host label (`null` for none), `siteShortId` the generated
+ * `s-<12 characters>` label every project has (`null` from a server that predates it), `siteUrls` every URL the site answers at, the canonical
+ * one first and the legacy `prj-<uuid>` one last (`[]` from a server that predates short site ids).
+ */
+export type SiteHosts = { siteSlug: string | null; siteShortId: string | null; siteUrls: string[] };
 /** Options for `createProject`: an optional group label (see {@link ManyForgeClient.setProjectGroup}) and an optional display name. */
 export type CreateProjectOptions = RequestOptions & {
   /** 1 to 40 lowercase letters, digits and hyphens, none leading or trailing; `null` is the same as none. The server enforces it too (`400 invalid_request`). */
   readonly group?: string | null;
   /** 1 to 64 characters after trimming, no control characters; `null` is the same as none. The server enforces it too (`400 invalid_request`). */
   readonly name?: string | null;
+  /**
+   * The site slug: the friendly host label of the production site (`meu-judoca` is served at `meu-judoca.<site base domain>`). 1 to 40
+   * lowercase letters, digits and single hyphens, none leading or trailing (upper case is folded to lower); `null` is the same as none.
+   * The server decides the rest: `422 site_slug_invalid`, `422 site_slug_reserved` (a platform name), `409 site_slug_taken`.
+   */
+  readonly slug?: string | null;
 };
 /** What `setProjectGroup` answers: the project and its group after the change (`null` when cleared). */
 export type ProjectGroupInfo = { id: string; group: string | null };
 /** What `updateProject` answers: the project's labels after the change (`null` when none). */
-export type ProjectLabels = { id: string; group: string | null; name: string | null };
+export type ProjectLabels = { id: string; group: string | null; name: string | null; siteUrl: string | null } & SiteHosts;
 /** One live project in `listProjects`. `live` is what production serves now (`null` until something is published). */
 export type ProjectSummary = {
   id: string;
@@ -81,6 +101,9 @@ export type ProjectSummary = {
   group: string | null;
   createdAt: string;
   siteUrl: string | null;
+  siteSlug: string | null;
+  siteShortId: string | null;
+  siteUrls: string[];
   live: { digest: string; seq: number; at: string } | null;
 };
 /** One page of `listProjects`: pass `nextCursor` back as `cursor` for the next page (`null` on the last one). */
@@ -110,9 +133,29 @@ export type UploadedArtifact = {
   totalBytes: number;
   runtime: ArtifactRuntimeSummary | null;
 };
+/** One item of a batch answer: `ok`, or the `{code, message}` the single-item call would have failed with. */
+export type BatchItemResult = { id: string; ok: boolean; error?: { code: string; message: string } };
+/** Every batch call answers one result per requested id, in request order. Not atomic: an item that fails does not stop or undo the others. */
+export type BatchResult = { results: BatchItemResult[] };
+export type PreviewBatchAction = "delete" | "revoke_access" | "restart";
+export type DomainBatchAction = "verify" | "remove";
+export const MAX_BATCH_ITEMS = 50;
 export type EnvScopeName = "preview" | "production";
-/** One scope's environment as the API reports it: names only, never a value, a length or a fingerprint. */
-export type EnvScopeInfo = { scope: EnvScopeName; revision: number; updatedAt: string | null; names: string[]; /** Names the platform manages (the app database's `DATABASE_URL`); present only when a database exists. */ managed?: string[] };
+/** One variable of a scope: `value` is present only when `secret` is false; a secret value, its length or a fingerprint are never returned. */
+export type EnvVariableInfo = { name: string; secret: boolean; value?: string };
+/**
+ * One scope's environment as the API reports it: the names, and `variables` with each one's `secret` flag and, for a non-secret
+ * variable only, its value. `variables` is absent on a server that predates the secret flag (then every variable is secret).
+ */
+export type EnvScopeInfo = {
+  scope: EnvScopeName;
+  revision: number;
+  updatedAt: string | null;
+  names: string[];
+  /** Names the platform manages (the app database's `DATABASE_URL`); present only when a database exists. */
+  managed?: string[];
+  variables?: EnvVariableInfo[];
+};
 export type EnvListing = { scopes: EnvScopeInfo[] };
 /**
  * `updated` lists the scopes this call created a new revision for. `rollout` (dynamic hosting only) is the
@@ -126,9 +169,15 @@ export type EnvUpdated = EnvListing & {
 export type EnvUpdate = {
   /** `both` creates one new revision in each scope. */
   scope: EnvScopeName | "both";
-  /** Name to value. Values are secrets: they are sent once, stored encrypted and never returned. */
-  set?: Record<string, string>;
+  /**
+   * Name to value, or to `{value, secret}`. A bare string keeps an existing variable's secret flag (a new variable is secret). A secret
+   * value is sent once, stored encrypted and never returned; a variable set with `secret: false` is returned by `getEnv` with its value
+   * (not for credentials). Making a variable non-secret needs this object form with the new value.
+   */
+  set?: Record<string, string | { value: string; secret: boolean }>;
   unset?: string[];
+  /** Marks existing variables secret without changing their values (`true` only; an unknown name is refused). */
+  secret?: Record<string, true>;
   /**
    * Compare-and-set: the revision you last saw (0 = never set). A number for one scope; for `both` an object
    * naming the scopes to check.
@@ -359,9 +408,24 @@ function projectNameArg(name: string): string {
   }
   return trimmed;
 }
-/** The body to send on creation: none (no group, no name) sends no body at all, as before groups existed. */
-function createProjectBody(opts: CreateProjectOptions | undefined): { group?: string; name?: string } | undefined {
-  const body: { group?: string; name?: string } = {};
+/** A site slug as the server will accept its shape (it folds upper case to lower; reserved names and duplicates are the server's call). */
+function siteSlugArg(slug: unknown): string {
+  if (typeof slug !== "string" || slug.length > 40 || !/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/i.test(slug) || slug.includes("--")) {
+    invalidArgument("slug must be 1 to 40 letters, digits and single hyphens, not starting or ending with a hyphen");
+  }
+  return slug as string;
+}
+/** The site host fields of a project response; absent (a server that predates short site ids) is `null` / `[]`. */
+function siteHostsOf(o: Rec): SiteHosts {
+  return {
+    siteSlug: optionalNullableStr(o, "siteSlug"),
+    siteShortId: optionalNullableStr(o, "siteShortId"),
+    siteUrls: o.siteUrls === undefined ? [] : strings(o.siteUrls, "siteUrls"),
+  };
+}
+/** The body to send on creation: none (no group, no name, no slug) sends no body at all, as before groups existed. */
+function createProjectBody(opts: CreateProjectOptions | undefined): { group?: string; name?: string; slug?: string } | undefined {
+  const body: { group?: string; name?: string; slug?: string } = {};
   const group = opts?.group;
   if (group !== undefined && group !== null) {
     if (typeof group !== "string" || !PROJECT_GROUP.test(group)) invalidArgument("group must be 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
@@ -369,6 +433,8 @@ function createProjectBody(opts: CreateProjectOptions | undefined): { group?: st
   }
   const name = opts?.name;
   if (name !== undefined && name !== null) body.name = projectNameArg(name);
+  const slug = opts?.slug;
+  if (slug !== undefined && slug !== null) body.slug = siteSlugArg(slug);
   return Object.keys(body).length === 0 ? undefined : body;
 }
 const PREVIEW_ID = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
@@ -459,7 +525,18 @@ function envScopeInfo(value: unknown): EnvScopeInfo {
     updatedAt: nullableStr(o, "updatedAt"),
     names: strings(o.names, "names"),
     ...(o.managed !== undefined ? { managed: strings(o.managed, "managed") } : {}),
+    ...(o.variables !== undefined ? { variables: envVariables(o.variables) } : {}),
   };
+}
+
+function envVariables(value: unknown): EnvVariableInfo[] {
+  if (!Array.isArray(value)) return invalidResponse("variables");
+  return value.map((item) => {
+    const o = rec(item, "env variable");
+    const secret = bool(o, "secret");
+    if (secret) return { name: str(o, "name"), secret };
+    return { name: str(o, "name"), secret, value: str(o, "value") };
+  });
 }
 
 function envListing(value: unknown): EnvListing {
@@ -490,6 +567,33 @@ function appDatabaseView(value: unknown): AppDatabaseView {
   };
 }
 
+/** The ids of a batch call: 1 to 50 distinct non-empty strings (host names compare case-insensitively). Refused locally, before any request. */
+function batchIds(value: unknown, what: string, caseInsensitive = false): string[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_BATCH_ITEMS) invalidArgument(`${what} must be a list of 1 to ${MAX_BATCH_ITEMS} items`);
+  const seen = new Set<string>();
+  for (const item of value as unknown[]) {
+    if (typeof item !== "string" || item.length < 1 || item.length > 256) invalidArgument(`every item of ${what} must be a string of 1 to 256 characters`);
+    const identity = caseInsensitive ? (item as string).toLowerCase() : (item as string);
+    if (seen.has(identity)) invalidArgument(`${what} must not contain duplicates`);
+    seen.add(identity);
+  }
+  return value as string[];
+}
+
+function batchResult(value: unknown): BatchResult {
+  const o = rec(value, "batch");
+  if (!Array.isArray(o.results)) return invalidResponse("results");
+  return {
+    results: o.results.map((raw): BatchItemResult => {
+      const item = rec(raw, "batch result");
+      const ok = bool(item, "ok");
+      if (ok) return { id: str(item, "id"), ok };
+      const error = rec(item.error, "batch error");
+      return { id: str(item, "id"), ok, error: { code: str(error, "code"), message: str(error, "message") } };
+    }),
+  };
+}
+
 /** Validates the update locally. Messages never include a name or a value the caller passed. */
 function envUpdateBody(update: EnvUpdate): Record<string, unknown> {
   if (typeof update !== "object" || update === null) invalidArgument("update must be an object");
@@ -499,15 +603,27 @@ function envUpdateBody(update: EnvUpdate): Record<string, unknown> {
   const body: Record<string, unknown> = { scope: update.scope };
   if (update.set !== undefined) {
     if (typeof update.set !== "object" || update.set === null || Array.isArray(update.set)) invalidArgument("set must be an object of names to text values");
-    if (Object.values(update.set).some((value) => typeof value !== "string")) invalidArgument("every value in set must be text");
+    const entryOk = (value: unknown): boolean =>
+      typeof value === "string" ||
+      (typeof value === "object" && value !== null && !Array.isArray(value) && typeof (value as { value?: unknown }).value === "string" && typeof (value as { secret?: unknown }).secret === "boolean" && Object.keys(value).length === 2);
+    if (!Object.values(update.set).every(entryOk)) invalidArgument("every value in set must be text or an object with value and secret");
     body.set = update.set;
+  }
+  if (update.secret !== undefined) {
+    if (typeof update.secret !== "object" || update.secret === null || Array.isArray(update.secret)) invalidArgument("secret must be an object of names to true");
+    if (Object.values(update.secret).some((flag) => flag !== true)) invalidArgument("secret can only mark variables secret (true)");
+    body.secret = update.secret;
   }
   if (update.unset !== undefined) {
     if (!Array.isArray(update.unset) || update.unset.some((name) => typeof name !== "string")) invalidArgument("unset must be a list of names");
     body.unset = update.unset;
   }
-  if (Object.keys((body.set as object | undefined) ?? {}).length === 0 && ((body.unset as unknown[] | undefined) ?? []).length === 0) {
-    invalidArgument("set or unset must name at least one variable");
+  if (
+    Object.keys((body.set as object | undefined) ?? {}).length === 0 &&
+    ((body.unset as unknown[] | undefined) ?? []).length === 0 &&
+    Object.keys((body.secret as object | undefined) ?? {}).length === 0
+  ) {
+    invalidArgument("set, unset or secret must name at least one variable");
   }
   if (update.apply !== undefined) {
     if (typeof update.apply !== "boolean") invalidArgument("apply must be a boolean");
@@ -820,7 +936,7 @@ export function createClient(options: ClientOptions) {
      */
     async createProject(opts?: CreateProjectOptions): Promise<CreatedProject> {
       const o = rec((await json("POST", "/v1/projects", createProjectBody(opts), opts)).json, "project");
-      return { id: str(o, "id"), token: str(o, "token"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group"), name: optionalNullableStr(o, "name") };
+      return { id: str(o, "id"), token: str(o, "token"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group"), name: optionalNullableStr(o, "name"), ...siteHostsOf(o) };
     },
 
     /**
@@ -842,7 +958,7 @@ export function createClient(options: ClientOptions) {
         ).json,
         "project",
       );
-      return { id: str(o, "id"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group"), name: optionalNullableStr(o, "name") };
+      return { id: str(o, "id"), createdAt: str(o, "createdAt"), siteUrl: nullableStr(o, "siteUrl"), group: optionalNullableStr(o, "group"), name: optionalNullableStr(o, "name"), ...siteHostsOf(o) };
     },
 
     /**
@@ -858,21 +974,33 @@ export function createClient(options: ClientOptions) {
     },
 
     /**
-     * Admin only: changes the project's labels in one request. Give `group` (a slug, `null` clears it) and/or `name` (1 to 64 characters
-     * after trimming, `null` clears it); at least one. Both change together or not at all. A deleted or being-deleted project answers
-     * `project_not_found`.
+     * Admin only: sets (or, with `null`, clears) the group of 1 to 50 projects, in request order, each like `setProjectGroup`. Not atomic:
+     * an unknown or deleted project is that item's `project_not_found` and the others still change. There is deliberately no batch delete.
      */
-    async updateProject(projectId: string, change: { readonly group?: string | null; readonly name?: string | null }, opts?: RequestOptions): Promise<ProjectLabels> {
+    async batchSetGroup(projectIds: readonly string[], group: string | null, opts?: RequestOptions): Promise<BatchResult> {
+      const ids = batchIds(projectIds, "projectIds");
+      if (group !== null && !PROJECT_GROUP.test(group)) invalidArgument("group must be null or 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
+      return batchResult((await json("POST", "/v1/projects/batch", { action: "set_group", projectIds: ids, group }, opts)).json);
+    },
+
+    /**
+     * Admin only: changes the project's labels in one request. Give `group` (a slug, `null` clears it), `name` (1 to 64 characters
+     * after trimming, `null` clears it) and/or `slug` (the site's friendly host label, `null` clears it); at least one. They change
+     * together or not at all. A slug the server refuses answers `site_slug_invalid`, `site_slug_reserved` or `site_slug_taken`, and
+     * changes nothing. The answer carries the site's hosts after the change. A deleted or being-deleted project answers `project_not_found`.
+     */
+    async updateProject(projectId: string, change: { readonly group?: string | null; readonly name?: string | null; readonly slug?: string | null }, opts?: RequestOptions): Promise<ProjectLabels> {
       const segment = projectSegment(projectId);
-      const body: { group?: string | null; name?: string | null } = {};
+      const body: { group?: string | null; name?: string | null; slug?: string | null } = {};
       if (change.group !== undefined) {
         if (change.group !== null && !PROJECT_GROUP.test(change.group)) invalidArgument("group must be null or 1 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen");
         body.group = change.group;
       }
       if (change.name !== undefined) body.name = change.name === null ? null : projectNameArg(change.name);
-      if (Object.keys(body).length === 0) invalidArgument("give group and/or name");
+      if (change.slug !== undefined) body.slug = change.slug === null ? null : siteSlugArg(change.slug);
+      if (Object.keys(body).length === 0) invalidArgument("give group, name and/or slug");
       const o = rec((await json("PATCH", `/v1/projects/${segment}`, body, opts)).json, "project");
-      return { id: str(o, "id"), group: nullableStr(o, "group"), name: optionalNullableStr(o, "name") };
+      return { id: str(o, "id"), group: nullableStr(o, "group"), name: optionalNullableStr(o, "name"), siteUrl: optionalNullableStr(o, "siteUrl"), ...siteHostsOf(o) };
     },
 
     /**
@@ -903,6 +1031,7 @@ export function createClient(options: ClientOptions) {
             group: nullableStr(p, "group"),
             createdAt: str(p, "createdAt"),
             siteUrl: nullableStr(p, "siteUrl"),
+            ...siteHostsOf(p),
             live: live === null ? null : { digest: str(live, "digest"), seq: int(live, "seq"), at: str(live, "at") },
           };
         }),
@@ -1104,6 +1233,18 @@ export function createClient(options: ClientOptions) {
       return createdPreview(o);
     },
 
+    /**
+     * Applies `action` to 1 to 50 previews of the project, one after another and in request order, each through the same checks and the
+     * same code as the single call (`deletePreview`, `revokePreviewAccess`, `restartPreview`). Not atomic: read each result. A rate limit
+     * (a project may start 10 dynamic previews per 10 minutes) applies per item. The call waits as long as `publish` does.
+     */
+    async batchPreviews(projectId: string, action: PreviewBatchAction, previewIds: readonly string[], opts?: RequestOptions): Promise<BatchResult> {
+      const segment = projectSegment(projectId);
+      if (action !== "delete" && action !== "revoke_access" && action !== "restart") invalidArgument("action must be delete, revoke_access or restart");
+      const ids = batchIds(previewIds, "previewIds");
+      return batchResult((await json("POST", `/v1/projects/${segment}/previews/batch`, { action, previewIds: ids }, opts, rolloutTimeoutMs)).json);
+    },
+
     /** Destructive to the preview's access: invalidates every short access code of the preview. Idempotent. */
     async revokePreviewAccess(projectId: string, previewId: string, opts?: RequestOptions): Promise<void> {
       const segment = projectSegment(projectId);
@@ -1263,6 +1404,13 @@ export function createClient(options: ClientOptions) {
       return authConfig((await json("PUT", `/v1/projects/${segment}/auth/providers/${provider}`, body, opts)).json);
     },
 
+    /** Removes 1 to 50 sign-in providers, in request order, each like `removeAuthProvider`. Not atomic. A provider that is not configured is a success. */
+    async batchRemoveAuthProviders(projectId: string, providers: readonly string[], opts?: RequestOptions): Promise<BatchResult> {
+      const segment = projectSegment(projectId);
+      const ids = batchIds(providers, "providers");
+      return batchResult((await json("POST", `/v1/projects/${segment}/auth/providers/batch`, { action: "remove", providers: ids }, opts)).json);
+    },
+
     /** Destructive: sign-in with this provider stops working. Idempotent. */
     async removeAuthProvider(projectId: string, provider: AuthProviderId, opts?: RequestOptions): Promise<void> {
       const segment = projectSegment(projectId);
@@ -1338,6 +1486,14 @@ export function createClient(options: ClientOptions) {
       const segment = projectSegment(projectId);
       const host = hostnameSegment(hostname);
       return domainInfo((await json("POST", `/v1/projects/${segment}/domains/${host}/verify`, undefined, opts)).json);
+    },
+
+    /** Applies `action` (`verify` or `remove`) to 1 to 50 host names of the project, in request order, each like `verifyDomain` / `removeDomain`. Not atomic. */
+    async batchDomains(projectId: string, action: DomainBatchAction, hostnames: readonly string[], opts?: RequestOptions): Promise<BatchResult> {
+      const segment = projectSegment(projectId);
+      if (action !== "verify" && action !== "remove") invalidArgument("action must be verify or remove");
+      const names = batchIds(hostnames, "hostnames", true);
+      return batchResult((await json("POST", `/v1/projects/${segment}/domains/batch`, { action, hostnames: names }, opts, rolloutTimeoutMs)).json);
     },
 
     async listDomains(projectId: string, opts?: RequestOptions): Promise<DomainInfo[]> {

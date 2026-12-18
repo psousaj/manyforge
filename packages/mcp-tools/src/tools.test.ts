@@ -212,7 +212,7 @@ describe("surfaces", () => {
       "set_auth_provider", "set_project_group", "update_env", "update_project", "upload_artifact", "verify_domain",
     ]);
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
-    expect(Object.keys((create.inputSchema as { properties: object }).properties)).toEqual(["include_project_token", "group", "name"]);
+    expect(Object.keys((create.inputSchema as { properties: object }).properties)).toEqual(["include_project_token", "group", "name", "slug"]);
   });
 
   test("remote has no local-path tools and create_project cannot return a project token", async () => {
@@ -225,7 +225,7 @@ describe("surfaces", () => {
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
-    expect(Object.keys((create.inputSchema as { properties?: object }).properties ?? {})).toEqual(["group", "name"]);
+    expect(Object.keys((create.inputSchema as { properties?: object }).properties ?? {})).toEqual(["group", "name", "slug"]);
     expect(JSON.stringify(create)).not.toContain("include_project_token");
 
     // the strict schema rejects the dropped option rather than ignoring it
@@ -233,7 +233,7 @@ describe("surfaces", () => {
     expect(refused instanceof Error || (refused as Result).isError === true).toBe(true);
     const created = await use("create_project", {});
     expect(created.isError).toBeUndefined();
-    expect(Object.keys(created.structuredContent).sort()).toEqual(["createdAt", "group", "name", "projectId", "siteUrl"]);
+    expect(Object.keys(created.structuredContent).sort()).toEqual(["createdAt", "group", "name", "projectId", "siteShortId", "siteSlug", "siteUrl", "siteUrls"]);
     expect(JSON.stringify(created)).not.toContain("mfk_");
   });
 

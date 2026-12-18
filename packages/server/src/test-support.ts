@@ -27,6 +27,7 @@ import { FakeClock, FakeWorld } from "@manyforge/hosting/test-support";
 import { createSecretBox, type SecretBox } from "@manyforge/secrets";
 import {
   ArtifactRuntimeStore,
+  DeploymentStore,
   ENV_HKDF_INFO,
   PreviewStore,
   ProjectAppDatabaseStore,
@@ -448,6 +449,8 @@ type SetupTuning = TuningOptions & {
     readonly uploadTuning?: NonNullable<CreateServerOptions["uploadTuning"]>;
     /** Runs dynamic artifacts on the real supervisor over a fake sandbox runtime (turns `envBox` on too). */
     readonly hosting?: FakeHostingOptions;
+    /** Host labels no project may take as its site slug (`MANYFORGE_SITE_RESERVED_LABELS`). */
+    readonly siteReservedLabels?: readonly string[];
     /** Turns custom domains on, over a fake provider and a fake TXT lookup (see `env.domains`). */
     readonly domains?: { readonly provider?: FakeDomainProvider; readonly cnameTarget?: string; readonly zoneName?: string; readonly maxPerProject?: number; readonly maxTotal?: number };
 };
@@ -500,7 +503,7 @@ async function buildEnv<A extends AnyArtifactStore>(
   tuning: SetupTuning,
   makeStore: (storeRoot: string, limits: ArtifactLimits) => Promise<A>,
 ): Promise<EnvOf<A>> {
-  const { authAdmin: makeAuth, appDatabaseAdmin: makeAppDatabase, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, domains: domainsOptions, auth: authRoutes, ...serverTuning } = tuning;
+  const { authAdmin: makeAuth, appDatabaseAdmin: makeAppDatabase, mode = "static-artifact-only", layout = "nested", hosting: hostingOptions, domains: domainsOptions, auth: authRoutes, siteReservedLabels, ...serverTuning } = tuning;
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "manyforge-server-")));
   await chmod(workDir, 0o700);
   const storeRoot = join(workDir, "store");
@@ -536,8 +539,16 @@ async function buildEnv<A extends AnyArtifactStore>(
             previewBaseDomain: FLAT_BASE,
             siteBaseDomain: FLAT_BASE,
             previewSecret: SECRET,
+            ...(siteReservedLabels !== undefined ? { siteReservedLabels } : {}),
           }
-        : { mode, managementHost: MGMT, previewBaseDomain: PREVIEW_BASE, siteBaseDomain: SITE_BASE, previewSecret: SECRET },
+        : {
+            mode,
+            managementHost: MGMT,
+            previewBaseDomain: PREVIEW_BASE,
+            siteBaseDomain: SITE_BASE,
+            previewSecret: SECRET,
+            ...(siteReservedLabels !== undefined ? { siteReservedLabels } : {}),
+          },
     storage,
     artifacts,
     clock: () => clock.now,
@@ -631,7 +642,15 @@ export function uploadInit(upload: { body: Uint8Array; contentLength: number }, 
   };
 }
 
+/** The LEGACY site host, `prj-<uuid>.<site base>` (it keeps working next to the slug and the short id). */
 export const siteHost = (projectId: string) => `${projectSiteLabel(projectId)}.${SITE_BASE}`;
+
+/** The project's canonical site host as the server reports it: its slug, else its short id, under `base` (default the nested site base). */
+export function canonicalSiteHost(env: Pick<Env, "storage">, projectId: string, base: string = SITE_BASE): string {
+  const hosts = new DeploymentStore(env.storage.db).siteHosts(projectId);
+  if (hosts === undefined) throw new Error("unknown project");
+  return `${hosts.slug ?? hosts.shortId}.${base}`;
+}
 
 export async function createProject(env: Pick<Env, "server" | "adminToken">): Promise<{ id: string; token: string }> {
   const created = await api(env.server, "/v1/projects", env.adminToken, "POST");

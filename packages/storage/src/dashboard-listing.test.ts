@@ -32,7 +32,7 @@ const mem = () => {
 describe("migrations 0028 to 0030", () => {
   const ids = MIGRATIONS.map((m) => m.id);
   test("are appended in order with the expected names", () => {
-    expect(ids.slice(ids.indexOf("0027_project_group"))).toEqual(["0027_project_group", "0028_project_name", "0029_preview_id_listing", "0030_dashboard_sessions"]);
+    expect(ids.slice(ids.indexOf("0027_project_group"))).toEqual(["0027_project_group", "0028_project_name", "0029_preview_id_listing", "0030_dashboard_sessions", "0031_project_site_hosts", "0032_env_secret_flag"]);
   });
 
   test("a populated 0027 database upgrades keeping every row: names and sealed ids start NULL", () => {
@@ -119,7 +119,7 @@ describe("project names and the project listing", () => {
     const storage = mem();
     let n = 0;
     const store = new DeploymentStore(storage.db, { generateId: (prefix) => `${prefix}_${++n}` });
-    expect(store.createProject({ at: AT, name: " Vida " })).toEqual({ id: "prj_1", createdAt: AT, group: null, name: "Vida" });
+    expect(store.createProject({ at: AT, name: " Vida " })).toMatchObject({ id: "prj_1", createdAt: AT, group: null, name: "Vida" });
     expect(() => store.createProject({ at: AT, name: "" })).toThrow(RangeError);
     expect(storage.sqlite.query("SELECT count(*) AS n FROM projects").get()).toEqual({ n: 1 });
     expect(store.setProjectName("prj_1", "Novo")).toBe(true);

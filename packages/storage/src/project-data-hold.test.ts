@@ -122,6 +122,8 @@ describe("migration order", () => {
       "0028_project_name",
       "0029_preview_id_listing",
       "0030_dashboard_sessions",
+      "0031_project_site_hosts",
+      "0032_env_secret_flag",
     ]);
   });
 

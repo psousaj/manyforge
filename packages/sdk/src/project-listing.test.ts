@@ -54,9 +54,9 @@ describe("project names through the SDK", () => {
 
   test("updateProject changes name and group together, clears with null, and keeps setProjectGroup working", async () => {
     const project = await admin.createProject({ name: "Um" });
-    expect(await admin.updateProject(project.id, { name: "Dois", group: "g" })).toEqual({ id: project.id, group: "g", name: "Dois" });
+    expect(await admin.updateProject(project.id, { name: "Dois", group: "g" })).toMatchObject({ id: project.id, group: "g", name: "Dois", siteSlug: null });
     expect(JSON.parse(requests.at(-1)?.body ?? "{}")).toEqual({ name: "Dois", group: "g" });
-    expect(await admin.updateProject(project.id, { name: null })).toEqual({ id: project.id, group: "g", name: null });
+    expect(await admin.updateProject(project.id, { name: null })).toMatchObject({ id: project.id, group: "g", name: null });
     expect(await admin.setProjectGroup(project.id, null)).toEqual({ id: project.id, group: null });
     const agent = createClient({ baseUrl: BASE_URL, token: project.token, fetch: inProcessFetch(env) });
     expect(((await agent.updateProject(project.id, { name: "x" }).catch((e: unknown) => e)) as ManyForgeApiError).status).toBe(403);
@@ -77,7 +77,7 @@ describe("listProjects and listPreviews", () => {
     expect(requests.at(-1)?.path).toBe("/v1/projects?limit=2");
     const second = await admin.listProjects({ limit: 2, cursor: first.nextCursor as string });
     expect([second.projects.map((p) => p.name), second.nextCursor]).toEqual([["P0"], null]);
-    expect(first.projects[0]).toEqual({ id: created[2]!.id, name: "P2", group: null, createdAt: expect.any(String), siteUrl: expect.any(String), live: null });
+    expect(first.projects[0]).toMatchObject({ id: created[2]!.id, name: "P2", group: null, createdAt: expect.any(String), siteUrl: expect.any(String), siteSlug: null, live: null });
     const agent = createClient({ baseUrl: BASE_URL, token: created[0]!.token, fetch: inProcessFetch(env) });
     expect((await agent.listProjects()).projects.map((p) => p.id)).toEqual([created[0]!.id]);
     for (const bad of [0, 201, 1.5, -1]) expect(((await admin.listProjects({ limit: bad }).catch((e: unknown) => e)) as ManyForgeClientError).code).toBe("invalid_argument");
@@ -112,5 +112,130 @@ describe("listProjects and listPreviews", () => {
     const crossed = (await agent.listPreviews(other.id).catch((e: unknown) => e)) as ManyForgeApiError;
     expect([crossed.status, crossed.code]).toEqual([404, "project_not_found"]);
     expect(((await admin.listPreviews(project.id, { limit: 0 }).catch((e: unknown) => e)) as ManyForgeClientError).code).toBe("invalid_argument");
+  });
+});
+
+describe("site slugs through the SDK", () => {
+  test("createProject sends the slug (and nothing without one) and reads every site host back", async () => {
+    const plain = await admin.createProject();
+    expect(requests.at(-1)?.body).toBeUndefined();
+    expect([plain.siteSlug, plain.siteShortId]).toEqual([null, expect.stringMatching(/^s-[a-z0-9]{12}$/)]);
+    const slugged = await admin.createProject({ slug: "Meu-Judoca", name: "Judoca" });
+    expect(JSON.parse(requests.at(-1)?.body ?? "{}")).toEqual({ name: "Judoca", slug: "Meu-Judoca" });
+    expect(slugged.siteSlug).toBe("meu-judoca");
+    expect(slugged.siteUrl).toBe("https://meu-judoca.forge-sites.example/");
+    expect(slugged.siteUrls).toEqual([
+      "https://meu-judoca.forge-sites.example/",
+      `https://${slugged.siteShortId}.forge-sites.example/`,
+      `https://prj-${slugged.id.slice(4)}.forge-sites.example/`,
+    ]);
+    const tokenless = await admin.createProjectWithoutToken({ slug: "sem-token" });
+    expect([tokenless.siteSlug, tokenless.siteUrl]).toEqual(["sem-token", "https://sem-token.forge-sites.example/"]);
+    expect((await admin.createProject({ slug: null })).siteSlug).toBeNull();
+  });
+
+  test("updateProject sets, changes and clears the slug together with the labels, and answers the hosts", async () => {
+    const project = await admin.createProject({ name: "Um" });
+    const set = await admin.updateProject(project.id, { slug: "loja", name: "Dois" });
+    expect(JSON.parse(requests.at(-1)?.body ?? "{}")).toEqual({ slug: "loja", name: "Dois" });
+    expect(set).toMatchObject({ id: project.id, name: "Dois", siteSlug: "loja", siteShortId: project.siteShortId, siteUrl: "https://loja.forge-sites.example/" });
+    expect(set.siteUrls[0]).toBe("https://loja.forge-sites.example/");
+    const cleared = await admin.updateProject(project.id, { slug: null });
+    expect(JSON.parse(requests.at(-1)?.body ?? "{}")).toEqual({ slug: null });
+    expect([cleared.siteSlug, cleared.siteUrl]).toEqual([null, `https://${project.siteShortId}.forge-sites.example/`]);
+    const listed = (await admin.listProjects()).projects.find((p) => p.id === project.id);
+    expect(listed).toMatchObject({ siteSlug: null, siteShortId: project.siteShortId, siteUrl: cleared.siteUrl, siteUrls: cleared.siteUrls });
+  });
+
+  test("a malformed slug is refused locally, before any request; a refused one carries the server's code", async () => {
+    const before = requests.length;
+    for (const bad of ["", "-a", "a-", "a--b", "a_b", "a b", "x".repeat(41), "é"]) {
+      expect(((await admin.createProject({ slug: bad }).catch((e: unknown) => e)) as ManyForgeClientError).code, bad).toBe("invalid_argument");
+      expect(((await admin.updateProject(ID, { slug: bad }).catch((e: unknown) => e)) as ManyForgeClientError).code, bad).toBe("invalid_argument");
+    }
+    expect(requests.length).toBe(before);
+
+    const a = await admin.createProject({ slug: "loja" });
+    for (const [slug, code, status] of [["loja", "site_slug_taken", 409], ["www", "site_slug_reserved", 422], ["s-abcdefghijkl", "site_slug_reserved", 422]] as const) {
+      const error = (await admin.createProject({ slug }).catch((e: unknown) => e)) as ManyForgeApiError;
+      expect([slug, error instanceof ManyForgeApiError, error.status, error.code]).toEqual([slug, true, status, code]);
+    }
+    const other = await admin.createProject();
+    const taken = (await admin.updateProject(other.id, { slug: "LOJA" }).catch((e: unknown) => e)) as ManyForgeApiError;
+    expect([taken.status, taken.code]).toEqual([409, "site_slug_taken"]);
+    expect(a.siteSlug).toBe("loja");
+  });
+
+  test("a server that predates short site ids reads as null and []", async () => {
+    const old = createClient({
+      baseUrl: BASE_URL,
+      token: "mfk_x",
+      fetch: async () => json({ id: ID, token: "mfk_t", createdAt: "x", siteUrl: `https://prj-x.example/`, group: null }),
+    });
+    const created = await old.createProject();
+    expect([created.siteSlug, created.siteShortId, created.siteUrls]).toEqual([null, null, []]);
+  });
+});
+
+describe("batch calls through the SDK", () => {
+  test("batchSetGroup sends the action and ids, reads per-item results in order, and is admin only", async () => {
+    const [a, b] = [await admin.createProject(), await admin.createProject()];
+    const out = await admin.batchSetGroup([b.id, ID, a.id], "clinicare");
+    expect(JSON.parse(requests.at(-1)?.body ?? "{}")).toEqual({ action: "set_group", projectIds: [b.id, ID, a.id], group: "clinicare" });
+    expect(requests.at(-1)?.path).toBe("/v1/projects/batch");
+    expect(out.results).toEqual([
+      { id: b.id, ok: true },
+      { id: ID, ok: false, error: { code: "project_not_found", message: expect.any(String) } },
+      { id: a.id, ok: true },
+    ]);
+    expect((await admin.batchSetGroup([a.id], null)).results).toEqual([{ id: a.id, ok: true }]);
+    expect(JSON.parse(requests.at(-1)?.body ?? "{}").group).toBeNull();
+    const asProject = createClient({ baseUrl: BASE_URL, token: a.token as string, fetch: inProcessFetch(env) });
+    const refused = (await asProject.batchSetGroup([a.id], "g").catch((e: unknown) => e)) as ManyForgeApiError;
+    expect([refused.status, refused.code]).toEqual([403, "forbidden"]);
+  });
+
+  test("batchPreviews, batchDomains and batchRemoveAuthProviders hit their routes with their bodies", async () => {
+    const project = await admin.createProject();
+    const none = "0".repeat(32);
+    const previews = await admin.batchPreviews(project.id, "delete", [none, "loja-x"]);
+    expect(requests.at(-1)).toMatchObject({ method: "POST", path: `/v1/projects/${project.id}/previews/batch` });
+    expect(JSON.parse(requests.at(-1)?.body ?? "{}")).toEqual({ action: "delete", previewIds: [none, "loja-x"] });
+    expect(previews.results.map((r) => [r.id, r.ok, r.error?.code])).toEqual([[none, false, "preview_not_found"], ["loja-x", false, "preview_not_found"]]);
+    // domains and auth are not configured on this test server: the whole call answers the single routes' error
+    const domains = (await admin.batchDomains(project.id, "verify", ["a.example.com"]).catch((e: unknown) => e)) as ManyForgeApiError;
+    expect(requests.at(-1)?.path).toBe(`/v1/projects/${project.id}/domains/batch`);
+    expect([domains.status, domains.code]).toEqual([503, "domains_unavailable"]);
+    const providers = await admin.batchRemoveAuthProviders(project.id, ["google"]);
+    expect(requests.at(-1)?.path).toBe(`/v1/projects/${project.id}/auth/providers/batch`);
+    expect(JSON.parse(requests.at(-1)?.body ?? "{}")).toEqual({ action: "remove", providers: ["google"] });
+    expect(providers.results).toHaveLength(1);
+  });
+
+  test("a malformed batch is refused locally, before any request: none, more than 50, duplicates, bad actions, bad items", async () => {
+    const project = await admin.createProject();
+    const before = requests.length;
+    const refuse = async (run: () => Promise<unknown>) => ((await run().catch((e: unknown) => e)) as ManyForgeClientError).code;
+    const many = Array.from({ length: 51 }, (_, i) => `p${i}`);
+    expect(await refuse(() => admin.batchPreviews(project.id, "delete", []))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchPreviews(project.id, "delete", many))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchPreviews(project.id, "delete", ["a", "a"]))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchPreviews(project.id, "explode" as never, ["a"]))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchPreviews(project.id, "delete", [1 as never]))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchDomains(project.id, "verify", ["A.example.com", "a.EXAMPLE.com"]))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchDomains(project.id, "add" as never, ["a.example.com"]))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchSetGroup([], "g"))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchSetGroup([ID], "Bad Group"))).toBe("invalid_argument");
+    expect(await refuse(() => admin.batchRemoveAuthProviders(project.id, []))).toBe("invalid_argument");
+    expect(requests.length).toBe(before);
+    // 50 is the most
+    const fifty = Array.from({ length: 50 }, (_, i) => `p${i}`);
+    expect((await admin.batchRemoveAuthProviders(project.id, fifty)).results).toHaveLength(50);
+  });
+
+  test("an answer that is not the batch shape is invalid_response", async () => {
+    const odd = createClient({ baseUrl: BASE_URL, token: "mfk_x", fetch: async () => json({ results: [{ id: "x", ok: false }] }) });
+    const error = (await odd.batchSetGroup([ID], "g").catch((e: unknown) => e)) as ManyForgeClientError;
+    expect(error.code).toBe("invalid_response");
   });
 });

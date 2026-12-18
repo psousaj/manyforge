@@ -5,10 +5,11 @@
  * - Public by design: artifact serving reads and sets no cookies. (`/api/auth/*` is the exception:
  *   it is reserved for ManyForge Auth, see `auth-route.ts`.) Customer exposure still
  *   needs separate owner approval (ADR 0007); this handler is not a listener.
- * - The host label is the project id in its canonical `prj_<uuid>` form with `_` swapped for `-`
- *   (see `projectSiteLabel`). There is no separate slug system; a project with any other id
- *   shape is never served. The project id is therefore public, which is acceptable because it
- *   confers no access. Unknown hosts, unknown projects and projects with no release are the
+ * - The host label is one of: the project's site slug, its site short id (`s-<12 characters>`), or
+ *   the legacy label, the project id in its canonical `prj_<uuid>` form with `_` swapped for `-`
+ *   (see `projectSiteLabel`). The slug and the short id are resolved by `resolveSiteLabel`, for live projects only;
+ *   a project with any other id shape has no legacy host. The project id is public on the legacy host,
+ *   which is acceptable because it confers no access. Unknown hosts, unknown projects and projects with no release are the
  *   same empty 404.
  * - The production pointer is read from the release store on every request and never cached, so
  *   a publish or rollback is visible on the next request. Only verified descriptors are cached,
@@ -24,7 +25,7 @@
 import type { AnyArtifactStore } from "@manyforge/artifacts";
 import type { ReleaseStore } from "@manyforge/storage";
 import { classifyAuthPath, forwardAuth, type AuthRoutes, type PeerInfo } from "./auth-route";
-import { assertFlatLayout, assertSiteDomainSeparate, normalizeBaseDomain, parseSiteHost, type HostLayout } from "./host";
+import { assertFlatLayout, assertSiteDomainSeparate, normalizeBaseDomain, parseSiteHost, siteHostLabel, type HostLayout } from "./host";
 import { parseServePath, splitRequestTarget } from "./path";
 import type { DynamicHosting } from "./proxy";
 import { bare, createDescriptorCache, loadOr503, serveArtifactPath, type ServePolicy } from "./serve";
@@ -74,6 +75,12 @@ export type ProductionGatewayOptions = {
    * on its `prj-` host (same releases, same auth), with one difference: a tenant cookie that names a `Domain` is always dropped.
    */
   readonly resolveProject?: (authority: string) => string | undefined;
+  /**
+   * Maps a single host label under `siteBaseDomain` that is not the legacy `prj-<uuid>` shape (a site slug or a site short id) to the
+   * LIVE project it names, or `undefined`. Without it only the legacy label is served. The project is the same project, with the same
+   * releases and auth, as on its `prj-` host.
+   */
+  readonly resolveSiteLabel?: (label: string) => string | undefined;
 };
 
 export type ProductionGateway = {
@@ -104,9 +111,17 @@ export function createProductionGateway(options: ProductionGatewayOptions): Prod
 
   const trustedProxies = options.trustedProxies ?? new Set<string>();
 
+  /** The project of a `<label>.<siteBaseDomain>` host: the legacy `prj-<uuid>` label names its project, any other label is looked up. */
+  function siteProjectOf(authority: string): string | undefined {
+    const legacy = parseSiteHost(authority, siteBaseDomain);
+    if (legacy !== undefined || options.resolveSiteLabel === undefined) return legacy;
+    const label = siteHostLabel(authority, siteBaseDomain);
+    return label === undefined ? undefined : options.resolveSiteLabel(label);
+  }
+
   async function handle(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const target = splitRequestTarget(request.url);
-    const siteProject = target && parseSiteHost(target.authority, siteBaseDomain);
+    const siteProject = target && siteProjectOf(target.authority);
     const projectId = siteProject || (target && options.resolveProject?.(target.authority));
     const customHost = !siteProject;
     if (!target || !projectId) return bare(404);

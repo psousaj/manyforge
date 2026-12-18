@@ -8,6 +8,7 @@ import { setup, testEnvBox, type Env } from "@manyforge/server/test-support";
 import { createTools, registerTools } from "./index";
 
 const CANARY = "CANARY-mcp-env-value-3d7a-do-not-leak";
+const SECRET_BOTH = [{ name: "DATABASE_URL", secret: true }, { name: "SENTRY_DSN", secret: true }];
 type Result = { isError?: boolean; structuredContent?: any; content: { type: string; text: string }[] };
 
 let env: Env;
@@ -61,18 +62,21 @@ describe.each(["local", "remote"] as const)("env tools on the %s surface", (surf
     expect(text).toMatch(/never.*(chat|log)/is);
     expect(text).toMatch(/expected_revision/);
     expect(text).toMatch(/not.*(apply|roll)/i); // stored, not rolled out
-    expect(list?.description).toMatch(/values are write-only.*never returned/is);
+    expect(list?.description).toMatch(/secret.*write-only.*never returned/is);
+    expect(list?.description).toMatch(/non-secret.*returned/is);
+    expect(update?.description).toMatch(/non-secret/i);
+    expect(update?.description).toMatch(/never for a token/i);
   });
 
-  test("update_env then list_env: names, revisions and times only; the canary appears nowhere", async () => {
+  test("update_env then list_env: names, flags, revisions and times; a secret value (the canary) appears nowhere", async () => {
     const { use, projectId } = await connect(surface);
     const updated = await use("update_env", { project_id: projectId, scope: "both", set: { DATABASE_URL: CANARY, SENTRY_DSN: `${CANARY}-2` } });
     expect(updated.structuredContent).toEqual({
       projectId,
       updated: ["preview", "production"],
       scopes: [
-        { scope: "preview", revision: 1, updatedAt: expect.any(String), names: ["DATABASE_URL", "SENTRY_DSN"] },
-        { scope: "production", revision: 1, updatedAt: expect.any(String), names: ["DATABASE_URL", "SENTRY_DSN"] },
+        { scope: "preview", revision: 1, updatedAt: expect.any(String), names: ["DATABASE_URL", "SENTRY_DSN"], variables: SECRET_BOTH },
+        { scope: "production", revision: 1, updatedAt: expect.any(String), names: ["DATABASE_URL", "SENTRY_DSN"], variables: SECRET_BOTH },
       ],
     });
     const prod = await use("update_env", { project_id: projectId, scope: "production", set: { DATABASE_URL: `${CANARY}-3` }, unset: ["SENTRY_DSN"], expected_revision: 1 });
@@ -136,5 +140,45 @@ describe.each(["local", "remote"] as const)("env tools on the %s surface", (surf
     } finally {
       await plain.cleanup();
     }
+  });
+});
+
+describe.each(["local", "remote"] as const)("env secret flag on the %s surface", (surface) => {
+  test("update_env takes the object form and `secret`; list_env returns a non-secret value and never a secret one", async () => {
+    const { use, projectId } = await connect(surface);
+    const set = await use("update_env", {
+      project_id: projectId,
+      scope: "production",
+      set: { API_KEY: CANARY, PUBLIC_URL: { value: "https://example.com", secret: false } },
+    });
+    expect(set.isError).toBeUndefined();
+    const expected = [{ name: "API_KEY", secret: true }, { name: "PUBLIC_URL", secret: false, value: "https://example.com" }];
+    expect(set.structuredContent.scopes[1].variables).toEqual(expected);
+    const listed = await use("list_env", { project_id: projectId });
+    expect(listed.structuredContent.scopes[1].variables).toEqual(expected);
+    expect(listed.structuredContent.scopes[1].names).toEqual(["API_KEY", "PUBLIC_URL"]);
+    expect(JSON.stringify([set, listed])).not.toContain("CANARY");
+
+    const marked = await use("update_env", { project_id: projectId, scope: "production", secret: { PUBLIC_URL: true }, expected_revision: 1 });
+    expect(marked.structuredContent.scopes[1].variables).toEqual([{ name: "API_KEY", secret: true }, { name: "PUBLIC_URL", secret: true }]);
+    expect(JSON.stringify(marked)).not.toContain("example.com");
+  });
+
+  test("a refused flag change is a typed tool error without the name; a false secret never reaches the server", async () => {
+    const { use, projectId, agent } = await connect(surface);
+    await use("update_env", { project_id: projectId, scope: "production", set: { A: "1" } });
+    const unknown = await use("update_env", { project_id: projectId, scope: "production", secret: { SOME_UNKNOWN_NAME: true } });
+    expect(errorOf(unknown)).toMatchObject({ kind: "api", status: 400, code: "invalid_request" });
+    expect(JSON.stringify(unknown)).not.toContain("SOME_UNKNOWN_NAME");
+    const before = (await use("list_env", { project_id: projectId })).structuredContent.scopes[1].revision;
+    for (const args of [
+      { secret: { A: false } },
+      { set: { A: { value: "x" } } },
+      { set: { A: { value: "x", secret: true, extra: 1 } } },
+    ]) {
+      const reply = (await agent.callTool({ name: "update_env", arguments: { project_id: projectId, scope: "production", ...args } }).catch((e: Error) => e)) as Error | Result;
+      expect(reply instanceof Error || (reply as Result).isError === true, JSON.stringify(args)).toBe(true);
+    }
+    expect((await use("list_env", { project_id: projectId })).structuredContent.scopes[1].revision).toBe(before);
   });
 });

@@ -32,13 +32,13 @@ describe("getEnv and updateEnv", () => {
   test("list both scopes, update one and both, and read the new view back", async () => {
     expect(await admin.getEnv(projectId)).toEqual({
       scopes: [
-        { scope: "preview", revision: 0, updatedAt: null, names: [] },
-        { scope: "production", revision: 0, updatedAt: null, names: [] },
+        { scope: "preview", revision: 0, updatedAt: null, names: [], variables: [] },
+        { scope: "production", revision: 0, updatedAt: null, names: [], variables: [] },
       ],
     });
     const one = await admin.updateEnv(projectId, { scope: "production", set: { DATABASE_URL: CANARY } });
     expect(one.updated).toEqual(["production"]);
-    expect(one.scopes[1]).toEqual({ scope: "production", revision: 1, updatedAt: expect.any(String), names: ["DATABASE_URL"] });
+    expect(one.scopes[1]).toEqual({ scope: "production", revision: 1, updatedAt: expect.any(String), names: ["DATABASE_URL"], variables: [{ name: "DATABASE_URL", secret: true }] });
     const both = await admin.updateEnv(projectId, { scope: "both", set: { API_KEY: "test-credential" }, unset: ["DATABASE_URL"], expectedRevision: { production: 1 } });
     expect(both.updated).toEqual(["preview", "production"]);
     expect((await admin.getEnv(projectId)).scopes.map((s) => [s.scope, s.revision, s.names])).toEqual([
@@ -96,5 +96,55 @@ describe("getEnv and updateEnv", () => {
     });
     const error = await failure(() => lying.getEnv(projectId));
     expect(error instanceof ManyForgeClientError && error.code).toBe("invalid_response");
+  });
+});
+
+describe("the secret flag through the SDK", () => {
+  test("variables come back with their flag and the value of a non-secret one only; the object form and `secret` are sent", async () => {
+    const updated = await admin.updateEnv(projectId, {
+      scope: "production",
+      set: { API_KEY: CANARY, PUBLIC_URL: { value: "https://example.com", secret: false }, SHOWN_TOO: { value: "x", secret: false } },
+    });
+    expect(updated.scopes[1]?.variables).toEqual([
+      { name: "API_KEY", secret: true },
+      { name: "PUBLIC_URL", secret: false, value: "https://example.com" },
+      { name: "SHOWN_TOO", secret: false, value: "x" },
+    ]);
+    const marked = await admin.updateEnv(projectId, { scope: "production", secret: { SHOWN_TOO: true }, expectedRevision: 1 });
+    expect(marked.scopes[1]?.variables?.map((v) => [v.name, v.secret, v.value])).toEqual([
+      ["API_KEY", true, undefined],
+      ["PUBLIC_URL", false, "https://example.com"],
+      ["SHOWN_TOO", true, undefined],
+    ]);
+    expect(JSON.stringify(await admin.getEnv(projectId))).not.toContain("CANARY");
+  });
+
+  test("a refused flag change is a typed api error; a malformed one is refused before any request", async () => {
+    await admin.updateEnv(projectId, { scope: "production", set: { A: "1" } });
+    const unknown = await admin.updateEnv(projectId, { scope: "production", secret: { NOT_THERE: true } }).catch((e: unknown) => e as Error);
+    expect(unknown).toBeInstanceOf(ManyForgeApiError);
+    expect(unknown).toMatchObject({ status: 400, code: "invalid_request" });
+    expect(everythingAbout(unknown as Error)).not.toContain("NOT_THERE");
+    for (const update of [
+      { scope: "production", secret: { A: false } },
+      { scope: "production", set: { A: { value: "x" } } },
+      { scope: "production", set: { A: { value: "x", secret: true, more: 1 } } },
+      { scope: "production", secret: {} },
+      { scope: "production", set: {}, secret: {} },
+    ] as const) {
+      const error = await admin.updateEnv(projectId, update as never).catch((e: unknown) => e as Error);
+      expect([JSON.stringify(update), (error as { code?: string }).code]).toEqual([JSON.stringify(update), "invalid_argument"]);
+    }
+  });
+
+  test("a server that predates the flag sends no variables: the field is simply absent", async () => {
+    const old = createClient({
+      baseUrl: BASE_URL,
+      token: "mfk_x",
+      fetch: (async () => new Response(JSON.stringify({ scopes: [{ scope: "production", revision: 1, updatedAt: null, names: ["A"] }] }), { status: 200, headers: { "content-type": "application/json" } })) as never,
+    });
+    const listing = await old.getEnv("prj_x");
+    expect(listing.scopes[0]).toEqual({ scope: "production", revision: 1, updatedAt: null, names: ["A"] });
+    expect("variables" in (listing.scopes[0] as object)).toBe(false);
   });
 });

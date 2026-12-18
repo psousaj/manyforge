@@ -97,7 +97,7 @@ describe("remote MCP end to end, with the SDK client", () => {
     const created = await call(client, "create_project");
     expect(created.isError).toBeUndefined();
     const projectId = created.structuredContent.projectId as string;
-    expect(Object.keys(created.structuredContent).sort()).toEqual(["createdAt", "group", "name", "projectId", "siteUrl"]); // never a project token
+    expect(Object.keys(created.structuredContent).sort()).toEqual(["createdAt", "group", "name", "projectId", "siteShortId", "siteSlug", "siteUrl", "siteUrls"]); // never a project token
     const releases = await call(client, "get_releases", { project_id: projectId });
     expect(releases.structuredContent).toMatchObject({ projectId, current: null, history: [] });
 
@@ -186,8 +186,8 @@ describe("remote MCP end to end, with the SDK client", () => {
     const other = await call(client, "create_project");
     expect(other.structuredContent.name).toBeNull();
     // update_project: name, group, both, clear; needs at least one
-    expect((await call(client, "update_project", { project_id: projectId, name: "Vida 2" })).structuredContent).toEqual({ projectId, name: "Vida 2", group: "clinicare" });
-    expect((await call(client, "update_project", { project_id: projectId, name: null, group: null })).structuredContent).toEqual({ projectId, name: null, group: null });
+    expect((await call(client, "update_project", { project_id: projectId, name: "Vida 2" })).structuredContent).toMatchObject({ projectId, name: "Vida 2", group: "clinicare" });
+    expect((await call(client, "update_project", { project_id: projectId, name: null, group: null })).structuredContent).toMatchObject({ projectId, name: null, group: null });
     const refused = await call(client, "update_project", { project_id: projectId }).catch((e: Error) => e);
     expect(refused instanceof Error || (refused as { isError?: boolean }).isError === true).toBe(true);
     const badName = await call(client, "update_project", { project_id: projectId, name: "a\u0000b" });
@@ -621,7 +621,7 @@ describe("I1: create_project through MCP mints no project token", () => {
       const without = await app.handle(new Request(`https://${MGMT}/v1/projects`, { method: "POST", headers: { authorization: `Bearer ${credential.secret}`, "x-manyforge-internal": "no-project-token" } }));
       expect(without.status).toBe(201);
       const body = (await without.json()) as Record<string, unknown>;
-      expect(Object.keys(body).sort()).toEqual(["createdAt", "group", "id", "name", "siteUrl"]);
+      expect(Object.keys(body).sort()).toEqual(["createdAt", "group", "id", "name", "siteShortId", "siteSlug", "siteUrl", "siteUrls"]);
       expect(tokenRows()).toBe(before);
       const plain = await app.handle(new Request(`https://${MGMT}/v1/projects`, { method: "POST", headers: { authorization: `Bearer ${credential.secret}` } }));
       expect(((await plain.json()) as { token?: string }).token).toMatch(/^mfk_/);
@@ -635,7 +635,7 @@ describe("I1: create_project through MCP mints no project token", () => {
     const sdk = createClient({ baseUrl: ISSUER, token: env.adminToken, fetch: inProcess as never });
     const normal = await sdk.createProject();
     expect(normal.token).toMatch(/^mfk_/);
-    expect(Object.keys(normal).sort()).toEqual(["createdAt", "group", "id", "name", "siteUrl", "token"]);
+    expect(Object.keys(normal).sort()).toEqual(["createdAt", "group", "id", "name", "siteShortId", "siteSlug", "siteUrl", "siteUrls", "token"]);
   });
 });
 

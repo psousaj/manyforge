@@ -735,7 +735,9 @@ describe("migration 0001", () => {
     const store = new DeploymentStore(drizzle(sqlite, { schema }), {
       generateId: (prefix) => `${prefix}_seed${++n}`,
     });
-    const project = store.createProject({ at });
+    // A project row as migration 0000 knows it (createProject writes the later columns too, which this schema does not have).
+    const project = { id: "prj_seed0" };
+    sqlite.query("INSERT INTO projects (id, created_at) VALUES (?, ?)").run(project.id, at);
     const queued = queuedDeployment(store, project.id, "queued-one");
     const early = queuedDeployment(store, project.id, "validating-one", 1);
     return { sqlite, store, queued, early };

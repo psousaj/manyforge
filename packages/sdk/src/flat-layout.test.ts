@@ -22,7 +22,8 @@ describe("SDK against a flat-layout server", () => {
     const fetcher = inProcessFetch(env);
     const admin = createClient({ baseUrl, token: env.adminToken, fetch: fetcher });
     const created = await admin.createProject();
-    expect(created.siteUrl).toBe(`https://prj-${created.id.slice(4)}.${FLAT_BASE}/`);
+    expect(created.siteUrl).toBe(`https://${created.siteShortId}.${FLAT_BASE}/`);
+    expect(created.siteUrls).toContain(`https://prj-${created.id.slice(4)}.${FLAT_BASE}/`);
 
     const agent = createClient({ baseUrl, token: created.token, fetch: fetcher });
     tree = await makeTree({ "index.html": "<h1>sdk flat</h1>" });

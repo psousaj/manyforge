@@ -79,6 +79,8 @@ services:
       MANYFORGE_MODE: "${MANYFORGE_MODE:-static-artifact-only}"
       MANYFORGE_HOST_LAYOUT: "${MANYFORGE_HOST_LAYOUT}"
       MANYFORGE_BASE_DOMAIN: "${MANYFORGE_BASE_DOMAIN}"
+      # Host labels no project may take as its site slug (your other subdomains under the base, e.g. "memory,www"); empty = none.
+      MANYFORGE_SITE_RESERVED_LABELS: "${MANYFORGE_SITE_RESERVED_LABELS:-}"
       MANYFORGE_MANAGEMENT_HOST: "${MANYFORGE_MANAGEMENT_HOST}"
       MANYFORGE_PREVIEW_SECRET: "${MANYFORGE_PREVIEW_SECRET}"
       # Remote MCP login and dashboard (empty = unset = off). Set ONE: the plain password (hashed at startup, only the hash

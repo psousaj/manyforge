@@ -47,7 +47,18 @@ export class EnvError extends Error {
   }
 }
 
-/** What a client may see of a scope: never a value, a length or a fingerprint. */
+/**
+ * One variable as a client may see it: a secret one is its name and flag only; a non-secret one also carries its decrypted value.
+ * A secret value never leaves the store through `view` (no value, no length, no fingerprint).
+ */
+export type EnvVariableView = {
+  readonly name: string;
+  readonly secret: boolean;
+  /** Present exactly when `secret` is false. */
+  readonly value?: string;
+};
+
+/** What a client may see of a scope: names and flags, and the value of a non-secret variable only. */
 export type EnvScopeView = {
   /** 0 when nothing was ever set. */
   readonly revision: number;
@@ -55,14 +66,24 @@ export type EnvScopeView = {
   readonly updatedAt: number | null;
   /** Sorted. */
   readonly names: readonly string[];
+  /** The same variables, in the same order, with their flag (and the value of a non-secret one). */
+  readonly variables: readonly EnvVariableView[];
 };
 export type EnvView = Readonly<Record<EnvScope, EnvScopeView>>;
+
+/**
+ * A value to set: a bare string keeps the flag of an existing variable (a new variable is secret); the object form states it. Making
+ * a variable non-secret is only possible here, with its new value: the store never reveals an old secret value.
+ */
+export type EnvSetEntry = string | { readonly value: string; readonly secret: boolean };
 
 export type EnvChange = {
   /** The scopes to change; each gets exactly one new revision. */
   readonly scopes: readonly EnvScope[];
-  readonly set: Readonly<Record<string, string>>;
+  readonly set: Readonly<Record<string, EnvSetEntry>>;
   readonly unset: readonly string[];
+  /** Existing variables to mark secret without touching their values. A name that does not exist in every scope is `invalid_change`. */
+  readonly markSecret?: readonly string[];
   /** Compare-and-set per scope: the revision the caller last saw (0 = never set). */
   readonly expectedRevision?: Partial<Readonly<Record<EnvScope, number>>>;
 };
@@ -79,13 +100,17 @@ export function envAad(args: {
   readonly name: string;
   readonly revision: number;
   readonly keyVersion: number;
+  /** Default true. A non-secret value is bound to `.plain`, so a flag flipped in the database makes it unreadable, never revealed. */
+  readonly secret?: boolean;
 }): string {
   return contextAad({
     projectId: args.projectId,
-    column: `env.${args.scope}.${args.name}.r${args.revision}`,
+    column: `env.${args.scope}.${args.name}.r${args.revision}${args.secret === false ? ".plain" : ""}`,
     keyVersion: args.keyVersion,
   });
 }
+
+type OpenValue = { value: string; secret: boolean };
 
 type Tx = Parameters<Parameters<StorageDb["transaction"]>[0]>[0];
 
@@ -96,7 +121,8 @@ type Tx = Parameters<Parameters<StorageDb["transaction"]>[0]>[0];
  * is only ever readable in the context it was written for, and nothing in the database holds a plaintext.
  *
  * Reading plaintext (`values`) exists for the hosting runtime that injects them into a workload; HTTP
- * handlers only ever use `view` and `update` and never return a value.
+ * handlers use `view` and `update`, which return the value of a non-secret variable only (its `secret` flag is false) and never of a
+ * secret one. The flag is stored per revision with the value, so a revision is a complete snapshot of both.
  */
 export class ProjectEnvStore {
   readonly #db: StorageDb;
@@ -124,7 +150,7 @@ export class ProjectEnvStore {
     return projectId;
   }
 
-  /** Names, revision and time of both scopes. */
+  /** Names, flags, revision and time of both scopes; plus the values of the non-secret variables. */
   view(projectId: string): EnvView {
     this.#projectId(projectId);
     return this.#db.transaction((tx) => ({
@@ -143,9 +169,9 @@ export class ProjectEnvStore {
       .get();
   }
 
-  #names(tx: Tx, projectId: string, scope: EnvScope, revision: number): string[] {
-    return tx
-      .select({ name: projectEnvValues.name })
+  #variables(tx: Tx, projectId: string, scope: EnvScope, revision: number): EnvVariableView[] {
+    const rows = tx
+      .select()
       .from(projectEnvValues)
       .where(
         and(
@@ -155,22 +181,41 @@ export class ProjectEnvStore {
         ),
       )
       .orderBy(asc(projectEnvValues.name))
-      .all()
-      .map((row) => row.name);
+      .all();
+    return rows.map((row) => {
+      if (row.secret) return Object.freeze({ name: row.name, secret: true });
+      return Object.freeze({ name: row.name, secret: false, value: this.#openRow(row, projectId, scope, revision) });
+    });
   }
 
   #scopeView(tx: Tx, projectId: string, scope: EnvScope): EnvScopeView {
     const latest = this.#latest(tx, projectId, scope);
-    if (latest === undefined) return Object.freeze({ revision: 0, updatedAt: null, names: Object.freeze([]) });
+    if (latest === undefined) return Object.freeze({ revision: 0, updatedAt: null, names: Object.freeze([]), variables: Object.freeze([]) });
+    const variables = this.#variables(tx, projectId, scope, latest.revision);
     return Object.freeze({
       revision: latest.revision,
       updatedAt: latest.createdAt,
-      names: Object.freeze(this.#names(tx, projectId, scope, latest.revision)),
+      names: Object.freeze(variables.map((v) => v.name)),
+      variables: Object.freeze(variables),
     });
   }
 
-  /** Opens every value of `revision`; `unreadable` if any fails. Plaintext stays inside the caller's frame. */
-  #open(tx: Tx, projectId: string, scope: EnvScope, revision: number): Record<string, string> {
+  /** Opens one stored value under the context it was written for, flag included; `unreadable` if it does not open. */
+  #openRow(row: typeof projectEnvValues.$inferSelect, projectId: string, scope: EnvScope, revision: number): string {
+    try {
+      return this.#box.open(
+        row.valueEnc,
+        envAad({ projectId, scope, name: row.name, revision, keyVersion: row.keyVersion, secret: row.secret }),
+        row.keyVersion,
+      );
+    } catch {
+      // Wrong or lost key, a moved ciphertext, a flipped flag or tampering: indistinguishable and never detailed.
+      throw new EnvError("unreadable", "stored environment values cannot be read with the configured key", { scope, revision });
+    }
+  }
+
+  /** Opens every value of `revision` with its flag; `unreadable` if any fails. Plaintext stays inside the caller's frame. */
+  #open(tx: Tx, projectId: string, scope: EnvScope, revision: number): Record<string, OpenValue> {
     const stored = tx
       .select()
       .from(projectEnvValues)
@@ -183,19 +228,8 @@ export class ProjectEnvStore {
       )
       .orderBy(asc(projectEnvValues.name))
       .all();
-    const out: Record<string, string> = Object.create(null) as Record<string, string>;
-    for (const row of stored) {
-      try {
-        out[row.name] = this.#box.open(
-          row.valueEnc,
-          envAad({ projectId, scope, name: row.name, revision, keyVersion: row.keyVersion }),
-          row.keyVersion,
-        );
-      } catch {
-        // Wrong or lost key, a moved ciphertext or tampering: indistinguishable and never detailed.
-        throw new EnvError("unreadable", "stored environment values cannot be read with the configured key", { scope, revision });
-      }
-    }
+    const out: Record<string, OpenValue> = Object.create(null) as Record<string, OpenValue>;
+    for (const row of stored) out[row.name] = { value: this.#openRow(row, projectId, scope, revision), secret: row.secret };
     return out;
   }
 
@@ -221,7 +255,7 @@ export class ProjectEnvStore {
         )
         .get();
       if (exists === undefined) throw new EnvError("revision_not_found", "no such revision", { scope, revision: wanted });
-      return { ...this.#open(tx, projectId, scope, wanted) };
+      return Object.fromEntries(Object.entries(this.#open(tx, projectId, scope, wanted)).map(([name, v]) => [name, v.value]));
     });
   }
 
@@ -236,10 +270,11 @@ export class ProjectEnvStore {
     if (scopes.length === 0 || scopes.some((scope) => !(ENV_SCOPES as readonly string[]).includes(scope))) {
       throw new EnvError("invalid_change", "at least one valid scope is required");
     }
-    if (setNames.length === 0 && change.unset.length === 0) {
-      throw new EnvError("invalid_change", "set or unset must name at least one variable");
+    const markSecret = [...new Set(change.markSecret ?? [])];
+    if (setNames.length === 0 && change.unset.length === 0 && markSecret.length === 0) {
+      throw new EnvError("invalid_change", "set, unset or secret must name at least one variable");
     }
-    for (const name of [...setNames, ...change.unset]) {
+    for (const name of [...setNames, ...change.unset, ...markSecret]) {
       const problem = envNameProblem(name);
       if (problem !== undefined) throw new EnvError("invalid_name", "a variable name is not valid or is reserved", { reason: problem });
     }
@@ -247,12 +282,22 @@ export class ProjectEnvStore {
     if (setNames.some((name) => unset.has(name))) {
       throw new EnvError("invalid_change", "a variable cannot be both set and unset in one change");
     }
+    if (markSecret.some((name) => unset.has(name) || setNames.includes(name))) {
+      throw new EnvError("invalid_change", "a variable cannot be marked secret and also be set or unset in one change");
+    }
     const encoder = new TextEncoder();
+    const entries = new Map<string, { value: string; secret: boolean | undefined }>();
     for (const name of setNames) {
-      const value = change.set[name];
+      const entry = change.set[name];
+      const value = typeof entry === "string" ? entry : entry?.value;
+      const secret = typeof entry === "string" ? undefined : entry?.secret;
+      if (typeof entry === "object" && entry !== null && typeof secret !== "boolean") {
+        throw new EnvError("invalid_value", "a value must be text of at most 32 KiB without NUL", { reason: "invalid-value" });
+      }
       if (typeof value !== "string" || value.includes("\u0000") || !value.isWellFormed() || encoder.encode(value).byteLength > MAX_ENV_VALUE_BYTES) {
         throw new EnvError("invalid_value", "a value must be text of at most 32 KiB without NUL", { reason: "invalid-value" });
       }
+      entries.set(name, { value, secret });
     }
     const now = this.#now();
 
@@ -270,9 +315,14 @@ export class ProjectEnvStore {
         }
         for (const scope of scopes) {
           const current = this.#latest(tx, projectId, scope)?.revision ?? 0;
-          const next: Record<string, string> = current === 0 ? {} : this.#open(tx, projectId, scope, current);
+          const next: Record<string, OpenValue> = current === 0 ? {} : this.#open(tx, projectId, scope, current);
           for (const name of unset) delete next[name];
-          for (const name of setNames) next[name] = change.set[name] as string;
+          for (const [name, entry] of entries) next[name] = { value: entry.value, secret: entry.secret ?? next[name]?.secret ?? true };
+          for (const name of markSecret) {
+            const existing = next[name];
+            if (existing === undefined) throw new EnvError("invalid_change", "a variable to mark secret is not set in every scope of the change", { scope });
+            existing.secret = true;
+          }
           const names = Object.keys(next).sort();
           if (names.length > MAX_ENV_VARIABLES) {
             throw new EnvError("too_many_variables", `a scope holds at most ${MAX_ENV_VARIABLES} variables`, { scope });
@@ -287,8 +337,12 @@ export class ProjectEnvStore {
                 scope,
                 revision,
                 name,
-                valueEnc: this.#box.seal(next[name] as string, envAad({ projectId, scope, name, revision, keyVersion })),
+                valueEnc: this.#box.seal(
+                  (next[name] as OpenValue).value,
+                  envAad({ projectId, scope, name, revision, keyVersion, secret: (next[name] as OpenValue).secret }),
+                ),
                 keyVersion,
+                secret: (next[name] as OpenValue).secret,
               })
               .run();
           }

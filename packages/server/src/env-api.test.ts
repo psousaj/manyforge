@@ -25,7 +25,7 @@ async function start(tuning: Parameters<typeof setup>[0] = {}) {
 const patch = (e: Env, id: string, token: string | undefined, body: unknown) => api(e.server, `/v1/projects/${id}/env`, token, "PATCH", body);
 const get = (e: Env, id: string, token: string | undefined) => api(e.server, `/v1/projects/${id}/env`, token);
 
-const EMPTY = { revision: 0, updatedAt: null, names: [] };
+const EMPTY = { revision: 0, updatedAt: null, names: [], variables: [] };
 
 describe("GET /v1/projects/:id/env", () => {
   test("a fresh project lists both scopes at revision 0", async () => {
@@ -51,8 +51,9 @@ describe("GET /v1/projects/:id/env", () => {
       revision: 1,
       updatedAt: new Date(1_800_000_123_456).toISOString(),
       names: ["DATABASE_URL", "SENTRY_DSN"],
+      variables: [{ name: "DATABASE_URL", secret: true }, { name: "SENTRY_DSN", secret: true }], // new variables are secret by default
     });
-    expect(Object.keys(reply.json.scopes[1]).sort()).toEqual(["names", "revision", "scope", "updatedAt"]);
+    expect(Object.keys(reply.json.scopes[1]).sort()).toEqual(["names", "revision", "scope", "updatedAt", "variables"]);
     expect(reply.text).not.toContain("CANARY");
     expect(reply.text).not.toContain("dsn-value");
     expect(reply.json.scopes[0]).toEqual({ scope: "preview", ...EMPTY });
@@ -70,8 +71,8 @@ describe("PATCH /v1/projects/:id/env", () => {
     const both = await patch(e, id, token, { scope: "both", set: { B_KEY: "x" }, unset: ["A_KEY"] });
     expect(both.json.updated).toEqual(["preview", "production"]);
     expect(both.json.scopes).toEqual([
-      { scope: "preview", revision: 1, updatedAt: expect.any(String), names: ["B_KEY"] },
-      { scope: "production", revision: 2, updatedAt: expect.any(String), names: ["B_KEY"] },
+      { scope: "preview", revision: 1, updatedAt: expect.any(String), names: ["B_KEY"], variables: [{ name: "B_KEY", secret: true }] },
+      { scope: "production", revision: 2, updatedAt: expect.any(String), names: ["B_KEY"], variables: [{ name: "B_KEY", secret: true }] },
     ]);
   });
 
@@ -276,5 +277,143 @@ describe("a canary value never leaves the store", () => {
     expect(JSON.stringify(e.internalErrors)).not.toContain("CANARY");
     const file = Buffer.from(e.storage.sqlite.serialize()).toString("latin1");
     expect(file).not.toContain("CANARY");
+  });
+});
+
+describe("the secret flag", () => {
+  const variables = async (e: Env, id: string, token: string | undefined, scope: "preview" | "production" = "production") =>
+    ((await get(e, id, token)).json.scopes as { scope: string; variables: unknown[] }[]).find((s) => s.scope === scope)?.variables;
+
+  test("a new variable is secret; the object form makes its value visible; a secret value never is", async () => {
+    const { env: e, id, token } = await start();
+    const reply = await patch(e, id, token, {
+      scope: "production",
+      set: { API_TOKEN: CANARY, PUBLIC_URL: { value: "https://example.com", secret: false }, FLAG_X: { value: "on", secret: true } },
+    });
+    expect(reply.status).toBe(200);
+    const expected = [
+      { name: "API_TOKEN", secret: true },
+      { name: "FLAG_X", secret: true },
+      { name: "PUBLIC_URL", secret: false, value: "https://example.com" },
+    ];
+    expect(reply.json.scopes[1].variables).toEqual(expected);
+    expect(reply.json.scopes[1].names).toEqual(["API_TOKEN", "FLAG_X", "PUBLIC_URL"]); // names unchanged
+    expect(reply.text).not.toContain("CANARY");
+    expect(await variables(e, id, token)).toEqual(expected);
+    expect(await variables(e, id, token, "preview")).toEqual([]);
+    expect((await get(e, id, token)).text).not.toContain("CANARY");
+    expect((await get(e, id, token)).text).not.toContain('"value":"on"'); // a secret one
+  });
+
+  test("the values returned are exactly those the runtime injects", async () => {
+    const box = testEnvBox();
+    const { env: e, id, token } = await start({ envBox: box });
+    await patch(e, id, token, { scope: "both", set: { URL_A: { value: "https://a.example", secret: false }, KEY: "k" } });
+    const inspector = new ProjectEnvStore(e.storage.db, box);
+    expect(inspector.values(id, "production")).toEqual({ KEY: "k", URL_A: "https://a.example" });
+    const shown = (await variables(e, id, token)) as { name: string; value?: string }[];
+    expect(shown.find((v) => v.name === "URL_A")?.value).toBe(inspector.values(id, "production").URL_A as string);
+  });
+
+  test("a bare string keeps the flag of an existing variable", async () => {
+    const { env: e, id, token } = await start();
+    await patch(e, id, token, { scope: "production", set: { A: { value: "v1", secret: false }, B: "s" } });
+    const reply = await patch(e, id, token, { scope: "production", set: { A: "v2", B: "s2" } });
+    expect(reply.json.scopes[1].variables).toEqual([{ name: "A", secret: false, value: "v2" }, { name: "B", secret: true }]);
+  });
+
+  test("`secret` marks an existing variable secret without a value; every flag change is a new revision", async () => {
+    const { env: e, id, token } = await start();
+    await patch(e, id, token, { scope: "production", set: { A: { value: "va", secret: false }, B: { value: "vb", secret: false } } });
+    const marked = await patch(e, id, token, { scope: "production", secret: { A: true } });
+    expect(marked.status).toBe(200);
+    expect(marked.json.updated).toEqual(["production"]);
+    expect(marked.json.scopes[1].revision).toBe(2);
+    expect(marked.json.scopes[1].variables).toEqual([{ name: "A", secret: true }, { name: "B", secret: false, value: "vb" }]);
+    expect(marked.text).not.toContain('"va"');
+    // together with a set of another name, and with a compare-and-set
+    const both = await patch(e, id, token, { scope: "production", set: { C: "c" }, secret: { B: true }, expectedRevision: 2 });
+    expect(both.json.scopes[1].variables).toEqual([{ name: "A", secret: true }, { name: "B", secret: true }, { name: "C", secret: true }]);
+    const stale = await patch(e, id, token, { scope: "production", secret: { A: true }, expectedRevision: 2 });
+    expect([stale.status, stale.json.error.code, stale.json.error.details]).toEqual([409, "env_revision_conflict", { scope: "production", current: 3 }]);
+  });
+
+  test("`secret` of an unknown name is 400 invalid_request, changes nothing, and echoes no name", async () => {
+    const { env: e, id, token } = await start();
+    await patch(e, id, token, { scope: "production", set: { A: "1" } });
+    const reply = await patch(e, id, token, { scope: "production", secret: { SOME_UNKNOWN_NAME: true } });
+    expect([reply.status, reply.json.error.code]).toEqual([400, "invalid_request"]);
+    expect(reply.text).not.toContain("SOME_UNKNOWN_NAME");
+    // for scope both the name must exist in each scope
+    const both = await patch(e, id, token, { scope: "both", secret: { A: true } });
+    expect([both.status, both.json.error.code]).toEqual([400, "invalid_request"]);
+    expect((await get(e, id, token)).json.scopes.map((s: { revision: number }) => s.revision)).toEqual([0, 1]);
+  });
+
+  test("`secret: {NAME: false}` is 400: a secret value is never revealed; making one visible needs the value", async () => {
+    const { env: e, id, token } = await start();
+    await patch(e, id, token, { scope: "production", set: { TOKEN: CANARY } });
+    for (const secret of [{ TOKEN: false }, { TOKEN: "false" }, { TOKEN: 0 }, { TOKEN: null }, { TOKEN: { value: "x" } }, ["TOKEN"], "TOKEN", null]) {
+      const reply = await patch(e, id, token, { scope: "production", secret });
+      expect([JSON.stringify(secret), reply.status, reply.json.error.code]).toEqual([JSON.stringify(secret), 400, "invalid_request"]);
+      expect(reply.text).not.toContain("CANARY");
+    }
+    expect(await variables(e, id, token)).toEqual([{ name: "TOKEN", secret: true }]);
+    const shown = await patch(e, id, token, { scope: "production", set: { TOKEN: { value: "now-public", secret: false } } });
+    expect(shown.json.scopes[1].variables).toEqual([{ name: "TOKEN", secret: false, value: "now-public" }]);
+  });
+
+  test("malformed set entries and conflicting changes are 400; a name in both set and secret is refused", async () => {
+    const { env: e, id, token } = await start();
+    await patch(e, id, token, { scope: "production", set: { A: "1" } });
+    for (const body of [
+      { scope: "production", set: { A: { value: "x" } } }, // no secret
+      { scope: "production", set: { A: { secret: false } } }, // no value
+      { scope: "production", set: { A: { value: "x", secret: "no" } } },
+      { scope: "production", set: { A: { value: 1, secret: false } } },
+      { scope: "production", set: { A: { value: "x", secret: false, extra: 1 } } },
+      { scope: "production", set: { A: [] } },
+      { scope: "production", set: { A: "2" }, secret: { A: true } },
+      { scope: "production", unset: ["A"], secret: { A: true } },
+      { scope: "production", secret: {} }, // nothing to do
+    ]) {
+      const reply = await patch(e, id, token, body);
+      expect([JSON.stringify(body), reply.status]).toEqual([JSON.stringify(body), 400]);
+    }
+    // invalid names and values in the object form are the usual 422, without echoing
+    const badName = await patch(e, id, token, { scope: "production", set: { lowercase: { value: CANARY, secret: false } } });
+    expect([badName.status, badName.json.error.code]).toEqual([422, "invalid_env"]);
+    const badValue = await patch(e, id, token, { scope: "production", set: { A: { value: `${CANARY}\u0000`, secret: false } } });
+    expect([badValue.status, badValue.json.error.code]).toEqual([422, "invalid_env"]);
+    const badSecretName = await patch(e, id, token, { scope: "production", secret: { PORT: true } });
+    expect([badSecretName.status, badSecretName.json.error.code]).toEqual([422, "invalid_env"]);
+    for (const reply of [badName, badValue, badSecretName]) expect(reply.text).not.toContain("CANARY");
+    expect((await get(e, id, token)).json.scopes[1].revision).toBe(1);
+  });
+
+  test("authorization is the single route's: no token 401, another project's token 404 like the other routes, admin any project", async () => {
+    const { env: e, id, token } = await start();
+    const other = await createProject(e);
+    await patch(e, id, token, { scope: "production", set: { URL: { value: "https://x", secret: false } } });
+    expect((await get(e, id, undefined)).status).toBe(401);
+    expect((await get(e, id, other.token)).status).toBe(404);
+    expect((await patch(e, id, other.token, { scope: "production", secret: { URL: true } })).status).toBe(404);
+    expect(await variables(e, id, e.adminToken)).toEqual([{ name: "URL", secret: false, value: "https://x" }]);
+    expect(await variables(e, id, token)).toEqual([{ name: "URL", secret: false, value: "https://x" }]);
+    expect(await variables(e, other.id, other.token)).toEqual([]);
+  });
+
+  test("a value is returned only on the response of an authenticated request, never cached, and never in an error", async () => {
+    const { env: e, id, token } = await start();
+    const reply = await patch(e, id, token, { scope: "production", set: { URL: { value: "https://visible.example", secret: false } } });
+    expect(reply.headers.get("cache-control")).toBe("no-store");
+    expect((await get(e, id, token)).headers.get("cache-control")).toBe("no-store");
+    const unauth = await get(e, id, "mfk_" + "z".repeat(43));
+    expect(unauth.status).toBe(401);
+    expect(unauth.text).not.toContain("visible.example");
+    const conflict = await patch(e, id, token, { scope: "production", secret: { URL: true }, expectedRevision: 0 });
+    expect(conflict.status).toBe(409);
+    expect(conflict.text).not.toContain("visible.example");
+    expect(JSON.stringify(e.internalErrors)).not.toContain("visible.example");
   });
 });

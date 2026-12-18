@@ -22,6 +22,8 @@ export {
   parseSiteHost,
   previewHostname,
   projectSiteLabel,
+  projectSiteLabels,
+  siteHostLabel,
   type HostLayout,
 } from "./host";
 export { createProductionGateway, type ProductionGateway, type ProductionGatewayOptions } from "./production";

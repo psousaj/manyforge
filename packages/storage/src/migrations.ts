@@ -2092,6 +2092,75 @@ BEGIN
 END;
 `,
   },
+  {
+    id: "0031_project_site_hosts",
+    // Short, friendly production hosts. Every project gets a `site_short_id` ('s-' and 12 random characters over [a-z0-9], the host
+    // label of its default site address), unique and immutable once set; and an operator may give it an optional `site_slug` (for example
+    // 'meu-judoca'), the host label that replaces it as the canonical address. The legacy 'prj-<uuid>' label is derived from the id and
+    // needs no column. The CHECKs repeat the API's shapes as a backstop (SITE_SHORT_ID and SITE_SLUG in site-id.ts, plus no '--'; the
+    // reserved names are policy and live in the store, because they depend on configuration); a test keeps them equal.
+    //
+    // Backfill: every existing project, tombstones included, gets a random short id inside this migration (twelve independent draws,
+    // 63 random bits each reduced mod 36). It is written once and the immutability trigger below keeps it, so it is stable from then on.
+    // A collision (probability ~n^2/2^62) would fail the unique index and with it this migration, rolled back whole.
+    //
+    // The short id is unique across all rows (a tombstone keeps its id forever). The slug is unique across LIVE projects only: the
+    // index leaves out a project whose deletion began (deleting_at set), so a deleted or being-deleted project releases its slug at
+    // once and the gateway, which resolves labels only for live projects, never serves it again. A slug is not immutable: it may be set,
+    // changed and cleared while the project is live.
+    sql: `
+ALTER TABLE projects ADD COLUMN site_short_id TEXT CHECK (
+  site_short_id IS NULL OR (
+    length(site_short_id) = 14
+    AND substr(site_short_id, 1, 2) = 's-'
+    AND substr(site_short_id, 3) NOT GLOB '*[^a-z0-9]*'
+  )
+);
+
+ALTER TABLE projects ADD COLUMN site_slug TEXT CHECK (
+  site_slug IS NULL OR (
+    length(site_slug) BETWEEN 1 AND 40
+    AND site_slug NOT GLOB '*[^a-z0-9-]*'
+    AND site_slug NOT GLOB '-*'
+    AND site_slug NOT GLOB '*-'
+    AND instr(site_slug, '--') = 0
+  )
+);
+
+UPDATE projects SET site_short_id = 's-' || ${Array.from(
+      { length: 12 },
+      () => "substr('0123456789abcdefghijklmnopqrstuvwxyz', (random() & 9223372036854775807) % 36 + 1, 1)",
+    ).join(" || ")}
+WHERE site_short_id IS NULL;
+
+CREATE UNIQUE INDEX projects_site_short_id ON projects (site_short_id) WHERE site_short_id IS NOT NULL;
+CREATE UNIQUE INDEX projects_site_slug_live ON projects (site_slug) WHERE site_slug IS NOT NULL AND deleting_at IS NULL;
+
+DROP TRIGGER projects_guard_update;
+CREATE TRIGGER projects_guard_update
+BEFORE UPDATE ON projects
+WHEN NEW.id <> OLD.id
+  OR NEW.created_at <> OLD.created_at
+  OR (OLD.deleting_at IS NOT NULL AND NEW.deleting_at IS NOT OLD.deleting_at)
+  OR (OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NOT OLD.deleted_at)
+  OR (NEW.deleted_at IS NOT NULL AND (NEW.deleting_at IS NULL OR NEW.deleted_at < NEW.deleting_at))
+  OR (OLD.site_short_id IS NOT NULL AND NEW.site_short_id IS NOT OLD.site_short_id)
+BEGIN
+  SELECT RAISE(ABORT, 'projects: identity and the site short id are immutable and deletion only moves forward');
+END;
+`,
+  },
+  {
+    id: "0032_env_secret_flag",
+    // Each environment variable carries a `secret` flag (1 = never returned by the API, the default; 0 = the API returns the decrypted
+    // value to an authenticated caller). It is a column of the revision's value rows, so it is part of the revision snapshot like the
+    // value, and a rollout that pins a revision pins the flags too. Every existing row is secret: the DEFAULT applies to them without a
+    // single UPDATE (the table is append-only; its triggers stay untouched). A non-secret value is sealed under an AAD that ends in
+    // `.plain` (see envAad), so flipping the flag in the database makes the value unreadable instead of revealing it.
+    sql: `
+ALTER TABLE project_env_values ADD COLUMN secret INTEGER NOT NULL DEFAULT 1 CHECK (secret IN (0, 1));
+`,
+  },
 ];
 
 export class MigrationError extends Error {

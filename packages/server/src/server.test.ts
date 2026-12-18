@@ -180,7 +180,10 @@ describe("agent journey", () => {
     const { id, token } = created.json as { id: string; token: string };
     expect(id).toMatch(/^prj_[0-9a-f-]{36}$/);
     expect(token).toMatch(/^mfk_[A-Za-z0-9_-]{43}$/);
-    expect(created.json.siteUrl).toBe(`https://${siteHost(id)}/`);
+    expect(created.json.siteUrl).toBe(`https://${created.json.siteShortId}.${SITE_BASE}/`);
+    expect(created.json.siteShortId).toMatch(/^s-[a-z0-9]{12}$/);
+    expect(created.json.siteSlug).toBeNull();
+    expect(created.json.siteUrls).toEqual([`https://${created.json.siteShortId}.${SITE_BASE}/`, `https://${siteHost(id)}/`]);
     expect(created.headers.get("cache-control")).toBe("no-store");
     // The plaintext token is not in the database.
     expect(JSON.stringify(env.storage.sqlite.query("SELECT * FROM api_tokens").all())).not.toContain(token);
@@ -224,7 +227,7 @@ describe("agent journey", () => {
       expectedCurrentDigest: null,
     });
     expect(published.status).toBe(200);
-    expect(published.json).toMatchObject({ digest: first.digest, seq: 1, changed: true, siteUrl: `https://${siteHost(id)}/` });
+    expect(published.json).toMatchObject({ digest: first.digest, seq: 1, changed: true, siteUrl: created.json.siteUrl });
     const live1 = await call(env.server, siteHost(id), "/");
     expect(live1.status).toBe(200);
     expect(live1.text).toBe(viaPreview.text);
@@ -454,7 +457,10 @@ describe("forwarded headers", () => {
     const created = await call(env.server, MGMT, "/v1/projects", { method: "POST", token: env.adminToken, headers });
     expect(created.status).toBe(201);
     const { id, token } = created.json as { id: string; token: string };
-    expect(created.json.siteUrl).toBe(`https://${siteHost(id)}/`);
+    expect(created.json.siteUrl).toBe(`https://${created.json.siteShortId}.${SITE_BASE}/`);
+    expect(created.json.siteShortId).toMatch(/^s-[a-z0-9]{12}$/);
+    expect(created.json.siteSlug).toBeNull();
+    expect(created.json.siteUrls).toEqual([`https://${created.json.siteShortId}.${SITE_BASE}/`, `https://${siteHost(id)}/`]);
     const encoded = encodeArtifactUpload(SITE_V1);
     const up = await call(env.server, MGMT, `/v1/projects/${id}/artifacts`, {
       ...uploadInit(encoded, token),

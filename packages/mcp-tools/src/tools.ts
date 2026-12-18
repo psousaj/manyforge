@@ -21,6 +21,18 @@ const PROJECT_GROUP = z
 const PROJECT_NAME = z.string().min(1).max(128).describe("Display name: 1 to 64 characters after trimming, no control characters, for example Clínica Vida");
 const NAME_NOTE = "A name is only a label for people and the operator dashboard: it is not unique and never used to address the project.";
 const GROUP_NOTE = "A group only identifies several independent projects together (for example clinicare-api, clinicare-web) so get_runtime_status without project_id sums their instances and memory; it shares no routing, publishing, environment, database or permission.";
+/** A site slug: the friendly host label of the production site (the server folds upper case to lower and decides the reserved names). */
+const SITE_SLUG = z
+  .string()
+  .regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}[A-Za-z0-9])?$/, "malformed slug")
+  .refine((value) => !value.includes("--"), "malformed slug")
+  .describe("Site slug: the friendly host label of the production site, 1 to 40 letters, digits and single hyphens, not starting or ending with a hyphen, for example meu-judoca (served at meu-judoca.<site base domain>); upper case is folded to lower");
+const SLUG_NOTE = "The slug is optional: without one the site is served at its generated short host (siteShortId, s-<12 characters>); the legacy prj-<uuid> host keeps working too. A slug is unique across live projects (409 site_slug_taken), may not start with s-, prj- or pv-, look like a generated id or be a platform name (422 site_slug_reserved), and must be well formed (422 site_slug_invalid). Setting or clearing it changes siteUrl for everyone: tell the customer the new address.";
+const SITE_HOSTS_OUTPUT = {
+  siteSlug: z.string().nullable().describe("The operator-chosen host label, null for none"),
+  siteShortId: z.string().nullable().describe("The generated host label s-<12 characters>; every project has one and it never changes"),
+  siteUrls: z.array(z.string()).describe("Every URL the production site answers at, the canonical one (siteUrl) first and the legacy prj-<uuid> one last"),
+};
 const DIGEST = z.string().regex(/^[0-9a-f]{64}$/, "must be 64 lowercase hex characters");
 /** A preview id: a legacy 32-hex id, a 12-character short id, or a slug (lowercase letters, digits and hyphens, no `--`). */
 const PREVIEW_ID = z
@@ -150,13 +162,17 @@ const ENV_NAME = z
   .describe("Environment variable name: A-Z, 0-9 and _, not starting with a digit, at most 128 characters. PORT, HOST, NODE_ENV, PATH, LD_PRELOAD, LD_LIBRARY_PATH, NODE_OPTIONS and anything starting MANYFORGE_ or BUN_ are reserved.");
 const ENV_SCOPE_NAME = z.enum(["preview", "production"]);
 const ENV_REVISION = z.number().int().min(0);
-/** What `list_env` and `update_env` return: names, revisions and times. Never a value, a length or a fingerprint. */
+/** What `list_env` and `update_env` return: names, flags, revisions and times; a value only for a variable that is not secret. */
 const envScopesShape = z.array(
   z.object({
     scope: ENV_SCOPE_NAME,
     revision: z.number().int().describe("0 when nothing was ever set in this scope"),
     updatedAt: z.string().nullable().describe("When the newest revision was written; null if none"),
-    names: z.array(z.string()).describe("Variable names, sorted. Values are never returned."),
+    names: z.array(z.string()).describe("Variable names, sorted. A secret variable's value is never returned."),
+    variables: z
+      .array(z.object({ name: z.string(), secret: z.boolean(), value: z.string().optional().describe("Present only when secret is false") }))
+      .optional()
+      .describe("Each variable with its secret flag; a non-secret variable also has its value (it is visible to every caller of this tool). Absent on a server that predates the flag: then every variable is secret."),
     managed: z.array(z.string()).optional().describe("Names the platform manages (DATABASE_URL of an app database); cannot be set with update_env"),
   }),
 );
@@ -291,26 +307,31 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_project",
       title: "Create project",
       description:
-        "Create a hosting project (requires an admin token; 403 forbidden otherwise). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project. Optional group puts it in a project group, optional name gives it a display name. " + GROUP_NOTE + " " + NAME_NOTE + " Next: upload the compiled site (which gives an artifact digest), then create_preview.",
+        "Create a hosting project (requires an admin token; 403 forbidden otherwise). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. The project-scoped token is a credential shown only once; it is omitted unless include_project_token is true, and the configured token already works for the project. Optional group puts it in a project group, optional name gives it a display name, optional slug gives the site a friendly host. " + GROUP_NOTE + " " + NAME_NOTE + " " + SLUG_NOTE + " Next: upload the compiled site (which gives an artifact digest), then create_preview.",
       inputSchema: z.strictObject({
         include_project_token: z.boolean().optional().describe("Return the one-time project token (a secret). Default false."),
         group: PROJECT_GROUP.optional(),
         name: PROJECT_NAME.optional(),
+        slug: SITE_SLUG.optional(),
       }),
       outputSchema: {
         projectId: z.string(),
-        siteUrl: z.string().nullable(),
+        siteUrl: z.string().nullable().describe("The canonical production URL: the slug's when the project has one, else the short id's"),
+        ...SITE_HOSTS_OUTPUT,
         createdAt: timestamp,
         group: z.string().nullable().describe("The project's group label, null for none"),
         name: z.string().nullable().describe("The project's display name, null for none"),
         projectToken: z.string().optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      run: async ({ include_project_token, group, name }) => {
-        const project = await client.createProject({ ...(group !== undefined ? { group } : {}), ...(name !== undefined ? { name } : {}) });
+      run: async ({ include_project_token, group, name, slug }) => {
+        const project = await client.createProject({ ...(group !== undefined ? { group } : {}), ...(name !== undefined ? { name } : {}), ...(slug !== undefined ? { slug } : {}) });
         return {
           projectId: project.id,
           siteUrl: project.siteUrl,
+          siteSlug: project.siteSlug,
+          siteShortId: project.siteShortId,
+          siteUrls: project.siteUrls,
           createdAt: project.createdAt,
           group: project.group,
           name: project.name,
@@ -322,20 +343,30 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "create_project",
       title: "Create project",
       description:
-        "Create a hosting project (requires a full-access grant; a one-project grant gets 403 forbidden). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. Project-scoped tokens are never returned on this surface; the grant already works for the project. Optional group puts it in a project group, optional name gives it a display name. " + GROUP_NOTE + " " + NAME_NOTE + " Next: upload the compiled site with begin_upload, put_files and finish_upload (which gives an artifact digest), then create_preview.",
-      inputSchema: z.strictObject({ group: PROJECT_GROUP.optional(), name: PROJECT_NAME.optional() }),
+        "Create a hosting project (requires a full-access grant; a one-project grant gets 403 forbidden). Returns the project id (prj_...), its production site URL (the site is empty until something is published) and the creation time. Reuse one project for every version of the same site. Project-scoped tokens are never returned on this surface; the grant already works for the project. Optional group puts it in a project group, optional name gives it a display name, optional slug gives the site a friendly host. " + GROUP_NOTE + " " + NAME_NOTE + " " + SLUG_NOTE + " Next: upload the compiled site with begin_upload, put_files and finish_upload (which gives an artifact digest), then create_preview.",
+      inputSchema: z.strictObject({ group: PROJECT_GROUP.optional(), name: PROJECT_NAME.optional(), slug: SITE_SLUG.optional() }),
       outputSchema: {
         projectId: z.string(),
-        siteUrl: z.string().nullable(),
+        siteUrl: z.string().nullable().describe("The canonical production URL: the slug's when the project has one, else the short id's"),
+        ...SITE_HOSTS_OUTPUT,
         createdAt: timestamp,
         group: z.string().nullable().describe("The project's group label, null for none"),
         name: z.string().nullable().describe("The project's display name, null for none"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      run: async ({ group, name }) => {
+      run: async ({ group, name, slug }) => {
         // This surface never shows a project token, so none is minted (the grant already works for the project).
-        const project = await client.createProjectWithoutToken({ ...(group !== undefined ? { group } : {}), ...(name !== undefined ? { name } : {}) });
-        return { projectId: project.id, siteUrl: project.siteUrl, createdAt: project.createdAt, group: project.group, name: project.name };
+        const project = await client.createProjectWithoutToken({ ...(group !== undefined ? { group } : {}), ...(name !== undefined ? { name } : {}), ...(slug !== undefined ? { slug } : {}) });
+        return {
+          projectId: project.id,
+          siteUrl: project.siteUrl,
+          siteSlug: project.siteSlug,
+          siteShortId: project.siteShortId,
+          siteUrls: project.siteUrls,
+          createdAt: project.createdAt,
+          group: project.group,
+          name: project.name,
+        };
       },
     }),
     defineTool({
@@ -355,26 +386,45 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "update_project",
       title: "Update project labels",
       description:
-        "Set, change or clear (null) a project's display name and/or group label, together or not at all; give at least one of name and group. Requires what create_project requires: an admin token on the local server, a full-access grant on the remote one (a one-project grant or project token gets 403 forbidden). " + NAME_NOTE + " " + GROUP_NOTE + " Idempotent. 404 project_not_found for an unknown, deleted or being-deleted project; 400 invalid_request for a malformed name or group.",
+        "Set, change or clear (null) a project's display name, group label and/or site slug, together or not at all; give at least one of name, group and slug. Requires what create_project requires: an admin token on the local server, a full-access grant on the remote one (a one-project grant or project token gets 403 forbidden). " + NAME_NOTE + " " + GROUP_NOTE + " " + SLUG_NOTE + " Idempotent. 404 project_not_found for an unknown, deleted or being-deleted project; 400 invalid_request for a malformed name or group; a refused slug (409 site_slug_taken, 422 site_slug_reserved or site_slug_invalid) changes nothing, not even the name or group sent with it. Returns the site's hosts after the change.",
       inputSchema: z
         .strictObject({
           project_id: PROJECT_ID,
           name: PROJECT_NAME.nullable().optional().describe("The display name, or null to remove it"),
           group: PROJECT_GROUP.nullable().optional().describe("The group label, or null to remove the project from its group"),
+          slug: SITE_SLUG.nullable().optional().describe("The site slug, or null to remove it (the site then answers at its short host)"),
         })
-        .refine((input) => input.name !== undefined || input.group !== undefined, { message: "give name and/or group" }),
-      outputSchema: { projectId: z.string(), name: z.string().nullable(), group: z.string().nullable() },
+        .refine((input) => input.name !== undefined || input.group !== undefined || input.slug !== undefined, { message: "give name, group and/or slug" }),
+      outputSchema: {
+        projectId: z.string(),
+        name: z.string().nullable(),
+        group: z.string().nullable(),
+        siteUrl: z.string().nullable().describe("The canonical production URL after the change"),
+        ...SITE_HOSTS_OUTPUT,
+      },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-      run: async ({ project_id, name, group }) => {
-        const updated = await client.updateProject(project_id, { ...(name !== undefined ? { name } : {}), ...(group !== undefined ? { group } : {}) });
-        return { projectId: updated.id, name: updated.name, group: updated.group };
+      run: async ({ project_id, name, group, slug }) => {
+        const updated = await client.updateProject(project_id, {
+          ...(name !== undefined ? { name } : {}),
+          ...(group !== undefined ? { group } : {}),
+          ...(slug !== undefined ? { slug } : {}),
+        });
+        return {
+          projectId: updated.id,
+          name: updated.name,
+          group: updated.group,
+          siteUrl: updated.siteUrl,
+          siteSlug: updated.siteSlug,
+          siteShortId: updated.siteShortId,
+          siteUrls: updated.siteUrls,
+        };
       },
     }),
     defineTool({
       name: "list_projects",
       title: "List projects",
       description:
-        "Read-only. The live projects, newest first: id, display name, group, creation time, production site URL and what production serves now (live: digest, seq, at; null until something is published). A full-access grant or admin token lists every project, at most limit (1 to 200, default 100) per page: pass next_cursor back as cursor for the next page. A one-project grant or project token lists exactly its own project. A project that is being deleted or is deleted is not listed.",
+        "Read-only. The live projects, newest first: id, display name, group, creation time, production site URL (siteUrl is canonical; siteSlug, siteShortId and siteUrls list the hosts) and what production serves now (live: digest, seq, at; null until something is published). A full-access grant or admin token lists every project, at most limit (1 to 200, default 100) per page: pass next_cursor back as cursor for the next page. A one-project grant or project token lists exactly its own project. A project that is being deleted or is deleted is not listed.",
       inputSchema: z.strictObject({
         limit: z.number().int().min(1).max(200).optional().describe("Page size, 1 to 200. Default 100."),
         cursor: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/, "malformed cursor").optional().describe("next_cursor of the previous page"),
@@ -387,6 +437,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
             group: z.string().nullable(),
             createdAt: timestamp,
             siteUrl: z.string().nullable(),
+            ...SITE_HOSTS_OUTPUT,
             live: z.object({ digest: z.string(), seq: z.number().int(), at: timestamp }).nullable(),
           }),
         ),
@@ -612,7 +663,7 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "list_env",
       title: "List environment variables",
       description:
-        "List the environment variable NAMES of a project for each scope (preview and production), with each scope's revision and the time of its newest revision. Values are write-only secrets and are never returned, nor are their lengths or fingerprints: you can see that a name is set, not what it is set to. Use the revision as expected_revision in update_env.",
+        "List the environment variable NAMES of a project for each scope (preview and production), with each scope's revision and the time of its newest revision. Each variable has a secret flag in variables: the value of a SECRET variable is write-only and never returned, nor its length or a fingerprint (you can see that it is set, not what to); the value of a NON-SECRET variable is returned in variables[].value. Variables set before the flag existed are secret. Use the revision as expected_revision in update_env.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID }),
       outputSchema: { projectId: z.string(), scopes: envScopesShape },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -622,11 +673,15 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
       name: "update_env",
       title: "Update environment variables",
       description:
-        "DESTRUCTIVE: sets and unsets environment variables of a project in the preview scope, the production scope or both; each affected scope gets one new revision (all or nothing), and a value that is replaced cannot be read back. SECRET HANDLING: the values are secrets that pass through this agent's context and the model provider. Use test credentials for preview (never the production ones), create credentials only for this project, and never repeat a value in chat, logs, files or any other tool. Values are stored encrypted, are write-only and are never returned by any tool or error: the output has names and revisions only. Pass expected_revision (from list_env or the previous update; 0 means never set; for scope both an object like {\"preview\": 1, \"production\": 3}) so a concurrent change is refused with env_revision_conflict instead of overwritten. A name in both set and unset is refused. DYNAMIC APPS: a change to the production scope is rolled out by default (apply: true): a new instance with the new values must pass its health check before it replaces the running one, the call waits up to 45 s, and the output has rollout (null when none was needed, or pending: true with rolloutId when it was still running: follow it with get_rollout). The values are saved even when the rollout fails (409 health_check_failed with details.envUpdated true: fix the values or the app and apply again). Pass apply: false to only store the revision; it takes effect at the next publish or rollback. Preview values apply to previews started from now on, not to running previews. At most 64 variables per scope, values up to 32 KiB.",
+        "DESTRUCTIVE: sets and unsets environment variables of a project in the preview scope, the production scope or both; each affected scope gets one new revision (all or nothing), and a value that is replaced cannot be read back. SECRET HANDLING: the values are secrets that pass through this agent's context and the model provider. Use test credentials for preview (never the production ones), create credentials only for this project, and never repeat a value in chat, logs, files or any other tool. Values are stored encrypted. A SECRET variable (the default for every new variable) is write-only and never returned by any tool or error. A variable set with {\"value\": ..., \"secret\": false} is NON-SECRET: list_env and this tool's output return its value to every caller, so use that only for non-credentials such as a public URL or a feature flag, never for a token, password or key. A bare string value keeps an existing variable's flag (a new variable is secret). To mark existing variables secret without changing their values pass secret: {\"NAME\": true}; an unknown name is refused (invalid_change). Making a variable non-secret needs the object form with its new value (the server never reveals an old secret value); secret: {\"NAME\": false} is refused. Pass expected_revision (from list_env or the previous update; 0 means never set; for scope both an object like {\"preview\": 1, \"production\": 3}) so a concurrent change is refused with env_revision_conflict instead of overwritten. A name in both set and unset is refused. DYNAMIC APPS: a change to the production scope is rolled out by default (apply: true): a new instance with the new values must pass its health check before it replaces the running one, the call waits up to 45 s, and the output has rollout (null when none was needed, or pending: true with rolloutId when it was still running: follow it with get_rollout). The values are saved even when the rollout fails (409 health_check_failed with details.envUpdated true: fix the values or the app and apply again). Pass apply: false to only store the revision; it takes effect at the next publish or rollback. Preview values apply to previews started from now on, not to running previews. At most 64 variables per scope, values up to 32 KiB.",
       inputSchema: z.strictObject({
         project_id: PROJECT_ID,
         scope: z.enum(["preview", "production", "both"]).describe("Which scope to change; both writes the same change to each scope as a separate revision"),
-        set: z.record(ENV_NAME, z.string().max(32_768)).optional().describe("Name to value (secrets). Replaces the value if the name exists"),
+        set: z
+          .record(ENV_NAME, z.union([z.string().max(32_768), z.strictObject({ value: z.string().max(32_768), secret: z.boolean() })]))
+          .optional()
+          .describe('Name to value, or to {"value": string, "secret": boolean}. Replaces the value if the name exists. A bare string keeps the existing flag (new variables are secret); secret: false makes the value visible to list_env'),
+        secret: z.record(ENV_NAME, z.literal(true)).optional().describe("Existing variables to mark secret without changing their value. Only true is accepted"),
         unset: z.array(ENV_NAME).max(64).optional().describe("Names to remove; a name that is not set is ignored"),
         expected_revision: z
           .union([ENV_REVISION, z.strictObject({ preview: ENV_REVISION.optional(), production: ENV_REVISION.optional() })])
@@ -645,12 +700,13 @@ export function createTools(options: ToolsOptions): readonly ToolDefinition[] {
           .describe("The env_change rollout (dynamic hosting only); null when none was needed or asked for"),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      run: async ({ project_id, scope, set, unset, expected_revision, apply }) => ({
+      run: async ({ project_id, scope, set, unset, secret, expected_revision, apply }) => ({
         projectId: project_id,
         ...(await client.updateEnv(project_id, {
           scope,
           ...(set !== undefined ? { set } : {}),
           ...(unset !== undefined ? { unset } : {}),
+          ...(secret !== undefined ? { secret } : {}),
           ...(expected_revision !== undefined ? { expectedRevision: expected_revision } : {}),
           ...(apply !== undefined ? { apply } : {}),
         })),

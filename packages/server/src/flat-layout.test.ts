@@ -34,7 +34,7 @@ async function upload(projectId: string, token: string, files: Record<string, st
 async function createProject() {
   const created = await api("/v1/projects", env.adminToken, "POST");
   expect(created.status).toBe(201);
-  return created.json as { id: string; token: string; siteUrl: string };
+  return created.json as { id: string; token: string; siteUrl: string; siteUrls: string[]; siteShortId: string };
 }
 
 async function preview(projectId: string, token: string, digest: string) {
@@ -49,8 +49,9 @@ describe("flat layout: the full static flow", () => {
   test("create -> upload -> preview (token -> cookie -> page) -> publish -> rollback, all on flat hosts", async () => {
     const project = await createProject();
     const { id, token } = project;
-    expect(project.siteUrl).toBe(`https://prj-${id.slice(4)}.${FLAT_BASE}/`);
-    expect(project.siteUrl).toBe(`https://${siteHost(id)}/`);
+    expect(project.siteUrl).toMatch(new RegExp(`^https://s-[a-z0-9]{12}\\.${FLAT_BASE.replaceAll(".", "\\.")}/$`));
+    expect(project.siteUrls).toEqual([project.siteUrl, `https://${siteHost(id)}/`]);
+    expect(siteHost(id)).toBe(`prj-${id.slice(4)}.${FLAT_BASE}`);
 
     const digestA = await upload(id, token, V1);
     const p = await preview(id, token, digestA);
@@ -78,7 +79,7 @@ describe("flat layout: the full static flow", () => {
       expectedCurrentDigest: null,
     });
     expect(published.status).toBe(200);
-    expect(published.json.siteUrl).toBe(`https://${siteHost(id)}/`);
+    expect(published.json.siteUrl).toBe(project.siteUrl);
     const live = await call(env.server, siteHost(id), "/");
     expect(live.status).toBe(200);
     expect(live.text).toBe(page.text);
@@ -96,11 +97,11 @@ describe("flat layout: the full static flow", () => {
       expectedCurrentDigest: digestB,
     });
     expect(rolled.status).toBe(200);
-    expect(rolled.json.siteUrl).toBe(`https://${siteHost(id)}/`);
+    expect(rolled.json.siteUrl).toBe(project.siteUrl);
     expect((await call(env.server, siteHost(id), "/")).text).toBe("<h1>flat one</h1>");
 
     const releases = await api(`/v1/projects/${id}/releases`, token);
-    expect(releases.json.siteUrl).toBe(`https://${siteHost(id)}/`);
+    expect(releases.json.siteUrl).toBe(project.siteUrl);
   });
 });
 

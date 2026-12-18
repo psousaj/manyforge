@@ -37,7 +37,8 @@ describe("MCP tools against a flat-layout server", () => {
     const created = await use("create_project", {});
     expect(created.isError).toBeUndefined();
     const { projectId, siteUrl } = created.structuredContent;
-    expect(siteUrl).toBe(`https://prj-${projectId.slice(4)}.${FLAT_BASE}/`);
+    expect(siteUrl).toBe(`https://${created.structuredContent.siteShortId}.${FLAT_BASE}/`);
+    expect(created.structuredContent.siteUrls).toContain(`https://prj-${projectId.slice(4)}.${FLAT_BASE}/`);
 
     tree = await makeTree({ "index.html": "<h1>mcp flat</h1>" });
     const deployed = await use("deploy_preview", { project_id: projectId, directory: tree.dist });

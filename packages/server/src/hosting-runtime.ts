@@ -25,6 +25,7 @@ import { isSandboxError } from "@manyforge/sandbox";
 import type { SecretBox } from "@manyforge/secrets";
 import {
   ArtifactRuntimeStore,
+  DeploymentStore,
   PreviewStore,
   ProjectEnvStore,
   ProjectRuntimeStore,
@@ -169,6 +170,7 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
   const layout: HostLayout = config.hostLayout ?? "nested";
   const rollouts = new RolloutStore(storage.db);
   const projectRuntime = new ProjectRuntimeStore(storage.db);
+  const projectSites = new DeploymentStore(storage.db);
   // The disk floor is measured on the filesystem that holds the BoxLite home (where VM disks and images live).
   const host = createHostProbe({ dataDir: runtime.boxliteHome });
   let supervisor: Supervisor;
@@ -191,7 +193,10 @@ export async function startHostingRuntime(input: HostingRuntimeInput): Promise<H
       host,
       // The public host names the health probe presents (an app that checks its `Host` sees a legitimate one).
       hosts: {
-        site: (projectId) => `${projectSiteLabel(projectId) ?? projectId}.${config.siteBaseDomain}`,
+        site: (projectId) => {
+          const hosts = projectSites.siteHosts(projectId);
+          return `${hosts?.slug ?? hosts?.shortId ?? projectSiteLabel(projectId) ?? projectId}.${config.siteBaseDomain}`;
+        },
         preview: (previewId) => previewHostname(previewId, config.previewBaseDomain, layout),
       },
       onEvent: (event) => {

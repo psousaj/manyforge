@@ -27,8 +27,9 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 | `MANYFORGE_MANAGEMENT_HOST` | **you set** | no | DNS name, no scheme/port. The management API (`/v1/...`) is served only on this host. |
 | `MANYFORGE_HOST_LAYOUT` | no | no | `nested` (default) or `flat`. `flat` puts every host one label under one shared base domain; see [Flat host layout](#flat-host-layout-cloudflare-tunnel--nginx-proxy-manager). |
 | `MANYFORGE_PREVIEW_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Previews are served at `<preview id>.preview.<this>` (legacy 32-hex id, 12-character id or slug). Refused when the layout is `flat`. |
-| `MANYFORGE_SITE_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Published sites are served at `prj-<uuid>.<this>`. Refused when the layout is `flat`. |
-| `MANYFORGE_BASE_DOMAIN` | **you set** (flat) | no | Flat layout only (required there, refused otherwise). The one shared base domain: sites `prj-<uuid>.<this>`, previews `pv-<preview id>.<this>` (legacy 32-hex id, 12-character id or slug). |
+| `MANYFORGE_SITE_BASE_DOMAIN` | **you set** (nested) | no | Nested layout only. Published sites are served at `<site slug>.<this>`, `s-<id>.<this>` and the legacy `prj-<uuid>.<this>`. Refused when the layout is `flat`. |
+| `MANYFORGE_SITE_RESERVED_LABELS` | optional | empty | Comma-separated DNS labels no project may take as its **site slug** (`memory,www,api`). List here every other subdomain you run under the shared base domain (in the flat layout a slug is a host under the same base as your other services, so a project slug equal to one of them would shadow it). On top of the built-in names (`www`, `api`, `admin`, `mail`, `forge`, `dashboard`, `docs`, `mcp`, `auth`, `data`, `preview`, `status`) and the management host's label. Only new slugs are checked. See [Site hosts](api.md#site-hosts). |
+| `MANYFORGE_BASE_DOMAIN` | **you set** (flat) | no | Flat layout only (required there, refused otherwise). The one shared base domain: sites `<site slug>.<this>`, `s-<id>.<this>` and the legacy `prj-<uuid>.<this>`, previews `pv-<preview id>.<this>` (legacy 32-hex id, 12-character id or slug). |
 | `MANYFORGE_PREVIEW_SECRET` | **you set** | no | At least 32 bytes as hex. Keep it secret and keep it stable (see below). |
 | `MANYFORGE_TRUSTED_PROXIES` | **you set** (behind a proxy) | no | Comma-separated IP literals of the proxies that connect to the container (the Docker network gateway or the tunnel's address). Without it every OAuth rate limit keys on the proxy. |
 | `MANYFORGE_OPERATOR_PASSWORD` | optional, **recommended; marks remote MCP and the dashboard on** | no | the operator password in plain text, 12 to 256 characters; ManyForge hashes it (argon2id) at startup and keeps only the hash. Empty means unset. Set this **or** the hash, never both; see [Remote MCP](#remote-mcp-and-the-online-docs). **Mark it "Literal" in Coolify** if it contains `$`. |
@@ -265,7 +266,7 @@ Three groups of names, all pointing at the same container port through your prox
 | --- | --- | --- |
 | `MANYFORGE_MANAGEMENT_HOST`, e.g. `forge.example.com` | management API | one A/AAAA/CNAME record |
 | `*.preview.<MANYFORGE_PREVIEW_BASE_DOMAIN>` | preview links | wildcard record |
-| `*.<MANYFORGE_SITE_BASE_DOMAIN>` | published sites (`prj-<uuid>.<base>`) | wildcard record |
+| `*.<MANYFORGE_SITE_BASE_DOMAIN>` | published sites (`<slug>.<base>`, `s-<id>.<base>`, `prj-<uuid>.<base>`) | wildcard record |
 
 Constraints enforced at startup (an overlap makes the process refuse to start): the management host must not equal, be under or be above the preview base domain; the site base domain must not equal, be above or be under the preview base domain or the management host. ADR 0007 adds a rule the startup guard cannot check: give previews a **dedicated registrable domain** (ideally on the Public Suffix List) not shared with the management host or the sites, so tenant pages cannot set cookies on each other or on management.
 
@@ -289,11 +290,11 @@ MANYFORGE_PREVIEW_SECRET=<openssl rand -hex 32>
 | Host | Surface |
 | --- | --- |
 | `forge.<base>` (the management host) | management API (`/v1/...`) |
-| `prj-<uuid>.<base>` | published site (lowercase canonical uuid) |
+| `<site slug>.<base>`, `s-<12 characters>.<base>`, `prj-<uuid>.<base>` | published site (the slug is optional and operator-chosen; the short id is generated; the `prj-` uuid form is legacy) |
 | `pv-<preview id>.<base>` | preview (`?k=` access code or legacy token, then host-only cookie) |
 | anything else, including `<base>` itself | empty `404` |
 
-Routing is by exact pattern only, so a site host is never served as a preview or as management, and the reverse. Startup refuses a management host that is not exactly one label under the base, or whose label starts with `prj-` or `pv-`, or that equals the base. The URLs ManyForge hands out (`siteUrl`, preview `url` and `accessUrl`) use this flat form, e.g. `https://pv-<preview-id>.<base>/?k=<10-character-code>`.
+Routing is by exact pattern only, so a site host is never served as a preview or as management, and the reverse. Startup refuses a management host that is not exactly one label under the base, or whose label starts with `prj-` or `pv-`, or that equals the base. In this layout your other services under the same base (for example `memory.<base>`) must be routed by the proxy before ManyForge, and their labels listed in `MANYFORGE_SITE_RESERVED_LABELS`, or a project could be given a slug that collides with them. The URLs ManyForge hands out (`siteUrl`, preview `url` and `accessUrl`) use this flat form, e.g. `https://pv-<preview-id>.<base>/?k=<10-character-code>`.
 
 ### Cloudflare Tunnel
 

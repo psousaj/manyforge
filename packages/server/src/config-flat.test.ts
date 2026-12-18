@@ -153,8 +153,8 @@ describe("flat layout over a real socket (env -> loadConfig -> startServer)", ()
       expect((await via("manage.forge.example", "/v1/projects", { method: "POST", headers: mgmt })).status).toBe(404);
       const created = await via("forge.example.com.br", "/v1/projects", { method: "POST", headers: mgmt });
       expect(created.status).toBe(201);
-      const project = (await created.json()) as { id: string; siteUrl: string };
-      expect(project.siteUrl).toBe(`https://prj-${project.id.slice(4)}.example.com.br/`);
+      const project = (await created.json()) as { id: string; siteUrl: string; siteShortId: string };
+      expect(project.siteUrl).toBe(`https://${project.siteShortId}.example.com.br/`);
 
       const encoded = encodeArtifactUpload({ "index.html": "<h1>flat over http</h1>" });
       const up = await via("forge.example.com.br", `/v1/projects/${project.id}/artifacts`, {
@@ -184,6 +184,55 @@ describe("flat layout over a real socket (env -> loadConfig -> startServer)", ()
       expect(pub.status).toBe(200);
       expect(await (await via(new URL(project.siteUrl).host, "/")).text()).toBe("<h1>flat over http</h1>");
       expect((await via("other.example.com.br", "/")).status).toBe(404);
+    } finally {
+      await running.stop();
+      await rm(dataRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("MANYFORGE_SITE_RESERVED_LABELS", () => {
+  test("is empty by default, and a comma-separated list is trimmed, lowercased and de-duplicated", () => {
+    expect(loadConfig(FLAT).siteReservedLabels).toEqual([]);
+    expect(loadConfig({ ...FLAT, MANYFORGE_SITE_RESERVED_LABELS: "" }).siteReservedLabels).toEqual([]);
+    expect(loadConfig({ ...FLAT, MANYFORGE_SITE_RESERVED_LABELS: "memory" }).siteReservedLabels).toEqual(["memory"]);
+    expect(loadConfig({ ...FLAT, MANYFORGE_SITE_RESERVED_LABELS: " Memory , www,api,memory " }).siteReservedLabels).toEqual(["memory", "www", "api"]);
+    expect(loadConfig({ ...NESTED, MANYFORGE_SITE_RESERVED_LABELS: "ops" }).siteReservedLabels).toEqual(["ops"]);
+  });
+
+  test("a malformed list is one problem that names the variable and never echoes the value", () => {
+    for (const value of ["a,,b", ",", "a b", "a.b", "-a", "a-", "ü", "a_b", "x".repeat(64), Array.from({ length: 201 }, (_, i) => `l${i}`).join(",")]) {
+      const found = problems({ ...FLAT, MANYFORGE_SITE_RESERVED_LABELS: value });
+      expect(found.filter((p) => p.includes("MANYFORGE_SITE_RESERVED_LABELS")), value.slice(0, 20)).toHaveLength(1);
+    }
+    expect(problems({ ...FLAT, MANYFORGE_SITE_RESERVED_LABELS: "a b" }).join(" ")).not.toContain("a b");
+  });
+
+  test("reaches the running server: a listed label is refused as a slug, an unlisted one is accepted", async () => {
+    const dataRoot = await realpath(await mkdtemp(join(tmpdir(), "manyforge-reserved-start-")));
+    await chmod(dataRoot, 0o700);
+    const printed: string[] = [];
+    const running = await startServer(
+      { ...loadConfig({ ...FLAT, MANYFORGE_DATA_ROOT: dataRoot, MANYFORGE_SITE_RESERVED_LABELS: "memory,www" }), listenPort: 0 },
+      { print: (text) => printed.push(text) },
+    );
+    try {
+      const adminToken = /mfk_[A-Za-z0-9_-]{43}/.exec(printed[0] as string)?.[0] as string;
+      const create = (slug: string) =>
+        fetch(`http://127.0.0.1:${running.port}/v1/projects`, {
+          method: "POST",
+          redirect: "manual",
+          headers: { host: "forge.example.com.br", authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ slug }),
+        });
+      for (const slug of ["memory", "Memory", "forge"]) {
+        const reply = await create(slug);
+        expect([slug, reply.status, ((await reply.json()) as { error: { code: string } }).error.code]).toEqual([slug, 422, "site_slug_reserved"]);
+      }
+      const ok = await create("meu-judoca");
+      expect(ok.status).toBe(201);
+      const project = (await ok.json()) as { siteUrl: string; siteSlug: string };
+      expect([project.siteSlug, project.siteUrl]).toEqual(["meu-judoca", "https://meu-judoca.example.com.br/"]);
     } finally {
       await running.stop();
       await rm(dataRoot, { recursive: true, force: true });

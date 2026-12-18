@@ -88,10 +88,15 @@ describe("the served pages and the English docs", () => {
     env = await setup({ domains: {} });
     const { id, token } = await createProject(env);
     const documented = [...API_MD.matchAll(/`(GET|POST|PATCH|DELETE) (\/v1\/projects\/:id\/domains[^`]*)`/g)].map((m) => [m[1] as string, m[2] as string] as const);
-    expect(documented.length).toBe(6);
+    // the six single routes, and the batch route (in the route table and in the batch section)
+    expect(documented.filter(([, route]) => !route.endsWith("/batch")).length).toBe(6);
+    expect(documented.filter(([, route]) => route === "/v1/projects/:id/domains/batch").length).toBeGreaterThanOrEqual(1);
     for (const [method, route] of documented) {
       const path = route.replace(":id", id).replace(":hostname", "www.cliente.com.br");
-      const reply = await api(env.server, path, token, method, method === "POST" && !path.endsWith("/verify") ? { hostname: "www.cliente.com.br" } : method === "PATCH" ? { primary: true } : undefined);
+      const body = path.endsWith("/batch")
+        ? { action: "verify", hostnames: ["www.cliente.com.br"] }
+        : method === "POST" && !path.endsWith("/verify") ? { hostname: "www.cliente.com.br" } : method === "PATCH" ? { primary: true } : undefined;
+      const reply = await api(env.server, path, token, method, body);
       expect([method, route, reply.json?.error?.code === "not_found"]).toEqual([method, route, false]);
     }
   });

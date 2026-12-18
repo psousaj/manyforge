@@ -10,6 +10,7 @@ import {
 } from "@manyforge/domain";
 import type { StorageDb } from "./database";
 import { deploymentTransitions, deployments, projects } from "./schema";
+import { SiteSlugError, generateSiteShortId, isSiteShortId, normalizeSiteSlug, siteSlugProblem } from "./site-id";
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 
@@ -37,7 +38,16 @@ export type StoredDeployment = {
   readonly deployment: DeploymentPreparation;
 };
 
-export type CreateProjectResult = { readonly id: string; readonly createdAt: string; readonly group: string | null; readonly name: string | null };
+export type CreateProjectResult = {
+  readonly id: string;
+  readonly createdAt: string;
+  readonly group: string | null;
+  readonly name: string | null;
+  /** The operator-chosen site host label, `null` for none. */
+  readonly siteSlug: string | null;
+  /** The generated site host label (`s-` and 12 characters); never changes. */
+  readonly siteShortId: string;
+};
 
 /** The longest project name, in Unicode code points. Migration 0028 repeats the bound. */
 export const PROJECT_NAME_MAX_LENGTH = 64;
@@ -58,7 +68,15 @@ export function normalizeProjectName(value: unknown): string | undefined {
 }
 
 /** One live project as the project listing reports it. */
-export type ListedProject = { readonly id: string; readonly createdAt: string; readonly group: string | null; readonly name: string | null };
+export type ListedProject = {
+  readonly id: string;
+  readonly createdAt: string;
+  readonly group: string | null;
+  readonly name: string | null;
+  readonly siteSlug: string | null;
+  /** `null` only for a row that predates migration 0031 (which backfills every row), so never from a migrated database. */
+  readonly siteShortId: string | null;
+};
 
 /** The shape of a project group label: 1 to 40 lowercase letters, digits and hyphens, none leading or trailing. Migration 0027 repeats it. */
 export const PROJECT_GROUP = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
@@ -113,6 +131,11 @@ export type DeploymentStoreOptions = {
   readonly generateId?: (prefix: "prj" | "dep") => string;
   /** Trusted epoch-millisecond clock for the project deletion marks; defaults to `Date.now`. */
   readonly clock?: () => number;
+  /**
+   * Site slugs the platform keeps for itself on top of the built-in list (`SITE_SLUG_RESERVED_BUILTIN`): the management host's first
+   * label and the operator's own subdomains. Lowercased here. Only new slugs are checked; one already stored is never renamed.
+   */
+  readonly siteReservedLabels?: Iterable<string>;
 };
 
 type DeploymentRow = typeof deployments.$inferSelect;
@@ -120,6 +143,16 @@ type TransitionRow = typeof deploymentTransitions.$inferSelect;
 
 export class StorageIntegrityError extends Error {
   override readonly name = "StorageIntegrityError";
+}
+
+/** Which unique index a failed write violated, or `undefined` for any other error (drizzle may wrap the driver's error as `cause`). */
+function uniqueViolation(error: unknown): "slug" | "short_id" | undefined {
+  for (let e: unknown = error, depth = 0; e instanceof Error && depth < 3; e = (e as { cause?: unknown }).cause, depth++) {
+    if (!/UNIQUE constraint failed/i.test(e.message)) continue;
+    if (/site_slug/.test(e.message)) return "slug";
+    if (/site_short_id/.test(e.message)) return "short_id";
+  }
+  return undefined;
 }
 
 function defaultGenerateId(prefix: "prj" | "dep"): string {
@@ -165,14 +198,25 @@ export class DeploymentStore {
   readonly #db: StorageDb;
   readonly #generateId: (prefix: "prj" | "dep") => string;
   readonly #clock: () => number;
+  readonly #siteReservedLabels: ReadonlySet<string>;
 
   constructor(db: StorageDb, options: DeploymentStoreOptions = {}) {
     this.#db = db;
+    this.#siteReservedLabels = new Set([...(options.siteReservedLabels ?? [])].map((label) => label.toLowerCase()));
     this.#generateId = options.generateId ?? defaultGenerateId;
     this.#clock = options.clock ?? Date.now;
   }
 
-  createProject(input: { readonly at: string; readonly group?: string | null; readonly name?: string | null }): CreateProjectResult {
+  /**
+   * Creates a project with its site short id (minted here) and, when given, its site slug. Throws `RangeError` for a malformed group or
+   * name and `SiteSlugError` for a slug that is malformed, reserved or held by another live project; nothing is written then.
+   */
+  createProject(input: {
+    readonly at: string;
+    readonly group?: string | null;
+    readonly name?: string | null;
+    readonly slug?: string | null;
+  }): CreateProjectResult {
     const group = input.group ?? null;
     if (group !== null && !isProjectGroup(group)) throw new RangeError("group is not a valid project group label");
     let name: string | null = null;
@@ -181,12 +225,77 @@ export class DeploymentStore {
       if (normalized === undefined) throw new RangeError("name is not a valid project name");
       name = normalized;
     }
-    const row = { id: this.#generateId("prj"), createdAt: input.at, group, name };
-    // Without a group or a name, only the two columns every schema version has: the deletion marks (migration 0025), the group (0027) and
-    // the name (0028) start NULL.
-    if (group === null && name === null) this.#db.run(sql`INSERT INTO projects (id, created_at) VALUES (${row.id}, ${row.createdAt})`);
-    else this.#db.run(sql`INSERT INTO projects (id, created_at, group_label, name) VALUES (${row.id}, ${row.createdAt}, ${group}, ${name})`);
-    return row;
+    const siteSlug = input.slug === undefined || input.slug === null ? null : this.#checkedSlug(input.slug);
+    const id = this.#generateId("prj");
+    // A collision of the 62-bit short id is astronomically unlikely, but it is retried (a fresh draw each time) rather than surfaced.
+    for (let attempt = 0; ; attempt++) {
+      const siteShortId = generateSiteShortId();
+      try {
+        this.#db.run(
+          sql`INSERT INTO projects (id, created_at, group_label, name, site_short_id, site_slug) VALUES (${id}, ${input.at}, ${group}, ${name}, ${siteShortId}, ${siteSlug})`,
+        );
+        return { id, createdAt: input.at, group, name, siteSlug, siteShortId };
+      } catch (error) {
+        const violated = uniqueViolation(error);
+        if (violated === "slug") throw new SiteSlugError("taken");
+        if (violated !== "short_id" || attempt >= 8) throw error;
+      }
+    }
+  }
+
+  /** The normalized slug, or the `SiteSlugError` that says why it cannot be used. */
+  #checkedSlug(value: unknown): string {
+    const problem = siteSlugProblem(value, this.#siteReservedLabels);
+    if (problem === "format") throw new SiteSlugError("invalid");
+    if (problem === "reserved") throw new SiteSlugError("reserved");
+    return normalizeSiteSlug(value) as string;
+  }
+
+  /**
+   * Sets (a slug) or clears (`null`) the site slug of a live project. The slug is lowercased and validated (`SiteSlugError`
+   * `invalid` or `reserved`); a slug held by another live project is `taken` (the unique index decides, so concurrent writers cannot
+   * both win). Setting the slug the project already has succeeds. `false` for an unknown project or one that is being deleted or is
+   * deleted. A slug a project gave up, or lost by being deleted, is free for anyone at once.
+   */
+  setSiteSlug(projectId: string, slug: string | null): boolean {
+    const stored = slug === null ? null : this.#checkedSlug(slug);
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return false;
+    try {
+      return (
+        this.#db
+          .update(projects)
+          .set({ siteSlug: stored })
+          .where(and(eq(projects.id, projectId), isNull(projects.deletingAt)))
+          .returning({ id: projects.id })
+          .all().length > 0
+      );
+    } catch (error) {
+      if (uniqueViolation(error) === "slug") throw new SiteSlugError("taken");
+      throw error;
+    }
+  }
+
+  /** The site slug and short id of a project (live or not), or `undefined` for an unknown or malformed id. */
+  siteHosts(projectId: string): { readonly slug: string | null; readonly shortId: string } | undefined {
+    if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return undefined;
+    const row = this.#db
+      .select({ slug: projects.siteSlug, shortId: projects.siteShortId })
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .get();
+    return row === undefined || row.shortId === null ? undefined : { slug: row.slug, shortId: row.shortId };
+  }
+
+  /**
+   * The id of the LIVE project whose site host label is `label` (a site short id or a slug), or `undefined`: an unknown label, a label of
+   * a project that is being deleted or is deleted, and anything that is not a well-formed label are all the same answer. The legacy
+   * `prj-<uuid>` label is not handled here (it carries the project id itself).
+   */
+  resolveSiteLabel(label: string): string | undefined {
+    if (typeof label !== "string" || label.length === 0 || label.length > 63) return undefined;
+    const column = isSiteShortId(label) ? projects.siteShortId : projects.siteSlug;
+    if (column === projects.siteSlug && normalizeSiteSlug(label) !== label) return undefined;
+    return this.#db.select({ id: projects.id }).from(projects).where(and(eq(column, label), isNull(projects.deletingAt))).get()?.id;
   }
 
   /**
@@ -221,7 +330,7 @@ export class DeploymentStore {
   getProject(projectId: string): ListedProject | undefined {
     if (typeof projectId !== "string" || projectId.length === 0 || projectId.length > 128) return undefined;
     return this.#db
-      .select({ id: projects.id, createdAt: projects.createdAt, group: projects.groupLabel, name: projects.name })
+      .select({ id: projects.id, createdAt: projects.createdAt, group: projects.groupLabel, name: projects.name, siteSlug: projects.siteSlug, siteShortId: projects.siteShortId })
       .from(projects)
       .where(and(eq(projects.id, projectId), isNull(projects.deletingAt)))
       .get();
@@ -240,7 +349,7 @@ export class DeploymentStore {
         ? live
         : and(live, or(lt(projects.createdAt, after.createdAt), and(eq(projects.createdAt, after.createdAt), lt(projects.id, after.id))));
     return this.#db
-      .select({ id: projects.id, createdAt: projects.createdAt, group: projects.groupLabel, name: projects.name })
+      .select({ id: projects.id, createdAt: projects.createdAt, group: projects.groupLabel, name: projects.name, siteSlug: projects.siteSlug, siteShortId: projects.siteShortId })
       .from(projects)
       .where(where)
       .orderBy(desc(projects.createdAt), desc(projects.id))

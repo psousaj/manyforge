@@ -189,8 +189,13 @@ export type ServerConfig = {
   readonly hostLayout: HostLayout;
   /** Previews are served at `<id>.preview.<previewBaseDomain>` (flat: `pv-<id>.<previewBaseDomain>`). */
   readonly previewBaseDomain: string;
-  /** Production sites are served at `prj-<uuid>.<siteBaseDomain>`. */
+  /** Production sites are served at `<site slug | s-<id> | prj-<uuid>>.<siteBaseDomain>`. */
   readonly siteBaseDomain: string;
+  /**
+   * `MANYFORGE_SITE_RESERVED_LABELS`: lowercase host labels no project may take as its site slug, on top of the built-in list and the
+   * management host's first label (the operator's other subdomains of the shared base domain, for example `memory`).
+   */
+  readonly siteReservedLabels?: readonly string[];
   /** HMAC key for preview access tokens and cookies, at least 32 bytes. */
   readonly previewSecret: Uint8Array;
   readonly listenAddress: string;
@@ -313,6 +318,7 @@ const KNOWN = new Set([
   "MANYFORGE_BASE_DOMAIN",
   "MANYFORGE_PREVIEW_BASE_DOMAIN",
   "MANYFORGE_SITE_BASE_DOMAIN",
+  "MANYFORGE_SITE_RESERVED_LABELS",
   "MANYFORGE_PREVIEW_SECRET",
   "MANYFORGE_LISTEN_ADDRESS",
   "MANYFORGE_LISTEN_PORT",
@@ -405,6 +411,19 @@ function readTls(
 
 
 const MAX_PROXIES = 64;
+const MAX_SITE_RESERVED_LABELS = 200;
+
+/** `MANYFORGE_SITE_RESERVED_LABELS` (empty = unset): comma-separated host labels, trimmed and lowercased; each one a valid DNS label. */
+function readSiteReservedLabels(env: Readonly<Record<string, string | undefined>>, problems: string[]): readonly string[] {
+  const text = env.MANYFORGE_SITE_RESERVED_LABELS;
+  if (text === undefined || text === "") return Object.freeze([]);
+  const items = text.split(",").map((item) => item.trim().toLowerCase());
+  if (items.length > MAX_SITE_RESERVED_LABELS || items.some((item) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(item))) {
+    problems.push(`MANYFORGE_SITE_RESERVED_LABELS must be a comma-separated list of 1-${MAX_SITE_RESERVED_LABELS} DNS labels (letters, digits and hyphens)`);
+    return Object.freeze([]);
+  }
+  return Object.freeze([...new Set(items)]);
+}
 const MAX_ALLOWED_ORIGINS = 16;
 
 /** Same rule and message as the auth config, so the two never disagree and duplicate problems collapse. */
@@ -865,6 +884,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
   }
 
   const trustedProxies = readTrustedProxies(env, problems);
+  const siteReservedLabels = readSiteReservedLabels(env, problems);
   const mcp = readMcp(env, problems);
 
   const data = readDataEnabled(env);
@@ -931,6 +951,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
     managementHost,
     previewBaseDomain,
     siteBaseDomain,
+    siteReservedLabels,
     previewSecret,
     listenAddress,
     listenPort,

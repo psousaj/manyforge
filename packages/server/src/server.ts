@@ -29,8 +29,8 @@ import {
   createPreviewGateway,
   createProductionGateway,
   parsePreviewHost,
-  parseSiteHost,
   projectSiteLabel,
+  siteHostLabel,
   splitRequestTarget,
   type AuthRoutes,
   type HostLayout,
@@ -103,6 +103,8 @@ export type CreateServerOptions = TuningOptions & {
   readonly config: Pick<ServerConfig, "mode" | "managementHost" | "previewBaseDomain" | "siteBaseDomain" | "previewSecret"> & {
     /** Defaults to `nested`. In `flat`, previews, sites and management share one base domain. */
     readonly hostLayout?: HostLayout;
+    /** Host labels no project may take as its site slug (`MANYFORGE_SITE_RESERVED_LABELS`); the management host's first label is always reserved too. */
+    readonly siteReservedLabels?: readonly string[];
   };
   readonly storage: Storage;
   readonly artifacts: AnyArtifactStore;
@@ -248,7 +250,10 @@ export function createServer(options: CreateServerOptions): Server {
     return row === undefined || !row.enabled || row.state !== "ready";
   };
 
-  const projects = new DeploymentStore(storage.db);
+  // The management host's first label is a platform name whatever the layout: no site may ever be given that label.
+  const projects = new DeploymentStore(storage.db, {
+    siteReservedLabels: [...(config.siteReservedLabels ?? []), config.managementHost.toLowerCase().split(".")[0] as string],
+  });
   const tokens = new TokenStore(storage.db, { clock });
   // New previews' ids are kept sealed (never in the clear) so the operator dashboard can list them; the key derives from the preview
   // secret (HKDF info `mf-preview-id-v1`). A secret under 32 bytes is refused here, loudly, with a TypeError at startup (the
@@ -359,6 +364,8 @@ export function createServer(options: CreateServerOptions): Server {
     managementHost: config.managementHost,
     previewBaseDomain: config.previewBaseDomain,
     ...(dynamic !== undefined ? { dynamic } : {}),
+    // A site slug or short id resolves to its live project (the legacy `prj-<uuid>` label needs no lookup).
+    resolveSiteLabel: (label: string) => projects.resolveSiteLabel(label),
     // A customer's own domain serves the same site as its `prj-` host; only an active, serving domain resolves.
     ...(domainService !== undefined
       ? {
@@ -522,7 +529,9 @@ export function createServer(options: CreateServerOptions): Server {
       return app.handle(request);
     }
     if (parsePreviewHost(authority, config.previewBaseDomain, layout) !== undefined) return previewGateway.fetch(request, peer);
-    if (parseSiteHost(authority, config.siteBaseDomain) !== undefined) return productionGateway.fetch(request, peer);
+    // Any single label under the site base domain is a site host candidate (a slug, a short id or the legacy `prj-` label): the gateway
+    // answers the same empty 404 for every label that names no live project, so no label is distinguishable from another by its reply.
+    if (siteHostLabel(authority, config.siteBaseDomain) !== undefined) return productionGateway.fetch(request, peer);
     // A customer's own domain (issue #15), after every platform pattern: those are reserved, so a custom host can never be one.
     const custom = domainService?.resolve(authority);
     if (custom?.kind === "serve") return productionGateway.fetch(request, peer);
@@ -544,6 +553,7 @@ export function createServer(options: CreateServerOptions): Server {
       previewBaseDomain: config.previewBaseDomain,
       siteBaseDomain: config.siteBaseDomain,
       projects,
+      siteLabels: projects,
       previews,
       // Only when ManyForge's own Caddy issues the certificates; with Cloudflare for SaaS the edge holds them.
       ...(domainService !== undefined && options.domains?.provider.name === "caddy" ? { customDomains: domainService } : {}),
@@ -642,6 +652,7 @@ async function startAuth(
   }
   const crypto = createAuthCrypto({ masterKey: auth.authKey });
   const store = new ProjectAuthStore(storage.db);
+  const siteStore = new DeploymentStore(storage.db);
   const provisioner = new AuthProvisioner({
     config: auth,
     store,
@@ -656,10 +667,12 @@ async function startAuth(
       provisioner,
       crypto,
       siteOrigin: (projectId) => {
-        const label = projectSiteLabel(projectId);
-        if (label === undefined) return undefined;
-        // The project's active primary custom domain, when it has one, is the origin its auth is configured for.
-        return customOrigin(projectId) ?? `https://${label}.${config.siteBaseDomain}`;
+        const legacy = projectSiteLabel(projectId);
+        if (legacy === undefined) return undefined;
+        // The project's active primary custom domain, when it has one, is the origin its auth is configured for; otherwise its canonical
+        // site host (the slug, else the short id; the legacy label only for a row that has neither).
+        const hosts = siteStore.siteHosts(projectId);
+        return customOrigin(projectId) ?? `https://${hosts?.slug ?? hosts?.shortId ?? legacy}.${config.siteBaseDomain}`;
       },
     });
   } catch (error) {

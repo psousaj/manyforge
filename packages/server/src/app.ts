@@ -47,7 +47,7 @@ import {
   type AuthProvisioner,
   type ProvisionError,
 } from "@manyforge/auth-service";
-import { previewHostname, projectSiteLabel, type HostLayout } from "@manyforge/gateway";
+import { previewHostname, projectSiteLabel, projectSiteLabels, type HostLayout } from "@manyforge/gateway";
 import {
   AUTH_PROVIDERS,
   MAX_HISTORY_LIMIT,
@@ -56,12 +56,14 @@ import {
   ENV_SCOPES,
   isPreviewId,
   isProjectGroup,
+  SiteSlugError,
   normalizeProjectName,
   type AppDatabaseRow,
   type AppDatabaseScope,
   type ArtifactRuntimeStore,
   type AuthProvider,
   type EnvScope,
+  type EnvSetEntry,
   type EnvView,
   type ProjectAppDatabaseStore,
   type ProjectEnvStore,
@@ -124,6 +126,9 @@ const ROLLOUT_ID = /^rol_[A-Za-z0-9_-]{1,36}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const JSON_BODY_LIMIT = 16 * 1024;
 /** 64 values of up to 32 KiB each, plus JSON overhead and some escaping. Only the env route reads this much JSON. */
+/** The batch routes take 1 to this many items, and each item is at most this many characters (a host name is at most 253). */
+const MAX_BATCH_ITEMS = 50;
+const MAX_BATCH_ITEM_LENGTH = 256;
 const ENV_BODY_LIMIT = 2_500_000;
 const JSON_BODY_TIMEOUT_MS = 10_000;
 /** Printable ASCII without spaces: what real OAuth client ids and secrets are made of. */
@@ -194,6 +199,8 @@ export type ManagementDeps = {
     | "projectName"
     | "listProjects"
     | "getProject"
+    | "setSiteSlug"
+    | "siteHosts"
   >;
   readonly tokens: Pick<TokenStore, "authenticate" | "issueProjectToken" | "revokeForProject">;
   readonly previews: Pick<PreviewStore, "create" | "deleteForProject" | "deleteForProjectGeneration" | "resolve" | "generationForProject" | "createAccessCode" | "revokeAccessCodes" | "retireAllForProject" | "listForProject">;
@@ -390,6 +397,17 @@ function nameField(body: Record<string, unknown>): string | null | undefined {
   return name;
 }
 
+/**
+ * A site slug from a request body: a string for the store to validate (lowercased, shape and reserved names: 422 `site_slug_invalid` or
+ * `site_slug_reserved`) or `null` to clear it. Absent is `undefined`. Anything that is not a string or null is a 400.
+ */
+function slugField(body: Record<string, unknown>): string | null | undefined {
+  if (!Object.hasOwn(body, "slug")) return undefined;
+  const value = body.slug;
+  if (value === null || typeof value === "string") return value;
+  throw new ApiError(400, "invalid_request", "slug must be null or a string");
+}
+
 /** Optional boolean flag: absent means false; anything but a JSON boolean is a 400 (never coerced). */
 function optionalFlag(body: Record<string, unknown>, key: string): boolean {
   if (!Object.hasOwn(body, key)) return false;
@@ -427,13 +445,21 @@ function releaseError(error: ReleaseChangeError): ApiError {
   }
 }
 
-/** The scopes of a view as the API reports them: names, never a value, a length or a fingerprint. */
+/**
+ * The scopes of a view as the API reports them: `names`, and `variables` with each variable's `secret` flag and, only when it is not
+ * secret, its value. A secret value, its length or a fingerprint are never reported. A managed name (the app database's `DATABASE_URL`)
+ * is listed in `variables` as secret, after the stored ones.
+ */
 function envScopes(view: EnvView, managed: Partial<Record<EnvScope, readonly string[]>> = {}) {
   return ENV_SCOPES.map((scope) => ({
     scope,
     revision: view[scope].revision,
     updatedAt: view[scope].updatedAt === null ? null : iso(view[scope].updatedAt),
     names: [...view[scope].names],
+    variables: [
+      ...view[scope].variables.map((v) => (v.secret ? { name: v.name, secret: true } : { name: v.name, secret: false, value: v.value as string })),
+      ...(managed[scope] ?? []).filter((name) => !view[scope].names.includes(name)).map((name) => ({ name, secret: true })),
+    ],
     ...(managed[scope] !== undefined && (managed[scope] as readonly string[]).length > 0 ? { managed: [...(managed[scope] as readonly string[])] } : {}),
   }));
 }
@@ -446,8 +472,9 @@ const invalidEnvBody = (message: string) => new ApiError(400, "invalid_request",
 function parseEnvChange(body: Record<string, unknown>): {
   readonly requested: "preview" | "production" | "both";
   readonly scopes: readonly EnvScope[];
-  readonly set: Record<string, string>;
+  readonly set: Record<string, EnvSetEntry>;
   readonly unset: string[];
+  readonly secret: string[];
   readonly expectedRevision: Partial<Record<EnvScope, number>> | undefined;
   readonly apply: boolean | undefined;
 } {
@@ -459,10 +486,28 @@ function parseEnvChange(body: Record<string, unknown>): {
 
   const rawSet = body.set ?? {};
   if (typeof rawSet !== "object" || rawSet === null || Array.isArray(rawSet)) throw invalidEnvBody("set must be an object of names to text values");
-  const set: Record<string, string> = Object.create(null) as Record<string, string>;
+  const set: Record<string, EnvSetEntry> = Object.create(null) as Record<string, EnvSetEntry>;
   for (const [name, value] of Object.entries(rawSet)) {
-    if (typeof value !== "string") throw invalidEnvBody("every value in set must be text");
-    set[name] = value;
+    if (typeof value === "string") {
+      set[name] = value;
+      continue;
+    }
+    if (typeof value !== "object" || value === null || Array.isArray(value)) throw invalidEnvBody("every value in set must be text or an object with value and secret");
+    const entry = value as Record<string, unknown>;
+    if (Object.keys(entry).some((key) => key !== "value" && key !== "secret")) throw invalidEnvBody("a set entry object has only value and secret");
+    if (typeof entry.value !== "string") throw invalidEnvBody("the value of a set entry must be text");
+    if (typeof entry.secret !== "boolean") throw invalidEnvBody("the secret of a set entry must be a boolean");
+    set[name] = { value: entry.value, secret: entry.secret };
+  }
+
+  // `secret` marks existing variables secret without a value. There is deliberately no way to make a variable non-secret from here:
+  // that needs the new value (`set` with secret false), because the server never reveals an old secret value.
+  const rawSecret = body.secret ?? {};
+  if (typeof rawSecret !== "object" || rawSecret === null || Array.isArray(rawSecret)) throw invalidEnvBody("secret must be an object of names to true");
+  const secret: string[] = [];
+  for (const [name, flag] of Object.entries(rawSecret)) {
+    if (flag !== true) throw invalidEnvBody("secret can only mark variables secret (true); to make one non-secret, set it with its value and secret false");
+    secret.push(name);
   }
 
   const rawUnset = body.unset ?? [];
@@ -489,7 +534,7 @@ function parseEnvChange(body: Record<string, unknown>): {
     }
   }
   if (body.apply !== undefined && typeof body.apply !== "boolean") throw invalidEnvBody("apply must be a boolean");
-  return { requested, scopes, set, unset, expectedRevision, apply: body.apply as boolean | undefined };
+  return { requested, scopes, set, unset, secret, expectedRevision, apply: body.apply as boolean | undefined };
 }
 
 /** Fixed reason codes only: nothing from PostgreSQL or the request. */
@@ -919,8 +964,10 @@ export function createManagementApp(deps: ManagementDeps) {
     if (deps.auth === undefined) {
       throw new ApiError(503, "auth_unavailable", "ManyForge Auth is not configured on this server");
     }
-    // The site's origin is its active primary custom domain when it has one (the host Better Auth is configured for), else the project host.
-    return { admin: deps.auth, siteOrigin: deps.domains?.primaryOrigin(projectId) ?? `https://${label}.${deps.siteBaseDomain}` };
+    // The site's origin is its active primary custom domain when it has one (the host Better Auth is configured for), else the project's
+    // canonical site host (its slug, else its short id).
+    const hosts = projects.siteHosts(projectId);
+    return { admin: deps.auth, siteOrigin: deps.domains?.primaryOrigin(projectId) ?? `https://${hosts?.slug ?? hosts?.shortId ?? label}.${deps.siteBaseDomain}` };
   }
 
   /** The public view of a project's auth: never a secret, only ids and fixed codes. */
@@ -967,10 +1014,34 @@ export function createManagementApp(deps: ManagementDeps) {
     }
   }
 
-  const siteUrl = (projectId: string): string | null => {
-    const label = projectSiteLabel(projectId);
-    return label === undefined ? null : `https://${label}.${deps.siteBaseDomain}/`;
+  /** The host labels a project's site answers at, canonical first: its slug, its short id, the legacy `prj-` label. */
+  const siteLabelsOf = (projectId: string): { readonly labels: string[]; readonly slug: string | null; readonly shortId: string | null } => {
+    const hosts = projects.siteHosts(projectId);
+    const slug = hosts?.slug ?? null;
+    const shortId = hosts?.shortId ?? null;
+    return { labels: projectSiteLabels(projectId, { slug, shortId }), slug, shortId };
   };
+
+  /** The canonical production URL (the slug's when the project has one, else the short id's), `null` for a project with no site host. */
+  const siteUrl = (projectId: string): string | null => {
+    const first = siteLabelsOf(projectId).labels[0];
+    return first === undefined ? null : `https://${first}.${deps.siteBaseDomain}/`;
+  };
+
+  /** Everything a project response says about the site's hosts (the contract is in docs/api.md). */
+  const siteInfo = (projectId: string) => {
+    const { labels, slug, shortId } = siteLabelsOf(projectId);
+    const urls = labels.map((label) => `https://${label}.${deps.siteBaseDomain}/`);
+    return { siteUrl: urls[0] ?? null, siteSlug: slug, siteShortId: shortId, siteUrls: urls };
+  };
+
+  /** The fixed API error of a site slug that cannot be stored. */
+  const siteSlugError = (error: SiteSlugError): ApiError =>
+    error.code === "taken"
+      ? new ApiError(409, "site_slug_taken", "another project already uses this site slug")
+      : error.code === "reserved"
+        ? new ApiError(422, "site_slug_reserved", "this site slug is reserved for the platform")
+        : new ApiError(422, "site_slug_invalid", "the site slug is not valid");
 
   const releaseBody = (result: Extract<ReleaseChangeResult, { ok: true }>) => ({
     digest: result.release.digest,
@@ -1002,6 +1073,100 @@ export function createManagementApp(deps: ManagementDeps) {
       throw new ApiError(404, "preview_not_found", "preview not found");
     }
     return resolved;
+  }
+
+  // The per-item operations of the single-item routes. The batch routes call exactly these, so an item can never get a weaker check
+  // than the same call made alone: same lookups, same errors, same side effects. Each throws an `ApiError` (or lets an internal
+  // error through) and takes the project id the caller was already authorized for.
+
+  /** Deletes a preview of the project and retires its instance. 404 `preview_not_found` for an unknown or foreign one. */
+  async function deletePreviewOf(projectId: string, previewId: string): Promise<void> {
+    const generationId = previews.generationForProject(projectId, previewId);
+    // Matches the project and ignores expiry, so an expired preview can still be revoked.
+    if (generationId === undefined || !previews.deleteForProjectGeneration(projectId, previewId, generationId)) {
+      throw new ApiError(404, "preview_not_found", "preview not found");
+    }
+    // The instance goes with its preview. The preview is already gone, so a failure here is the operator's
+    // to see (the supervisor also retires it when the lifetime ends), not the agent's.
+    if (deps.hosting !== undefined) {
+      try {
+        await deps.hosting.supervisor.previewDeleted(previewId, generationId);
+      } catch (error) {
+        deps.onInternalError(error);
+      }
+    }
+  }
+
+  function revokePreviewAccessOf(projectId: string, previewId: string): void {
+    ownPreview(projectId, previewId);
+    previews.revokeAccessCodes(previewId);
+  }
+
+  /** Brings back a paused or failed dynamic preview, through the supervisor (which applies the preview start rate limit). */
+  async function restartPreviewOf(projectId: string, previewId: string): Promise<{ readonly started: boolean; readonly state: string }> {
+    requireEnabled();
+    const hosting = requireHosting();
+    ownPreview(projectId, previewId);
+    const started = await hosting.supervisor.restartPreview(previewId);
+    if (!started.ok) throw previewStartFailure(started);
+    const state = started.state === "starting" ? "starting" : previewInstanceState(hosting, previewId);
+    return { started: started.state === "starting", state };
+  }
+
+  /** Sets (or clears) the group of a live project. 404 for an unknown or deleted one. */
+  function setGroupOf(projectId: string, group: string | null): void {
+    if (!PROJECT_ID.test(projectId) || !projects.projectExists(projectId)) throw notFound();
+    if (!projects.setProjectGroup(projectId, group)) throw notFound();
+  }
+
+  function removeAuthProviderOf(projectId: string, provider: string): void {
+    const { admin } = authAdminFor(projectId);
+    // Idempotent: removing a provider that is not configured is still a success (and changes nothing).
+    admin.store.removeProvider(projectId, providerParam(provider));
+  }
+
+  /**
+   * The batch routes: `{<items>: string[]}` of 1 to 50 distinct strings. Anything else is a request-level 400 before any item runs.
+   * Case-insensitive for host names (`DNS names are`).
+   */
+  function batchItems(body: Record<string, unknown>, key: string, options: { readonly caseInsensitive?: boolean } = {}): string[] {
+    const value = body[key];
+    if (!Array.isArray(value) || value.length < 1 || value.length > MAX_BATCH_ITEMS) {
+      throw new ApiError(400, "invalid_request", `${key} must be a list of 1 to ${MAX_BATCH_ITEMS} items`);
+    }
+    const seen = new Set<string>();
+    for (const item of value) {
+      if (typeof item !== "string" || item.length < 1 || item.length > MAX_BATCH_ITEM_LENGTH) {
+        throw new ApiError(400, "invalid_request", `every item of ${key} must be a string of 1 to ${MAX_BATCH_ITEM_LENGTH} characters`);
+      }
+      const identity = options.caseInsensitive === true ? item.toLowerCase() : item;
+      if (seen.has(identity)) throw new ApiError(400, "invalid_request", `${key} must not contain duplicates`);
+      seen.add(identity);
+    }
+    return value as string[];
+  }
+
+  /**
+   * Runs `run` for each item, one after the other and in request order (so a rate limit or a capacity budget is spent in the order
+   * the caller asked, and the answer is deterministic). Not atomic: an item that fails does not stop or undo the others. A failure
+   * is the item's `error: {code, message}` (the same fixed code and message the single route would answer, never the name or value
+   * of anything); an internal error is reported to the operator and the item gets `internal_error`.
+   */
+  async function runBatch(items: readonly string[], run: (item: string) => unknown): Promise<Response> {
+    const results: { id: string; ok: boolean; error?: { code: string; message: string } }[] = [];
+    for (const id of items) {
+      try {
+        await run(id);
+        results.push({ id, ok: true });
+      } catch (error) {
+        if (error instanceof ApiError) results.push({ id, ok: false, error: { code: error.code, message: error.message } });
+        else {
+          deps.onInternalError(error);
+          results.push({ id, ok: false, error: { code: "internal_error", message: "internal error" } });
+        }
+      }
+    }
+    return json(200, { results });
   }
 
   /** The public URL and the `?k=` access link of a preview whose short access code is `code`. */
@@ -1215,29 +1380,50 @@ export function createManagementApp(deps: ManagementDeps) {
         }
         // The body is optional (it always was empty): only `group` and `name` may be given, validated before anything is created.
         const hasBody = request.body !== null && request.headers.get("content-length") !== "0";
-        const fields = hasBody ? await readJsonObject(request, ["group", "name"]) : undefined;
+        const fields = hasBody ? await readJsonObject(request, ["group", "name", "slug"]) : undefined;
         const group = fields === undefined ? undefined : groupField(fields, false);
         const name = fields === undefined ? undefined : nameField(fields);
+        const slug = fields === undefined ? undefined : slugField(fields);
         // The remote MCP endpoint calls this in-process with an `mfi_` credential and never uses the
         // project token (its grant already works for the project), so it can ask for none. The option
         // exists only for that internal credential: from anyone else the header is ignored.
         const secret = parseBearer(request);
         const withoutToken = secret?.startsWith("mfi_") === true && request.headers.get("x-manyforge-internal") === "no-project-token";
         // Project and token are created together or not at all.
-        const created = deps.storage.sqlite
-          .transaction(() => {
-            const project = projects.createProject({
-              at: iso(deps.now()),
-              ...(group !== undefined ? { group } : {}),
-              ...(name !== undefined ? { name } : {}),
-            });
-            if (withoutToken) return { id: project.id, createdAt: project.createdAt, group: project.group, name: project.name };
-            const issued = tokens.issueProjectToken(project.id);
-            if (!issued.ok) throw new Error("project vanished inside its own transaction");
-            return { id: project.id, token: issued.secret, createdAt: project.createdAt, group: project.group, name: project.name };
-          })
-          .immediate();
-        return json(201, { ...created, siteUrl: siteUrl(created.id) });
+        let created;
+        try {
+          created = deps.storage.sqlite
+            .transaction(() => {
+              const project = projects.createProject({
+                at: iso(deps.now()),
+                ...(group !== undefined ? { group } : {}),
+                ...(name !== undefined ? { name } : {}),
+                ...(slug !== undefined ? { slug } : {}),
+              });
+              if (withoutToken) return { id: project.id, createdAt: project.createdAt, group: project.group, name: project.name };
+              const issued = tokens.issueProjectToken(project.id);
+              if (!issued.ok) throw new Error("project vanished inside its own transaction");
+              return { id: project.id, token: issued.secret, createdAt: project.createdAt, group: project.group, name: project.name };
+            })
+            .immediate();
+        } catch (error) {
+          throw error instanceof SiteSlugError ? siteSlugError(error) : error;
+        }
+        return json(201, { ...created, ...siteInfo(created.id) });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/batch",
+      async ({ request }) => {
+        // Admin only, like the single `PATCH /v1/projects/:id` it repeats: an admin token (never a project token).
+        if (authenticate(request).kind !== "admin") throw new ApiError(403, "forbidden", "an admin token is required");
+        const body = await readJsonObject(request, ["action", "projectIds", "group"]);
+        if (body.action !== "set_group") throw new ApiError(400, "invalid_request", "action must be set_group");
+        const projectIds = batchItems(body, "projectIds");
+        const group = groupField(body, true) as string | null;
+        return runBatch(projectIds, (id) => setGroupOf(id, group));
       },
       { parse: "none" },
     )
@@ -1246,26 +1432,41 @@ export function createManagementApp(deps: ManagementDeps) {
       "/v1/projects/:id",
       async ({ request, params }) => {
         // Authorized like project creation (an admin credential, never a project token). Only labels can change: the group (it identifies
-        // several independent projects together for resource accounting and gives them nothing in common) and the display name.
+        // several independent projects together for resource accounting and gives them nothing in common), the display name and the
+        // site slug (the friendly host label of the production site; see docs/api.md).
         if (authenticate(request).kind !== "admin") throw new ApiError(403, "forbidden", "an admin token is required");
         if (!PROJECT_ID.test(params.id) || !projects.projectExists(params.id)) throw notFound();
-        const body = await readJsonObject(request, ["group", "name"]);
+        const body = await readJsonObject(request, ["group", "name", "slug"]);
         const group = groupField(body, false);
         const name = nameField(body);
-        if (group === undefined && name === undefined) {
-          throw new ApiError(400, "invalid_request", "provide group (a lowercase slug, or null to clear it) and/or name (1 to 64 characters, or null to clear it)");
+        const slug = slugField(body);
+        if (group === undefined && name === undefined && slug === undefined) {
+          throw new ApiError(
+            400,
+            "invalid_request",
+            "provide group (a lowercase slug, or null to clear it), name (1 to 64 characters, or null to clear it) and/or slug (the site host label, or null to clear it)",
+          );
         }
-        // Both labels change together or not at all. A project deleted since the check above is refused here as well (the store only
-        // updates a live project).
-        const changed = deps.storage.sqlite
-          .transaction(() => {
-            if (group !== undefined && !projects.setProjectGroup(params.id, group)) return false;
-            if (name !== undefined && !projects.setProjectName(params.id, name)) return false;
-            return true;
-          })
-          .immediate();
+        const slugBefore = projects.siteHosts(params.id)?.slug ?? null;
+        // The labels change together or not at all (a slug that is invalid, reserved or taken leaves the group and the name as they were).
+        // A project deleted since the check above is refused here as well (the store only updates a live project).
+        let changed: boolean;
+        try {
+          changed = deps.storage.sqlite
+            .transaction(() => {
+              if (group !== undefined && !projects.setProjectGroup(params.id, group)) return false;
+              if (name !== undefined && !projects.setProjectName(params.id, name)) return false;
+              if (slug !== undefined && !projects.setSiteSlug(params.id, slug)) return false;
+              return true;
+            })
+            .immediate();
+        } catch (error) {
+          throw error instanceof SiteSlugError ? siteSlugError(error) : error;
+        }
         if (!changed) throw notFound();
-        return json(200, { id: params.id, group: projects.projectGroup(params.id), name: projects.projectName(params.id) });
+        // The project's auth instance is built for its canonical site origin; when the slug (and so the origin) changed it must be rebuilt.
+        if ((projects.siteHosts(params.id)?.slug ?? null) !== slugBefore) void deps.auth?.retire?.(params.id).catch(() => undefined);
+        return json(200, { id: params.id, group: projects.projectGroup(params.id), name: projects.projectName(params.id), ...siteInfo(params.id) });
       },
       { parse: "none" },
     )
@@ -1285,7 +1486,7 @@ export function createManagementApp(deps: ManagementDeps) {
             name: project.name,
             group: project.group,
             createdAt: project.createdAt,
-            siteUrl: siteUrl(project.id),
+            ...siteInfo(project.id),
             // What production serves right now; null until something is published.
             live: live === undefined ? null : { digest: live.digest, seq: live.seq, at: iso(live.at) },
           };
@@ -1478,11 +1679,30 @@ export function createManagementApp(deps: ManagementDeps) {
     )
 
     .post(
+      "/v1/projects/:id/previews/batch",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const body = await readJsonObject(request, ["action", "previewIds"]);
+        const action = body.action;
+        if (action !== "delete" && action !== "revoke_access" && action !== "restart") {
+          throw new ApiError(400, "invalid_request", "action must be delete, revoke_access or restart");
+        }
+        const previewIds = batchItems(body, "previewIds");
+        const projectId = params.id;
+        return runBatch(previewIds, async (previewId) => {
+          if (action === "delete") await deletePreviewOf(projectId, previewId);
+          else if (action === "revoke_access") revokePreviewAccessOf(projectId, previewId);
+          else await restartPreviewOf(projectId, previewId);
+        });
+      },
+      { parse: "none" },
+    )
+
+    .post(
       "/v1/projects/:id/previews/:previewId/revoke-access",
       ({ request, params }) => {
         authorizeProject(request, params.id);
-        ownPreview(params.id, params.previewId);
-        previews.revokeAccessCodes(params.previewId);
+        revokePreviewAccessOf(params.id, params.previewId);
         return json(200, { previewId: params.previewId, revoked: true });
       },
       { parse: "none" },
@@ -1492,13 +1712,8 @@ export function createManagementApp(deps: ManagementDeps) {
       "/v1/projects/:id/previews/:previewId/restart",
       async ({ request, params }) => {
         authorizeProject(request, params.id);
-        requireEnabled();
-        const hosting = requireHosting();
-        ownPreview(params.id, params.previewId);
-        const started = await hosting.supervisor.restartPreview(params.previewId);
-        if (!started.ok) throw previewStartFailure(started);
-        const state = started.state === "starting" ? "starting" : previewInstanceState(hosting, params.previewId);
-        return json(started.state === "starting" ? 202 : 200, { previewId: params.previewId, instance: { state } });
+        const restarted = await restartPreviewOf(params.id, params.previewId);
+        return json(restarted.started ? 202 : 200, { previewId: params.previewId, instance: { state: restarted.state } });
       },
       { parse: "none" },
     )
@@ -1507,20 +1722,7 @@ export function createManagementApp(deps: ManagementDeps) {
       "/v1/projects/:id/previews/:previewId",
       async ({ request, params }) => {
         authorizeProject(request, params.id);
-        const generationId = previews.generationForProject(params.id, params.previewId);
-        // Matches the project and ignores expiry, so an expired preview can still be revoked.
-        if (generationId === undefined || !previews.deleteForProjectGeneration(params.id, params.previewId, generationId)) {
-          throw new ApiError(404, "preview_not_found", "preview not found");
-        }
-        // The instance goes with its preview. The preview is already gone, so a failure here is the operator's
-        // to see (the supervisor also retires it when the lifetime ends), not the agent's.
-        if (deps.hosting !== undefined) {
-          try {
-            await deps.hosting.supervisor.previewDeleted(params.previewId, generationId);
-          } catch (error) {
-            deps.onInternalError(error);
-          }
-        }
+        await deletePreviewOf(params.id, params.previewId);
         return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       },
       { parse: "none" },
@@ -1740,7 +1942,7 @@ export function createManagementApp(deps: ManagementDeps) {
       async ({ request, params }) => {
         authorizeProject(request, params.id);
         const store = envStore();
-        const body = await readJsonObject(request, ["scope", "set", "unset", "expectedRevision", "apply"], ENV_BODY_LIMIT);
+        const body = await readJsonObject(request, ["scope", "set", "unset", "secret", "expectedRevision", "apply"], ENV_BODY_LIMIT);
         const change = parseEnvChange(body);
         // Per-project serialization closes the managed-name race without queueing unrelated projects.
         const dbAdmin = deps.appDatabase;
@@ -1749,7 +1951,7 @@ export function createManagementApp(deps: ManagementDeps) {
         try {
           view = await withAppDatabaseProjectLock(params.id, async () => {
             if (dbAdmin !== undefined) {
-              const touchesManaged = [...Object.keys(change.set), ...change.unset].includes(dbAdmin.envName);
+              const touchesManaged = [...Object.keys(change.set), ...change.unset, ...change.secret].includes(dbAdmin.envName);
               const databaseRow = dbAdmin.store.get(params.id, "production");
               const hasDatabase = databaseRow !== undefined && databaseRow.deletedAt === null;
               if (touchesManaged && hasDatabase) {
@@ -1760,6 +1962,7 @@ export function createManagementApp(deps: ManagementDeps) {
               scopes: change.scopes,
               set: change.set,
               unset: change.unset,
+              ...(change.secret.length > 0 ? { markSecret: change.secret } : {}),
               ...(change.expectedRevision !== undefined ? { expectedRevision: change.expectedRevision } : {}),
             });
           });
@@ -1912,13 +2115,24 @@ export function createManagementApp(deps: ManagementDeps) {
       { parse: "none" },
     )
 
+    .post(
+      "/v1/projects/:id/auth/providers/batch",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const body = await readJsonObject(request, ["action", "providers"]);
+        if (body.action !== "remove") throw new ApiError(400, "invalid_request", "action must be remove");
+        const providers = batchItems(body, "providers");
+        const projectId = params.id;
+        return runBatch(providers, (provider) => removeAuthProviderOf(projectId, provider));
+      },
+      { parse: "none" },
+    )
+
     .delete(
       "/v1/projects/:id/auth/providers/:provider",
       ({ request, params }) => {
         authorizeProject(request, params.id);
-        const { admin } = authAdminFor(params.id);
-        // Idempotent: removing a provider that is not configured is still a 204 (and changes nothing).
-        admin.store.removeProvider(params.id, providerParam(params.provider));
+        removeAuthProviderOf(params.id, params.provider);
         return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       },
       { parse: "none" },
@@ -2028,6 +2242,24 @@ export function createManagementApp(deps: ManagementDeps) {
       ({ request, params }) => {
         authorizeProject(request, params.id);
         return json(200, { domains: domainsAdmin().list(params.id) });
+      },
+      { parse: "none" },
+    )
+
+    .post(
+      "/v1/projects/:id/domains/batch",
+      async ({ request, params }) => {
+        authorizeProject(request, params.id);
+        const domains = domainsAdmin();
+        const body = await readJsonObject(request, ["action", "hostnames"]);
+        const action = body.action;
+        if (action !== "verify" && action !== "remove") throw new ApiError(400, "invalid_request", "action must be verify or remove");
+        const hostnames = batchItems(body, "hostnames", { caseInsensitive: true });
+        const projectId = params.id;
+        return runBatch(hostnames, async (hostname) => {
+          if (action === "verify") await domains.verify(projectId, domainParam(hostname));
+          else await domains.remove(projectId, domainParam(hostname));
+        });
       },
       { parse: "none" },
     )

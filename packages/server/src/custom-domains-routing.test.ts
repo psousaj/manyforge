@@ -3,7 +3,7 @@
  * redirects, and what a custom host can never reach.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { api, call, createProject, FAKE_AUTH_KEY, fakeAuthAdmin, MGMT, setup, siteHost, uploadInit, type Env } from "./test-support";
+import { api, call, canonicalSiteHost, createProject, FAKE_AUTH_KEY, fakeAuthAdmin, MGMT, setup, siteHost, uploadInit, type Env } from "./test-support";
 import { encodeArtifactUpload } from "./upload-format";
 
 const SITE_V1 = { "index.html": "<h1>version one</h1>", "about/index.html": "<h1>about one</h1>" };
@@ -301,11 +301,11 @@ describe("auth and the site's origin", () => {
     const { id, token } = await createProject(e);
     await api(e.server, `/v1/projects/${id}/auth`, token, "PUT", { enabled: true });
     const before = await api(e.server, `/v1/projects/${id}/auth`, token);
-    expect(before.json.authUrl).toBe(`https://${siteHost(id)}/api/auth`);
+    expect(before.json.authUrl).toBe(`https://${canonicalSiteHost(e, id)}/api/auth`);
 
     // A pending primary changes nothing.
     await api(e.server, domains(id), token, "POST", { hostname: WWW });
-    expect((await api(e.server, `/v1/projects/${id}/auth`, token)).json.authUrl).toBe(`https://${siteHost(id)}/api/auth`);
+    expect((await api(e.server, `/v1/projects/${id}/auth`, token)).json.authUrl).toBe(`https://${canonicalSiteHost(e, id)}/api/auth`);
     expect(e.auth!.retired).toEqual([]);
 
     await api(e.server, `${domains(id)}/${WWW}`, token, "DELETE");
@@ -327,7 +327,7 @@ describe("auth and the site's origin", () => {
     expect(e.auth!.retired).toEqual([id, id]);
     await api(e.server, `${domains(id)}/${WWW}`, token, "DELETE");
     await api(e.server, `${domains(id)}/${APEX}`, token, "DELETE");
-    expect((await api(e.server, `/v1/projects/${id}/auth`, token)).json.authUrl).toBe(`https://${siteHost(id)}/api/auth`);
+    expect((await api(e.server, `/v1/projects/${id}/auth`, token)).json.authUrl).toBe(`https://${canonicalSiteHost(e, id)}/api/auth`);
     expect(e.auth!.retired).toEqual([id, id, id]);
     void FAKE_AUTH_KEY;
   });

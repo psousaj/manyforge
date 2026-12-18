@@ -6,7 +6,8 @@
  *
  * Approved:
  * - the management host;
- * - `prj-<uuid>.<siteBaseDomain>` for a project that exists;
+ * - `prj-<uuid>.<siteBaseDomain>` for a project that exists, and `<site slug>.<siteBaseDomain>` or `<site short id>.<siteBaseDomain>`
+ *   for a live project that holds that slug or short id;
  * - `<preview id>.preview.<previewBaseDomain>` for a live preview (legacy 32-hex id, 12-character id or slug);
  *   in the flat layout `pv-<preview id>.<base>`;
  * - a customer's own domain (issue #15) whose owner proved control of it (state `verifying` or `active`), and only when
@@ -21,7 +22,7 @@
  * additionally requires the exact `Host` the generated Caddy configuration uses, which defeats a
  * DNS-rebinding page in a browser on the same machine.
  */
-import { parsePreviewHost, parseSiteHost, type HostLayout } from "@manyforge/gateway";
+import { parsePreviewHost, parseSiteHost, siteHostLabel, type HostLayout } from "@manyforge/gateway";
 
 export type CertificateDecision =
   | { readonly allow: true; readonly kind: "management" | "site" | "preview" | "custom" }
@@ -34,6 +35,8 @@ export type CertificateDeciderOptions = {
   readonly previewBaseDomain: string;
   readonly siteBaseDomain: string;
   readonly projects: { readonly projectExists: (projectId: string) => boolean };
+  /** A site slug or short id label resolves only for a live project. Without it only the legacy `prj-` host is approved. */
+  readonly siteLabels?: { readonly resolveSiteLabel: (label: string) => string | undefined };
   /** `resolve` returns a value only for a live (known, unexpired, undeleted) preview. */
   readonly previews: { readonly resolve: (previewId: string) => unknown };
   /** Present only when Caddy issues customers' certificates: whether some project holds the claim on this name. */
@@ -61,6 +64,9 @@ export function createCertificateDecider(options: CertificateDeciderOptions): (n
     if (previewId !== undefined) {
       return options.previews.resolve(previewId) !== undefined ? { allow: true, kind: "preview" } : DENY;
     }
+    // After the preview shapes (a flat `pv-` host is also one label under the base): a slug or short id of a live project.
+    const siteLabel = siteHostLabel(host, options.siteBaseDomain);
+    if (siteLabel !== undefined && options.siteLabels?.resolveSiteLabel(siteLabel) !== undefined) return { allow: true, kind: "site" };
     if (options.customDomains?.claimState(host) !== undefined) return { allow: true, kind: "custom" };
     return DENY;
   };

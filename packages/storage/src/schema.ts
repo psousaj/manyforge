@@ -52,6 +52,10 @@ export const projects = sqliteTable("projects", {
   groupLabel: text("group_label"),
   /** Migration 0028. Optional display name (1 to 64 characters, trimmed); null for none. Only a label: not unique, never an identity. */
   name: text("name"),
+  /** Migration 0031. The site short id (`s-` and 12 characters): the host label of the default site address. Unique, immutable, never null after the migration. */
+  siteShortId: text("site_short_id"),
+  /** Migration 0031. Optional operator-chosen host label of the site (unique across live projects); null for none. */
+  siteSlug: text("site_slug"),
 });
 
 export const deployments = sqliteTable(
@@ -234,6 +238,8 @@ export const projectEnvValues = sqliteTable(
     name: text("name").notNull(),
     valueEnc: text("value_enc").notNull(),
     keyVersion: integer("key_version").notNull(),
+    /** false: the API returns the decrypted value. Existing rows are true (migration 0032). */
+    secret: integer("secret", { mode: "boolean" }).notNull().default(true),
   },
   (t) => [primaryKey({ columns: [t.projectId, t.scope, t.revision, t.name] })],
 );

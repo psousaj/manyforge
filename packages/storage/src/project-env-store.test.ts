@@ -103,8 +103,8 @@ describe("update and view", () => {
   test("a fresh project has revision 0 and no names in both scopes", () => {
     const { storage, store } = open();
     expect(store.view(P1)).toEqual({
-      preview: { revision: 0, updatedAt: null, names: [] },
-      production: { revision: 0, updatedAt: null, names: [] },
+      preview: { revision: 0, updatedAt: null, names: [], variables: [] },
+      production: { revision: 0, updatedAt: null, names: [], variables: [] },
     });
     storage.close();
   });
@@ -112,7 +112,12 @@ describe("update and view", () => {
   test("set creates a full-snapshot revision per affected scope only; unset removes; names are sorted", () => {
     const { storage, store } = open();
     const first = store.update(P1, { scopes: ["production"], set: { ZED: "1", ALPHA: "2", MID: "3" }, unset: [] });
-    expect(first.production).toEqual({ revision: 1, updatedAt: expect.any(Number), names: ["ALPHA", "MID", "ZED"] });
+    expect(first.production).toEqual({
+      revision: 1,
+      updatedAt: expect.any(Number),
+      names: ["ALPHA", "MID", "ZED"],
+      variables: [{ name: "ALPHA", secret: true }, { name: "MID", secret: true }, { name: "ZED", secret: true }],
+    });
     expect(first.preview.revision).toBe(0);
     const second = store.update(P1, { scopes: ["production"], set: { ALPHA: "changed", NEW_ONE: "4" }, unset: ["ZED", "NEVER_SET"] });
     expect(second.production.names).toEqual(["ALPHA", "MID", "NEW_ONE"]);
@@ -362,7 +367,7 @@ describe("migration 0011_project_env", () => {
     const columns = (table: string) =>
       storage.sqlite.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`).all().map((r) => r.name);
     expect(columns("project_env_revisions")).toEqual(["project_id", "scope", "revision", "created_at"]);
-    expect(columns("project_env_values")).toEqual(["project_id", "scope", "revision", "name", "value_enc", "key_version"]);
+    expect(columns("project_env_values")).toEqual(["project_id", "scope", "revision", "name", "value_enc", "key_version", "secret"]); // `secret` added by 0032
     storage.close();
   });
 
