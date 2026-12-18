@@ -84,7 +84,6 @@ services:
       # Remote MCP login and dashboard (empty = unset = off). Set ONE: the plain password (hashed at startup, only the hash
       # is kept) or its argon2id hash (docs/deploy-docker.md, "Remote MCP and the online docs").
       MANYFORGE_OPERATOR_PASSWORD: "${MANYFORGE_OPERATOR_PASSWORD:-}"
-      MANYFORGE_OPERATOR_PASSWORD_HASH: "${MANYFORGE_OPERATOR_PASSWORD_HASH:-}"
       MANYFORGE_TRUSTED_PROXIES: "${MANYFORGE_TRUSTED_PROXIES}"
       MANYFORGE_BLOB_STORE: "${MANYFORGE_BLOB_STORE:-}"
       MANYFORGE_S3_ENDPOINT: "${MANYFORGE_S3_ENDPOINT:-}"

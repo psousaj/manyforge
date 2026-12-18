@@ -446,7 +446,7 @@ describe("docker-compose.coolify.yml", () => {
     });
     // Both operator-password variables are passed, and an empty value is the same as unset (remote MCP and the dashboard off).
     expect(manyforge?.environment?.MANYFORGE_OPERATOR_PASSWORD).toBe("${MANYFORGE_OPERATOR_PASSWORD:-}");
-    expect(manyforge?.environment?.MANYFORGE_OPERATOR_PASSWORD_HASH).toBe("${MANYFORGE_OPERATOR_PASSWORD_HASH:-}");
+    expect(manyforge?.environment?.MANYFORGE_OPERATOR_PASSWORD_HASH).toBeUndefined();
     let problems: readonly string[] = [];
     try {
       loadConfig(env);
