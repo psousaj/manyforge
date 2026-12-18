@@ -43,6 +43,22 @@ Order of checks on every route: missing, malformed, unknown or revoked token is 
 - **Order of checks on login.** The same-origin proof is checked first (`403` without it, before any limiter or lockout is touched), then the per-address and global attempt limits, then the lockout, then the password. The lockout is re-read inside the serialized password check, so a correct password that waited behind the failure that locked the bucket is refused with `429 login_locked`.
 - **CSRF.** `SameSite=Strict` is the first wall. The second is the same-origin proof every cookie-authenticated request must carry (see [Tokens and authorization](#tokens-and-authorization)); a cross-site form or `fetch` cannot set `X-ManyForge-Dashboard` without a CORS preflight, which this server never allows.
 
+## Dashboard files
+
+The operator dashboard (Vue + Vite, `packages/dashboard`) is served by the same process, on the **management host only**, from `/dashboard/`. It exists exactly when the session API above does (it needs `MANYFORGE_OPERATOR_PASSWORD_HASH`); without that, `/dashboard/*` is `404`. Only `GET` and `HEAD` are answered (`405` with `Allow: GET, HEAD` otherwise). Every response, errors and redirects included, carries the security headers below.
+
+| Path | Result |
+| --- | --- |
+| `/dashboard` | `308` to `/dashboard/` (query kept). |
+| `/dashboard/assets/<hashed file>` | The build's file, `Cache-Control: public, max-age=31536000, immutable`, `ETag`, `304` on `If-None-Match`. An unknown name is `404` (never `index.html`, which would break module loading and be cached for a year). |
+| `/dashboard/favicon.svg` and other root files of the build | `Cache-Control: public, no-cache` with an `ETag`. |
+| any other `/dashboard/*` that does not end in a file extension | `index.html`, `Cache-Control: no-store`: the single-page app's own routes (`/dashboard/login`, `/dashboard/projetos/prj_.../releases`). |
+| `/dashboard/api` and `/dashboard/api/*` | Not a static path: the session API above. Any other path under it is that API's `404` JSON, never `index.html`. |
+
+- **Nothing from the request reaches the filesystem.** The build is read once at startup into memory and requests are answered from a map keyed by build-relative name, so a traversal (`..`, encoded `%2e%2e`, `%2f`, `%5c`, NUL), a dotfile or a symlink cannot serve anything that was not loaded. The loader itself refuses symlinks, special files, dotfiles, unknown file types, more than one directory level (`assets/`) and oversized builds, at startup.
+- **Where the files come from.** The compiled executable and the Docker image carry the build embedded in the single file (the Dockerfile builds `packages/dashboard` and `embed-dashboard-main.ts` generates one `with { type: "file" }` import per file). A run from source serves `packages/dashboard/dist` (`bun run --cwd packages/dashboard build`). Without a build the server still starts and answers `503 dashboard_unavailable` under `/dashboard/`; the REST and MCP interfaces are unaffected.
+- **Security headers on every dashboard response:** `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` (no `'unsafe-inline'`, no `'unsafe-eval'`: the build needs neither, which the end-to-end test enforces by failing on any CSP violation), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin` and a `Permissions-Policy` that turns off camera, microphone, geolocation, payment and USB. The public documentation site (`/docs`) already has its own, stricter policy (`default-src 'none'; style-src 'self'; ...`).
+
 ## Routes
 
 | Route | Auth | Result |

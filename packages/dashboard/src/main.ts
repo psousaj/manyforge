@@ -1,3 +1,5 @@
+// First: it must run before any module that builds a schema (see zod-config.ts).
+import "./zod-config";
 import "./style.css";
 import { QueryClient, VueQueryPlugin } from "@tanstack/vue-query";
 import { createPinia } from "pinia";

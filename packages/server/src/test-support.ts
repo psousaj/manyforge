@@ -45,6 +45,7 @@ import type { AppDatabaseAdmin, AuthAdmin } from "./app";
 import type { McpConfig, ServerMode } from "./config";
 import { prepareStagingRoot } from "./mcp-uploads";
 import { FakeDomainProvider, FakeTxtVerifier } from "./domains/testing";
+import type { DashboardFiles } from "./dashboard-static";
 import { createServer, type CreateServerOptions, type Server, type TuningOptions } from "./server";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE } from "./upload-format";
 
@@ -437,6 +438,8 @@ type SetupTuning = TuningOptions & {
     readonly oauthTuning?: NonNullable<CreateServerOptions["oauthTuning"]>;
     /** Lifetime, live-session cap and attempt limits of the operator dashboard sessions. */
     readonly dashboardTuning?: NonNullable<CreateServerOptions["dashboardTuning"]>;
+    /** The dashboard's static files. Default: none (`null`), so a test never depends on a local dashboard build. */
+    readonly dashboardFiles?: DashboardFiles | null;
     /** Called between the steps of a project deletion; a throw simulates a crash there. */
     readonly projectDeletionAfterStep?: CreateServerOptions["projectDeletionAfterStep"];
     readonly projectDeletionTimeoutMs?: number;
@@ -548,6 +551,7 @@ async function buildEnv<A extends AnyArtifactStore>(
       ? { removeArtifacts: (projectId: string) => (artifacts as unknown as ArtifactStore).removeProject(projectId) }
       : {}),
     ...(authRoutes !== undefined ? { auth: authRoutes } : {}),
+    dashboardFiles: null,
     ...serverTuning,
     ...(envBox !== undefined ? { envBox } : {}),
     ...(hosting !== undefined ? { hosting: hosting.backend } : {}),

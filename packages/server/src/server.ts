@@ -69,6 +69,7 @@ import { createSecretBox, MIN_KEY_BYTES, type SecretBox } from "@manyforge/secre
 import { ARTIFACT_HOSTING_MODE, type McpConfig, type ServerConfig } from "./config";
 import { createOAuthServer, DEFAULT_OAUTH_LIMITS, type OAuthServer, type OAuthServerDeps } from "./oauth/oauth-server";
 import { createDashboardSessions, type DashboardSessions } from "./dashboard-session";
+import { createDashboardStatic, loadDashboardFiles, type DashboardFiles } from "./dashboard-static";
 import { OperatorLogin } from "./operator-login";
 import { createDocsSite } from "./docs-site";
 import { InternalCredentials } from "./internal-credentials";
@@ -155,6 +156,11 @@ export type CreateServerOptions = TuningOptions & {
   readonly uploadTuning?: Partial<Omit<UploadStagingOptions, "root" | "limits" | "now">>;
   /** Limits and the password verifier of the authorization server (and so of the dashboard login, which shares its guard); for tests and tuning. */
   readonly oauthTuning?: Partial<Pick<OAuthServerDeps, "limits" | "verifyPassword">>;
+  /**
+   * The dashboard's static files (the build of `packages/dashboard`). Default: the files embedded in the executable, else the build
+   * directory of a source run, else none (the dashboard then answers 503). `null` is "no build", for tests.
+   */
+  readonly dashboardFiles?: DashboardFiles | null;
   /** Tuning of the operator dashboard sessions (lifetime, live-session cap, login attempt limits); for tests. */
   readonly dashboardTuning?: {
     readonly ttlMs?: number;
@@ -489,6 +495,9 @@ export function createServer(options: CreateServerOptions): Server {
 
   // Public documentation: needs no configuration besides the management host.
   const docsSite = createDocsSite({ managementHost });
+  // The dashboard's own files exist exactly when its login does (it is useless, and so not served, without the operator password).
+  const dashboardStatic =
+    dashboard === undefined ? undefined : createDashboardStatic({ files: options.dashboardFiles === undefined ? loadDashboardFiles() : (options.dashboardFiles ?? undefined) });
 
   async function route(request: Request, peer: PeerInfo | undefined): Promise<Response> {
     const authority = /^https?:\/\/([^/?#]*)/.exec(request.url)?.[1]?.toLowerCase();
@@ -502,6 +511,8 @@ export function createServer(options: CreateServerOptions): Server {
       if (oauthResponse !== undefined) return oauthResponse;
       const dashboardResponse = await dashboard?.handle(request, peer);
       if (dashboardResponse !== undefined) return dashboardResponse;
+      const dashboardFile = dashboardStatic?.handle(request);
+      if (dashboardFile !== undefined) return dashboardFile;
       // `mfi_` credentials exist only inside this process; one arriving over the network is never valid.
       if (/^Bearer mfi_/i.test(request.headers.get("authorization") ?? "")) {
         return errorResponse(

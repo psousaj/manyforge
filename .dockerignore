@@ -5,7 +5,10 @@
 !tsconfig.json
 !packages/**
 
-# Never send these into a build context, even inside packages/.
+# Never send these into a build context, even inside packages/. The image build rebuilds the dashboard itself.
+packages/dashboard/dist
+packages/dashboard/e2e/.results
+packages/dashboard/playwright-report
 **/node_modules
 **/.git
 **/.cache

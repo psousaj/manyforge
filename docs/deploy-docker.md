@@ -325,6 +325,17 @@ Cloudflare's free plan limits a request body to 100 MB; a larger artifact fails 
 
 All tenants' sites, every preview and the management host now share one registrable domain, so browsers treat them as the same site. See [the threat model](threat-model.md) for the consequences (cookie scope, the preview cookie staying host-only, no isolation between tenants at the `Domain=<base>` cookie level). Do not put anything else with its own cookies or login on `<base>` or on other labels of it.
 
+## The operator dashboard
+
+The image carries the operator dashboard (Vue + Vite, `packages/dashboard`) inside the compiled executable: the build stage runs `bun run --cwd packages/dashboard build` and embeds the result, so there is no second file, volume or port. It is **for the operator only** and has no tenant-facing role.
+
+- **URL:** `https://<management host>/dashboard/` (the `/dashboard` form redirects). It is served on the management host only, never on a preview or site host.
+- **Login:** the operator password, the same one as the remote MCP consent page. It needs `MANYFORGE_OPERATOR_PASSWORD_HASH` (how to create it: [Remote MCP and the online docs](#remote-mcp-and-the-online-docs)); without it `/dashboard/` is `404` and the dashboard is off. The session is a `__Host-` cookie, 12 hours, at most 10 live; the lockout is shared with the OAuth consent page (`manyforge unlock` clears both). Details: [Dashboard session](api.md#dashboard-session).
+- **HTTPS on the default port.** The cookie is `Secure` and the same-origin check compares `Origin` with exactly `https://<management host>`, so the dashboard works only through HTTPS on port 443 of the management host (Caddy, Cloudflare or a tunnel in front), with `Host` and `Origin` passed through unchanged, as for `/mcp`. Opened over plain `http://host:8080` the page loads but login is refused.
+- **Headers:** a strict Content-Security-Policy (nothing inline, nothing remote, no framing), `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; hashed assets are cached for a year, `index.html` is never cached. See [Dashboard files](api.md#dashboard-files).
+- **Verified:** `docker build` then `docker run` of the image serves `/dashboard/` with `index.html` and the headers above from the embedded files, and every file of the build is served byte for byte; the Playwright end-to-end test (`bun run --cwd packages/dashboard e2e`, real server from source, TLS front, Chromium) drives login, project creation, upload, preview, publish, rollback, settings, deletion and logout. Environment variables cannot be set on a static-artifact-only server (they need `MANYFORGE_SECRETS_KEY`, accepted only in `artifact-hosting` mode); the dashboard says so instead of failing.
+- **From source** (no image): build once with `bun run --cwd packages/dashboard build`; the server serves `packages/dashboard/dist`. Without it `/dashboard/` answers `503` and everything else works.
+
 ## Remote MCP and the online docs
 
 Setting `MANYFORGE_OPERATOR_PASSWORD_HASH` turns on the remote MCP endpoint (`https://<management host>/mcp`) and its OAuth authorization server ([ADR 0010](adr/0010-remote-mcp-and-oauth-authorization-server.md)). Without it every `/oauth/*`, `/.well-known/oauth-*` and `/mcp` path is a `404`. The documentation at `https://<management host>/docs` is always served and needs no configuration.

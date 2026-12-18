@@ -25,6 +25,13 @@ COPY package.json bun.lock tsconfig.json ./
 COPY packages ./packages
 RUN bun install --frozen-lockfile --ignore-scripts
 
+# The operator dashboard (Vue + Vite, packages/dashboard) is built here and embedded in the executable, so the image stays one file:
+# `embed-dashboard-main.ts` reads the build with the server's own loader rules (regular files only, known types, bounded size) and
+# writes /app/dashboard-embedded.ts, one `with { type: "file" }` import per file; the entry point below registers that manifest with
+# the server before it starts. A source run (no executable) serves packages/dashboard/dist instead, or answers 503 without it.
+RUN bun run --cwd packages/dashboard build \
+ && bun packages/server/src/embed-dashboard-main.ts packages/dashboard/dist /app/dashboard-embedded.ts
+
 # The container entry point is a thin wrapper around the unmodified server entry, compiled into ONE
 # executable. `healthcheck` exists because the runtime image has no shell, curl or wget, and the server
 # has no health endpoint: it succeeds when the listener answers any HTTP request (even a 404 for an
@@ -40,9 +47,12 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # `migrate-blobs [--dry-run]` copies the local artifact store to the S3-compatible bucket (ADR 0011); it reads
 # the server's own MANYFORGE_S3_* environment, never deletes anything and is idempotent.
 RUN cat > /app/container-entry.ts <<'EOF'
+import { registerEmbeddedDashboard } from "./packages/server/src/dashboard-static.ts";
+import { DASHBOARD_EMBEDDED } from "./dashboard-embedded.ts";
 import boxliteAddon from "./packages/boxlite-runtime/node_modules/@boxlite-ai/boxlite-linux-x64-gnu/boxlite.linux-x64-gnu.node" with { type: "file" };
 // Only a path is set here; nothing is loaded until the hosting runtime imports the SDK.
 process.env.NAPI_RS_NATIVE_LIBRARY_PATH = boxliteAddon;
+registerEmbeddedDashboard(DASHBOARD_EMBEDDED);
 
 if (Bun.argv[2] === "healthcheck") {
   const configured = process.env.MANYFORGE_LISTEN_ADDRESS ?? "";
