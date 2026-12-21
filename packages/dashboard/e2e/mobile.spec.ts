@@ -292,6 +292,26 @@ test("with data the static server cannot produce (fixture GETs), Env, Auth, Dom�
   await expectReachable(page, page.getByRole("button", { name: "Copiar endereço mascarado" }), "database url copy");
 });
 
+test("the Auth guide installs @manyforge/auth from npm and reads the user on the server with getUser", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await routeFixtures(page);
+  await page.goto(`/dashboard/projetos/${projectId}/auth`);
+  await signedIn(page);
+  await settled(page);
+  const guide = page.getByRole("region", { name: "Como usar no seu projeto" });
+  await expect(guide.getByLabel("instalar o pacote", { exact: true })).toHaveText("npm install @manyforge/auth");
+  await expect(guide.getByLabel("usuário no servidor", { exact: true })).toContainText('import { getUser, type GatewayUser } from "@manyforge/auth/server"');
+  await expect(guide.getByLabel("página protegida no Astro", { exact: true })).toContainText("getUser(Astro.request)");
+  await expect(guide.getByLabel("rota protegida no Elysia", { exact: true })).toContainText('new Elysia().get("/conta", ({ request }) => {');
+  await expect(guide.getByLabel("rota protegida no Elysia", { exact: true })).toContainText("return `Logado como ${user.email}`;");
+  await expect(guide.locator("#auth-guide-trust")).toContainText("Só confie nesse resultado com o app atrás da ManyForge");
+  await expect(guide).not.toContainText("workspace");
+  await expect(guide).not.toContainText("Buffer");
+  await expectNoSidewaysScroll(page, "auth guide");
+  await expectReachable(page, guide.getByRole("button", { name: "Copiar: instalar o pacote" }), "copy npm install");
+  await expectReachable(page, guide.getByRole("button", { name: "Copiar: usuário no servidor" }), "copy getUser snippet");
+});
+
 test("bulk: select previews on a phone and delete them at once", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto(`/dashboard/projetos/${projectId}/previews`);

@@ -1,10 +1,29 @@
 {
   "name": "@manyforge/auth",
-  "private": true,
+  "version": "0.1.0",
+  "description": "ManyForge Auth for sites hosted on ManyForge: the browser client and the server-side getUser.",
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepack": "bun run build"
   },
   "dependencies": {
     "better-auth": "1.7.30"

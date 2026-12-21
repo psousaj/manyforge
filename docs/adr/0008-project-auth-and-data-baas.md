@@ -25,4 +25,4 @@ MCP/SDK (#12), then ManyForge Auth, then ManyForge Data. None is exposed to cust
 
 ## Amendment 2026-12-18 (owner decision): data is a plain database, auth becomes an SDK
 - **Data:** ManyForge does not offer a browser data API (`/api/data`, `from(table)`, RLS policies managed by the platform). A project gets **its own PostgreSQL database** and a `DATABASE_URL` ([ADR 0014](0014-app-databases.md)), Neon-style, and uses whatever it wants on the server side (Drizzle, TypeORM, plain SQL). The "ManyForge Data" design of [ADR 0009](0009-manyforge-data-v1.md) is not pursued; its provisioning code stays off (`MANYFORGE_DATA_ENABLED` unset) until it is removed.
-- **Auth:** stays a platform service as decided above, and its browser client (`@manyforge/auth`, today workspace-only) is to become a published SDK that any project can install (future work).
+- **Auth:** stays a platform service as decided above. Its client package `@manyforge/auth` provides the browser client and the server-side `getUser` reader; see [docs/auth.md](../auth.md).

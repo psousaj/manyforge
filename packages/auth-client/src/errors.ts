@@ -1,4 +1,4 @@
-import type { AuthError, AuthErrorCode } from "./types";
+import type { AuthError, AuthErrorCode } from "./types.js";
 
 /** Better Auth 1.7.30 error codes (`BASE_ERROR_CODES`) that map to a stable code. */
 const BY_BETTER_AUTH_CODE: ReadonlyMap<string, AuthErrorCode> = new Map<string, AuthErrorCode>(Object.entries({

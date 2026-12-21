@@ -1,8 +1,8 @@
 /**
  * The "Como usar no seu projeto" guide of the Auth tab: endpoints computed from the configuration the
  * API returns and the snippets to copy. Every fact here comes from docs/auth.md (routing, the browser
- * client `@manyforge/auth`, the SSR headers) and packages/auth-client; nothing is configured in the
- * customer's app (no base URL, key or client id).
+ * client `@manyforge/auth`, the SSR headers and their `@manyforge/auth/server` reader) and
+ * packages/auth-client; nothing is configured in the customer's app (no base URL, key or client id).
  */
 
 export const AUTH_BASE_PATH = "/api/auth";
@@ -33,10 +33,7 @@ export const SSR_STATE_HEADER = "x-manyforge-auth-state";
 export const SSR_USER_HEADER = "x-manyforge-auth-user";
 
 export const SNIPPETS = {
-  install: `// package.json do app, dentro do repositório da ManyForge
-"dependencies": {
-  "@manyforge/auth": "workspace:*"
-}`,
+  install: `npm install @manyforge/auth`,
   client: `import { createAuth } from "@manyforge/auth";
 
 // Sem URL, chave ou client id: fala com /api/auth do próprio site.
@@ -60,36 +57,33 @@ console.log(session?.user.email);
 
 // Avisa quando alguém entra ou sai (devolve a função que cancela)
 const stop = auth.onSessionChange((session) => render(session));`,
-  ssrUser: `// No servidor (Astro SSR ou Elysia). A ManyForge resolve a sessão
-// e manda o resultado em dois cabeçalhos; o cookie não chega ao app.
-export type SiteUser = {
-  userId: string;
-  email: string;
-  name: string;
-  emailVerified: boolean;
-  sessionId: string;
-  expiresAt: string; // ISO 8601
-};
+  ssrUser: `// No servidor (Astro SSR ou Elysia), em qualquer código que tenha o Request do pedido.
+// A ManyForge já resolveu a sessão antes de o pedido chegar ao app:
+// getUser só lê o resultado (sem rede, sem await).
+import { getUser, type GatewayUser } from "@manyforge/auth/server";
 
-export function currentUser(headers: Headers): SiteUser | null {
-  // "authenticated" | "anonymous" | "unavailable" | "disabled"
-  if (headers.get("${SSR_STATE_HEADER}") !== "authenticated") return null;
-  const raw = headers.get("${SSR_USER_HEADER}");
-  return raw ? JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) : null;
+// GatewayUser: { userId, email, name, emailVerified, sessionId, expiresAt }
+export function saudacao(request: Request): string {
+  const user: GatewayUser | null = getUser(request); // null: ninguém logado
+  return user ? \`Olá, \${user.name}\` : "Olá, visitante";
 }`,
   protectAstro: `---
 // src/pages/conta.astro (Astro SSR)
-import { currentUser } from "../lib/user";
+import { getUser } from "@manyforge/auth/server";
 
-const user = currentUser(Astro.request.headers);
+const user = getUser(Astro.request);
 if (!user) return Astro.redirect("/login");
 ---
 <h1>Olá, {user.name}</h1>`,
-  protectServer: `// Qualquer handler com um Request (Elysia, por exemplo)
-const user = currentUser(request.headers);
-if (!user) {
-  return new Response(null, { status: 302, headers: { location: "/login" } });
-}`,
+  protectServer: `// Uma rota do Elysia: o handler recebe o Request do pedido
+import { Elysia } from "elysia";
+import { getUser } from "@manyforge/auth/server";
+
+new Elysia().get("/conta", ({ request }) => {
+  const user = getUser(request);
+  if (!user) return new Response(null, { status: 302, headers: { location: "/login" } });
+  return \`Logado como \${user.email}\`;
+});`,
   signOut: `await auth.signOut(); // encerra a sessão no navegador e no servidor`,
 } as const;
 

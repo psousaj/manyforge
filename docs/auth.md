@@ -1,6 +1,6 @@
 # ManyForge Auth: storage, keys, provisioning and routing
 
-Implements [ADR 0008](adr/0008-project-auth-and-data-baas.md) (package `@manyforge/auth-service`, the gateway's `auth-route.ts` and the server wiring): per-project storage and provisioning, the instance manager that runs one Better Auth per active project, and the routing of `/api/auth/*` on site and preview hosts. The management API, SDK and MCP tools that enable auth and set providers are described in [Management API and agent workflow](#management-api-and-agent-workflow); there is no browser client SDK yet. Nothing here is exposed to customers.
+Implements [ADR 0008](adr/0008-project-auth-and-data-baas.md) (package `@manyforge/auth-service`, the gateway's `auth-route.ts` and the server wiring): per-project storage and provisioning, the instance manager that runs one Better Auth per active project, and the routing of `/api/auth/*` on site and preview hosts. The management API, management SDK and MCP tools that enable auth and set providers are described in [Management API and agent workflow](#management-api-and-agent-workflow); the browser client and server-side user reader in `@manyforge/auth` are described in [Browser client (`@manyforge/auth`)](#browser-client-manyforgeauth). Nothing here is exposed to customers.
 
 ## Configuration
 
@@ -73,8 +73,9 @@ An agent workflow, with the MCP tools (the SDK and REST calls are one-to-one):
 3. (optional) register callbackUrls.google with Google Cloud, then
    set_auth_provider {project_id, provider: "google", client_id, client_secret}
                                                     -> providers: [{id: "google", enabled: true, clientId}]
-4. deploy_preview / publish as usual; the site's browser code calls
-   authUrl (same origin, /api/auth/sign-up/email, /sign-in/email, /get-session, ...)
+4. deploy_preview / publish as usual; the site's browser code uses
+   @manyforge/auth (`createAuth()`) on the same origin, and SSR apps call
+   getUser(request) from @manyforge/auth/server
 5. Later: remove_auth_provider (sign-in with it stops), or set_auth_enabled {enabled: false}
    (all sign-in stops; nothing is deleted, enabling again restores it)
 ```
@@ -145,7 +146,7 @@ A dynamic app that wants to know who is signed in does not parse cookies and doe
 - `x-manyforge-auth-state`: `authenticated`, `anonymous`, `unavailable` or `disabled`. `disabled` means auth is not configured or not enabled and ready for the project; `unavailable` means the resolution was refused (the per-project budget was empty) or failed — the app must treat it as "no session", not retry in a loop.
 - `x-manyforge-auth-user`: base64url of `{"userId", "email", "name", "emailVerified", "sessionId", "expiresAt"}`, present **only** when the state is `authenticated`.
 
-The resolution is `AuthRoutes.resolveSession(projectId, cookieHeader, surface)`: Better Auth `api.getSession({headers, query: {disableRefresh: true}})` behind a bounded cache of resolutions keyed by `sha256(session token)`, with a 15 s TTL and never past the session's own `expiresAt`. `disableRefresh: true` keeps SSR resolution strictly read-only: a refresh-due session is returned with its existing expiry and its database `expiresAt` is not extended, while the browser `/api/auth/get-session` route still refreshes and renews the cookie. The cache holds at most 4096 entries per project and 16,384 across the process; least-recently-used entries are evicted, expired entries are released on access or sweep, and disabling or retiring a project drops all of its entries. An in-flight lookup invalidated by sign-out, retirement or a project change cannot repopulate the cache. Fresh cache hits are answered without consuming either token bucket, so SSR polling does not spend a client's interactive auth allowance; a cache miss charges the per-client bucket (10/s) and then the project bucket (50/s), preserving the anti-abuse limits and answering `unavailable` when either is empty. A sign-out through the auth route clears that project's cached resolutions immediately, regardless of cookie spelling, and prevents a late lookup from restoring them. Other revocations that do not pass through sign-out — direct session-row deletion, an administrator revoking sessions, a password/account change, or profile edits — can be reflected as stale for up to the 15 s cache TTL; the cached entry's own `expiresAt` is always enforced. The `__Host-mf_auth.*` cookies are **never forwarded** to the tenant (a tenant can never replay or leak a visitor's session token), and a client cannot spoof the headers: the gateway removes every incoming `x-manyforge-*` header, so the app can trust them because only the gateway can reach it. Sign-in, sign-up and sign-out stay on the browser `/api/auth` with `@manyforge/auth`; the app's server code just reads the two headers.
+The resolution is `AuthRoutes.resolveSession(projectId, cookieHeader, surface)`: Better Auth `api.getSession({headers, query: {disableRefresh: true}})` behind a bounded cache of resolutions keyed by `sha256(session token)`, with a 15 s TTL and never past the session's own `expiresAt`. `disableRefresh: true` keeps SSR resolution strictly read-only: a refresh-due session is returned with its existing expiry and its database `expiresAt` is not extended, while the browser `/api/auth/get-session` route still refreshes and renews the cookie. The cache holds at most 4096 entries per project and 16,384 across the process; least-recently-used entries are evicted, expired entries are released on access or sweep, and disabling or retiring a project drops all of its entries. An in-flight lookup invalidated by sign-out, retirement or a project change cannot repopulate the cache. Fresh cache hits are answered without consuming either token bucket, so SSR polling does not spend a client's interactive auth allowance; a cache miss charges the per-client bucket (10/s) and then the project bucket (50/s), preserving the anti-abuse limits and answering `unavailable` when either is empty. A sign-out through the auth route clears that project's cached resolutions immediately, regardless of cookie spelling, and prevents a late lookup from restoring them. Other revocations that do not pass through sign-out — direct session-row deletion, an administrator revoking sessions, a password/account change, or profile edits — can be reflected as stale for up to the 15 s cache TTL; the cached entry's own `expiresAt` is always enforced. The `__Host-mf_auth.*` cookies are **never forwarded** to the tenant (a tenant can never replay or leak a visitor's session token), and a client cannot spoof the headers: the gateway removes every incoming `x-manyforge-*` header, so the app can trust them because only the gateway can reach it. Sign-in, sign-up and sign-out stay on the browser `/api/auth` with `@manyforge/auth`; the app's server code reads the two headers through `getUser(request)` from `@manyforge/auth/server` ([Reading the signed-in user on the server](#reading-the-signed-in-user-on-the-server)). The headers are **plain, unsigned headers**: `getUser` validates their form, not their origin. Trust the result only when the app is reachable solely through the ManyForge gateway; if the server is also reachable another way (a local dev server, an exposed port or a different proxy), a client can send these headers itself and be treated as any user.
 
 When auth is enabled, dynamic site and preview responses—including `anonymous` and `unavailable` resolutions—are forced to `Cache-Control: private, no-store`; upstream CDN, Cloudflare and surrogate cache directives are removed. This prevents a shared cache from reusing one auth state for another. Operators must not override this policy in a CDN or reverse-proxy configuration. With auth disabled, upstream response caching behavior is unchanged.
 
@@ -179,22 +180,28 @@ The routing tests (`packages/server/src/pg/auth-routing.pgtest.ts`) go through `
 
 ## Browser client (`@manyforge/auth`)
 
-`packages/auth-client` is the browser side of the routing above: a thin wrapper over Better Auth's vanilla client (`better-auth/client`, pinned to the same 1.7.30 as the server). It has no `baseURL`, so every request is `/api/auth/...` on the page's own origin, with `credentials: "same-origin"` unless you pass otherwise. It is browser-safe (no Node imports) and a test bundles it with `target: "browser"` and checks that no server module (`pg`, `kysely`, Better Auth's server, database or plugin code) is in the output. The package is private for now: it is a workspace package and has not been published to npm.
+`packages/auth-client` is the package `@manyforge/auth` 0.1.0: the browser side of the routing above, a thin wrapper over Better Auth's vanilla client (`better-auth/client`, pinned to the same 1.7.30 as the server). The built package (`dist/`, ESM plus declarations) has two exports: `@manyforge/auth` for the browser client and `@manyforge/auth/server` for `getUser` (below). Its only runtime dependency is `better-auth` 1.7.30; it has no workspace dependency at runtime, no Node imports in the browser entry, no API keys or secrets to configure, and no database SDK. A test bundles the browser entry with `target: "browser"` and checks that no server module (`pg`, `kysely`, Better Auth's server, database or plugin code) is in the output.
+
+A site project installs it with `npm install @manyforge/auth`. The manifest is set up for public npm publication (`version` 0.1.0, `publishConfig.access: "public"`, `files: ["dist"]` and `prepack: "bun run build"`). To use a local build of the package, run `npm pack` in `packages/auth-client` (its `prepack` runs `rm -rf dist && tsc -p tsconfig.build.json`; the resulting `*.tgz` is gitignored) and install that tarball in the site project.
 
 ```ts
 import { createAuth } from "@manyforge/auth";
 
-const auth = createAuth(); // options: { credentials?, fetch? }, both for tests and unusual runtimes
-await auth.signUp({ email, password, name });
-await auth.signIn({ email, password });
-await auth.signInWith("github", { callbackURL: "/account" }); // navigates the browser to the provider
-await auth.signOut();
-const { data: session } = await auth.getSession(); // null when nobody is signed in
+const auth = createAuth(); // options: { credentials?, fetch? }; credentials defaults to "same-origin"
+const signedUp = await auth.signUp({ email, password, name }); // { user }; re-reads the session
+const signedIn = await auth.signIn({ email, password }); // { user }; re-reads the session
+const social = await auth.signInWith("github", { callbackURL: "/account" }); // { url }; navigates the browser
+await auth.signOut(); // { success: true }
+const { data: session } = await auth.getSession(); // { data: null, error: null } when nobody is signed in
 const stop = auth.onSessionChange((session) => render(session)); // call stop() to unsubscribe
 const { data: config } = await auth.getConfig(); // { enabled, emailPassword, providers: ["github"] }
 ```
 
-Every method resolves to `{ data, error }` and none rejects: exactly one is non-null, and `error` is `{ code, status }`. `status` is the HTTP status, or `0` when there was no response. `getSession()` is `{ data: null, error: null }` when signed out; the session token is an HttpOnly cookie and is never returned.
+`createAuth` has no `baseURL`: every request goes to `/api/auth/...` on the page's own origin, with `credentials: "same-origin"` unless overridden. `fetch` is for tests and unusual runtimes; it is called with a relative URL, so it must resolve it itself.
+
+For well-typed calls, every asynchronous method resolves to `{ data, error }` and none rejects; `onSessionChange` is synchronous and returns the unsubscribe function. `error` is `{ code, status }`, where `status` is the HTTP status or `0` when there was no response, and is `null` on success. Success payloads are under `data`: `signUp` and `signIn` put `{ user }` there and re-read the session, `signInWith` puts `{ url }`, `signOut` puts `{ success: true }`, and `getConfig` puts `{ enabled, emailPassword, providers }` (read providers with `(await auth.getConfig()).data?.providers`). For `getSession()` when nobody is signed in the result is `{ data: null, error: null }`; otherwise the result has `data` set on success and `error` set on failure. The session token is an HttpOnly cookie and is never returned; `AuthSession` carries `{ user, session: { id, expiresAt } }` with ISO date strings.
+
+`signInWith(provider, { callbackURL })` accepts `"google"` or `"github"` and a non-empty `callbackURL`. With an options object passed, an unknown provider or an empty `callbackURL` resolves to `invalid_request` with status `0` without sending a request (omitting the options object throws during destructuring). Prerequisites are project auth enabled and ready, the provider enabled for the project through the management API or MCP with its client ID and secret (stored in ManyForge; the app never receives them), and the provider's OAuth app configured with the project's callback URL `<site origin>/api/auth/callback/<provider>`, returned as `callbackUrls.<provider>` by `get_auth_config` (or `getAuth`). `callbackURL` is where the browser returns on the site after the provider callback (for example `/account`), not the provider callback URL itself. `(await auth.getConfig()).data?.providers` lists the enabled providers; social sign-in works on the site host only, not on preview hosts ([Routing](#routing)).
 
 | `error.code` | Meaning |
 | --- | --- |
@@ -202,7 +209,7 @@ Every method resolves to `{ data, error }` and none rejects: exactly one is non-
 | `email_taken` | sign-up with a registered email (ADR 0008: sign-up reveals this until email verification exists) |
 | `invalid_email`, `weak_password` | `INVALID_EMAIL`; password shorter than 8 or longer than 128 |
 | `invalid_request` | malformed or invalid input, including a bad address (Better Auth reports it as a validation error), a bad callback URL, or an unknown provider name |
-| `provider_unavailable` | the provider is not enabled for the project (`getConfig().providers` lists what is) |
+| `provider_unavailable` | the provider is not enabled for the project (`(await auth.getConfig()).data?.providers` lists what is) |
 | `forbidden_origin` | the request's `Origin` was rejected (cross-site) |
 | `unauthorized` | no valid session for an operation that needs one |
 | `rate_limited` | HTTP 429 ([Rate limits](#rate-limits)) |
@@ -211,11 +218,11 @@ Every method resolves to `{ data, error }` and none rejects: exactly one is non-
 | `network` | no response, or a response that was not in the expected shape |
 | `unknown` | a Better Auth code this client does not know; the raw code is never passed through |
 
-`onSessionChange` calls back when the session this client observes differs from the last one it observed, the first observation included. It does not call back on subscription (use `getSession()` for the current value), and it also follows Better Auth's own refetches on focus and from other tabs while at least one callback is registered. `signUp` and `signIn` re-read the session after they succeed, so a listener sees the new session without another call.
+`onSessionChange` calls back when the session this client observes differs from the last one it observed, the first observation included. It does not call back on subscription (use `getSession()` for the current value), and it also follows Better Auth's own refetches on focus and from other tabs while at least one callback is registered. `signUp` and `signIn` re-read the session after they succeed, so a listener sees the new session without another call. Session updates are ordered: a read or refetch that started before a logout or a newer read cannot overwrite it, and after logout `onSessionChange` does not replay the stale session when a listener resubscribes. An explicit `getSession()` still resolves with its own server response even if a logout happened while it was in flight; only the listener state ignores that stale answer.
 
 ### Using it from an Astro site
 
-Astro bundles npm imports in an `<script>` tag of a `.astro` file, so no extra build step is needed. Until the package is published, depend on it from this workspace (`"@manyforge/auth": "workspace:*"`).
+Astro bundles npm imports in an `<script>` tag of a `.astro` file, so no extra build step is needed. Install the package in the site project with `npm install @manyforge/auth` (or locally from the `npm pack` tarball described above).
 
 ```astro
 ---
@@ -264,9 +271,53 @@ Astro bundles npm imports in an `<script>` tag of a `.astro` file, so no extra b
 </script>
 ```
 
-The same module works from an island of any framework Astro supports; import `createAuth` once and share the instance, because each instance has its own session state and listeners. Social sign-in works on the site host only, not on preview hosts ([Routing](#routing)), and the callback URL is the one `get_auth_config` returns as `callbackUrls`.
+The same module works from an island of any framework Astro supports; import `createAuth` once and share the instance, because each instance has its own session state and listeners. Social sign-in works on the site host only, not on preview hosts ([Routing](#routing)), and the callback URL registered with the provider is the one `get_auth_config` returns as `callbackUrls`.
+
+### Reading the signed-in user on the server
+
+`getUser(request)` is the `@manyforge/auth/server` export for Astro SSR and Elysia. It is synchronous (no network, no `await`, no cookie parsing), never throws, and returns the `GatewayUser` the gateway resolved or `null`:
+
+```ts
+export type GatewayUser = {
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string;
+  readonly emailVerified: boolean;
+  readonly sessionId: string;
+  readonly expiresAt: string; // ISO 8601 UTC instant, always in the future when returned
+};
+```
+
+It reads `x-manyforge-auth-state` and, only when the state is `authenticated`, `x-manyforge-auth-user` ([The signed-in user reaches SSR apps in a header](#the-signed-in-user-reaches-ssr-apps-in-a-header)). It returns a user only when the state is exactly `authenticated` and the user header is a canonical base64url-encoded JSON object with every field of `GatewayUser` and an `expiresAt` that is a valid ISO instant still in the future; fields it does not know are dropped. It returns `null` for `anonymous`, `unavailable`, `disabled`, a missing, expired or malformed header, and it never throws. Treat `null` as "not signed in" and do not retry in a loop.
+
+**The headers are not signed.** `getUser` validates their form, not their origin. Trust its result only when the app is reachable solely through the ManyForge gateway, which removes every incoming `x-manyforge-*` header and never forwards the `__Host-mf_auth.*` cookies. If the server is also reachable another way (a local dev server, an exposed port or a different proxy), a client can send these headers itself and be treated as any user. No keys, cookies or auth-service calls are needed in the app.
+
+Astro SSR (`src/pages/account.astro`):
+
+```astro
+---
+import { getUser } from "@manyforge/auth/server";
+
+const user = getUser(Astro.request);
+if (!user) return Astro.redirect("/login");
+---
+<h1>Signed in as {user.email}</h1>
+```
+
+Elysia:
+
+```ts
+import { Elysia } from "elysia";
+import { getUser } from "@manyforge/auth/server";
+
+new Elysia().get("/account", ({ request }) => {
+  const user = getUser(request);
+  if (!user) return new Response(null, { status: 302, headers: { location: "/login" } });
+  return `Signed in as ${user.email}`;
+});
+```
 
 ### Client tests
 
-- `bun run test` runs the unit tests (`errors.test.ts`, `client.test.ts`) and `browser-build.test.ts`, which builds the entry for the browser and fails on any server module, Node import or package outside Better Auth's client and its dependencies; a negative control bundles Better Auth's server entry and requires the check to flag it.
+- `bun run test` runs the unit tests (`errors.test.ts`, `client.test.ts`, `server.test.ts` and `package.test.ts` — `getUser` header validation and null cases, and the package manifest's exports, files, runtime dependency and `prepack`) and `browser-build.test.ts`, which builds the browser entry (`src/index.ts`) for the browser and fails on any server module, Node import or package outside Better Auth's client and its dependencies; a negative control bundles Better Auth's server entry and requires the check to flag it.
 - `bun run test:pg` also runs `packages/auth-client/src/pg/client.pgtest.ts` against the real in-process server (`server.fetch`) on a disposable PostgreSQL: a `fetch` shim acts as a browser page on a site host (relative URLs, a cookie jar, `Origin` on non-GET requests) and covers sign-up, session, sign-out, typed errors (wrong password, duplicate email, rate limit, disabled auth), `getConfig` with and without a provider, `signInWith`, and `onSessionChange`.

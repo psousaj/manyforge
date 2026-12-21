@@ -9,7 +9,7 @@ import { AUTH_BASE_PATH, AUTH_ENDPOINTS, endpointUrl, SNIPPETS, SSR_STATE_HEADER
 /**
  * "Como usar no seu projeto": how the customer's own app uses ManyForge Auth. Shown whatever the
  * state, so it can be read before enabling; the absolute addresses appear once the API returned them.
- * Sources: docs/auth.md (routing, browser client, SSR headers), packages/auth-client, docs/api.md.
+ * Sources: docs/auth.md (routing, browser client, SSR headers and `@manyforge/auth/server`), packages/auth-client, docs/api.md.
  */
 const props = defineProps<{ config: AuthConfig | null }>();
 const authUrl = computed(() => props.config?.authUrl ?? null);
@@ -52,14 +52,17 @@ const ready = computed(() => props.config?.enabled === true && props.config.stat
       </li>
 
       <li class="guide-step">
-        <h3><span>Instale o cliente do navegador, <code>@manyforge/auth</code></span></h3>
+        <h3><span>Instale <code>@manyforge/auth</code></span></h3>
         <p>
-          É uma camada fina sobre o cliente do Better Auth. <strong class="font-medium">Ainda não está publicado no npm</strong>: um app dentro do repositório
-          da ManyForge depende dele pelo workspace. Para um app fora desse repositório, ainda não há forma de instalação documentada.
+          Um pacote só, instalado no projeto do site: <code>@manyforge/auth</code> é o cliente do navegador, uma camada fina sobre o cliente do Better Auth;
+          <code>@manyforge/auth/server</code> lê no servidor quem está logado.
         </p>
-        <CodeBlock :code="SNIPPETS.install" label="dependência no package.json" language="package.json" />
+        <CodeBlock :code="SNIPPETS.install" label="instalar o pacote" language="shell" />
         <CodeBlock :code="SNIPPETS.client" label="criar o cliente" language="ts" />
-        <p class="text-muted-foreground text-xs">Num site Astro, importe dentro de um <code>&lt;script&gt;</code> do <code>.astro</code>: o Astro empacota sem passo extra.</p>
+        <p class="text-muted-foreground text-xs">
+          Num site Astro, importe o cliente dentro de um <code>&lt;script&gt;</code> do <code>.astro</code>: o Astro empacota sem passo extra. O
+          <code>@manyforge/auth/server</code> fica no código do servidor (o frontmatter do <code>.astro</code> ou um handler), nunca num <code>&lt;script&gt;</code>.
+        </p>
       </li>
 
       <li class="guide-step">
@@ -88,13 +91,17 @@ const ready = computed(() => props.config?.enabled === true && props.config.stat
         <p><strong class="font-medium">No navegador</strong>, pergunte ao cliente:</p>
         <CodeBlock :code="SNIPPETS.browserSession" label="sessão no navegador" language="ts" />
         <p>
-          <strong class="font-medium">No servidor</strong> (Astro SSR ou Elysia), não leia cookies nem chame <code>{{ AUTH_BASE_PATH }}</code>: a ManyForge resolve a sessão e
-          manda <code>{{ SSR_STATE_HEADER }}</code> e, só quando há alguém logado, <code>{{ SSR_USER_HEADER }}</code> (JSON em base64url).
-          Pode confiar neles: a ManyForge apaga qualquer <code>x-manyforge-*</code> que venha do visitante.
+          <strong class="font-medium">No servidor</strong> (Astro SSR ou Elysia), não leia cookies nem chame <code>{{ AUTH_BASE_PATH }}</code>: use
+          <code>getUser</code> com o <code>Request</code> do pedido. Ele é síncrono e devolve o usuário, já tipado, ou <code>null</code>.
         </p>
         <CodeBlock :code="SNIPPETS.ssrUser" label="usuário no servidor" language="ts" />
+        <p id="auth-guide-trust" class="border-warning/40 bg-warning/10 rounded-md border px-3 py-2">
+          Só confie nesse resultado com o app atrás da ManyForge, sem outro caminho até ele. <code>getUser</code> lê os cabeçalhos <code>{{ SSR_STATE_HEADER }}</code> e
+          <code>{{ SSR_USER_HEADER }}</code>, que não são assinados: confere o formato, não a origem. A ManyForge apaga qualquer <code>x-manyforge-*</code> que venha do
+          visitante; fora dela (um servidor de desenvolvimento, uma porta exposta ou outro proxy), qualquer um pode mandar esses cabeçalhos e se passar por qualquer usuário.
+        </p>
         <p class="text-muted-foreground text-xs">
-          <code>unavailable</code> (resolução recusada ou com falha) conta como “ninguém logado”: não repita em laço. <code>disabled</code>: o Auth não está ativo.
+          Sem sessão, com o Auth desativado ou indisponível, <code>getUser</code> devolve <code>null</code>: trate como “ninguém logado” e não repita em laço.
         </p>
       </li>
 
@@ -102,7 +109,7 @@ const ready = computed(() => props.config?.enabled === true && props.config.stat
         <h3><span>Proteger páginas</span></h3>
         <p>Num app SSR, verifique o usuário antes de responder e mande quem não entrou para o login:</p>
         <CodeBlock :code="SNIPPETS.protectAstro" label="página protegida no Astro" language="astro" />
-        <CodeBlock :code="SNIPPETS.protectServer" label="rota protegida no servidor" language="ts" />
+        <CodeBlock :code="SNIPPETS.protectServer" label="rota protegida no Elysia" language="ts" />
         <p class="text-muted-foreground text-xs">
           Num site estático, os arquivos publicados são públicos: o cliente do navegador só esconde partes da página. Para restringir conteúdo de verdade, sirva-o por um app SSR.
         </p>

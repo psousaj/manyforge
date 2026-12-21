@@ -12,18 +12,41 @@ describe("auth guide", () => {
     expect(siteOriginOf("not a url")).toBeNull();
   });
 
-  it("the SSR snippet reads the two gateway headers and decodes base64url JSON", () => {
+  it("the SSR snippets use the synchronous getUser of @manyforge/auth/server, not hand-decoded headers", () => {
     expect(SSR_STATE_HEADER).toBe("x-manyforge-auth-state");
     expect(SSR_USER_HEADER).toBe("x-manyforge-auth-user");
-    expect(SNIPPETS.ssrUser).toContain('headers.get("x-manyforge-auth-state") !== "authenticated"');
-    expect(SNIPPETS.ssrUser).toContain('Buffer.from(raw, "base64url")');
-    for (const field of ["userId", "email", "name", "emailVerified", "sessionId", "expiresAt"]) expect(SNIPPETS.ssrUser).toContain(`${field}:`);
+    expect(SNIPPETS.ssrUser).toContain('import { getUser, type GatewayUser } from "@manyforge/auth/server"');
+    // A function over the request, not a statement floating at module level.
+    expect(SNIPPETS.ssrUser).toMatch(/export function \w+\(request: Request\): string \{\n\s+const user: GatewayUser \| null = getUser\(request\);/);
+    expect(SNIPPETS.protectAstro).toContain('import { getUser } from "@manyforge/auth/server"');
+    expect(SNIPPETS.protectAstro).toContain("getUser(Astro.request)");
+    for (const snippet of [SNIPPETS.ssrUser, SNIPPETS.protectServer]) expect(snippet).not.toMatch(/^(const user|if \(!user\)|return)/m); // nothing at module level but imports and declarations
+    for (const snippet of [SNIPPETS.ssrUser, SNIPPETS.protectAstro, SNIPPETS.protectServer]) {
+      expect(snippet).not.toMatch(/await getUser|Buffer|base64|JSON\.parse|headers\.get|currentUser/);
+    }
+    for (const field of ["userId", "email", "name", "emailVerified", "sessionId", "expiresAt"]) expect(SNIPPETS.ssrUser).toContain(field);
+  });
+
+  it("the protected server route is a complete Elysia .get handler, as in docs/auth.md", () => {
+    expect(SNIPPETS.protectServer).toBe(`// Uma rota do Elysia: o handler recebe o Request do pedido
+import { Elysia } from "elysia";
+import { getUser } from "@manyforge/auth/server";
+
+new Elysia().get("/conta", ({ request }) => {
+  const user = getUser(request);
+  if (!user) return new Response(null, { status: 302, headers: { location: "/login" } });
+  return \`Logado como \${user.email}\`;
+});`);
+  });
+
+  it("installs from npm, never from the ManyForge workspace", () => {
+    expect(SNIPPETS.install).toBe("npm install @manyforge/auth");
+    for (const snippet of Object.values(SNIPPETS)) expect(snippet).not.toContain("workspace:");
   });
 
   it("the browser snippets use the @manyforge/auth API and never a base URL or key", () => {
     expect(SNIPPETS.client).toContain('import { createAuth } from "@manyforge/auth"');
     expect(SNIPPETS.client).toContain("createAuth()");
-    expect(SNIPPETS.install).toContain('"@manyforge/auth": "workspace:*"');
     expect(SNIPPETS.social).toContain('auth.signInWith("github", { callbackURL: "/conta" })');
     expect(SNIPPETS.signOut).toContain("auth.signOut()");
     for (const snippet of Object.values(SNIPPETS)) expect(snippet).not.toMatch(/baseURL|clientSecret|BETTER_AUTH/);

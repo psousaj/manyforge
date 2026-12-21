@@ -1,5 +1,5 @@
-export { createAuth } from "./client";
-export { AUTH_ERROR_CODES } from "./types";
+export { createAuth } from "./client.js";
+export { AUTH_ERROR_CODES } from "./types.js";
 export type {
   AuthClientOptions,
   AuthConfig,
@@ -10,4 +10,4 @@ export type {
   AuthSession,
   AuthUser,
   ManyForgeAuth,
-} from "./types";
+} from "./types.js";
