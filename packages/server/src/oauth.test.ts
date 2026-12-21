@@ -34,7 +34,7 @@ afterEach(async () => {
 });
 
 /**
- * For the two volume tests (lockout levels, the global ceiling) that submit dozens of identical wrong passwords: each argon2 run is
+ * For the volume tests (lockout levels, independent buckets, the global ceiling) that submit identical wrong passwords: each argon2 run is
  * ~100 ms and the login verifies one at a time, so 50+ of them starve the 5 s test timeout under load. This verifier runs the real
  * `Bun.password.verify` once for the repeated fixture password "wrong" against a given hash and reuses that real result for the
  * same password and hash. Any other password, the correct one included, is always verified for real. Create one per test: nothing is shared.
@@ -1364,6 +1364,8 @@ describe("M1: the login lockout is per address bucket, with a global ceiling", (
   });
 
   test("each bucket doubles on its own, and a success elsewhere resets nothing of another bucket's failures", async () => {
+    await env.cleanup();
+    await boot({ oauthTuning: memoizeWrongFixture() });
     const client = await approvedClient();
     expect((await failFrom(client, 5, "203.0.113.9")).headers.get("retry-after")).toBe("900");
     env.clock.now += 901_000;
