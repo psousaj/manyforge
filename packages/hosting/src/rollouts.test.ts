@@ -376,7 +376,7 @@ describe("recycle", () => {
     const { projectId, digest } = await liveProduction(h);
     const first = (route(h, projectId) as { instanceId: string }).instanceId;
     expect(h.world.created[0]?.resources.maxLifetimeSeconds).toBe(7 * 24 * 3600);
-    await h.clock.advance(PRODUCTION_RECYCLE_AFTER_MS - 60_000);
+    await h.clock.advanceIdle(PRODUCTION_RECYCLE_AFTER_MS - 60_000); // nearly 7 days of 15 s liveness checks, the last half hour fully settled
     expect(h.instances.get(first)?.status).toBe("ready");
     expect(rolloutsOf(projectId)).toHaveLength(1);
     const { seen } = await watchRoute(h, projectId, h.clock.advance(120_000));
@@ -394,7 +394,7 @@ describe("recycle", () => {
     const { projectId } = await liveProduction(h);
     const other = await liveProduction(h); // a second production fills the runtime (2 of 2)
     const first = (route(h, projectId) as { instanceId: string }).instanceId;
-    await h.clock.advance(PRODUCTION_RECYCLE_AFTER_MS + 1_000);
+    await h.clock.advanceIdle(PRODUCTION_RECYCLE_AFTER_MS + 1_000);
     await settle(h);
     expect(h.instances.get(first)?.status).toBe("ready");
     expect(rolloutsOf(projectId)).toHaveLength(1); // no candidate could start

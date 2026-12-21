@@ -211,7 +211,8 @@ describe("previews batch restart on dynamic hosting", () => {
     const first: string[] = [];
     for (let i = 0; i < 10; i++) first.push(await make());
     // a day later every instance has reached its lifetime and is paused; the start window is empty again
-    await e.hosting.clock.advance(25 * 60 * 60 * 1000);
+    // ten instances' 15 s liveness checks for a day; the last 90 minutes, which hold their lifetime end (24 h), are fully settled
+    await e.hosting.clock.advanceIdle(25 * 60 * 60 * 1000, 90 * 60 * 1000);
     const extra = await make(); // one start in the new window; its instance is running
     const batch = await rest(api(e.server, `/v1/projects/${id}/previews/batch`, token, "POST", { action: "restart", previewIds: [extra, ...first] }));
     expect(batch.status).toBe(200);

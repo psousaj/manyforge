@@ -246,12 +246,14 @@ describe("previews of dynamic artifacts", () => {
   });
 
   test("a second queued publish is 409 rollout_in_progress at once", async () => {
-    const e = await start({ rolloutWaitMs: 30, config: { maxInstances: 4, maxMemoryMiB: 1024 } });
+    const e = await start({ config: { maxInstances: 4, maxMemoryMiB: 1024 } });
     const { id, token, digest: v1 } = await liveRelease(e, "v1");
     const v2 = await uploadSite(e, id, token, site("v2"));
     await approvedPreview(e, id, token, v2);
     const v3 = await uploadSite(e, id, token, site("v3"));
     await approvedPreview(e, id, token, v3);
+    // the short wait applies to the calls under test only: the setup above finishes its rollouts however long real I/O takes
+    e.hosting.setRolloutWaitMs(30);
     // no fake time passes in these calls: the first is running, the second queued, the third refused
     const first = api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v2, expectedCurrentDigest: v1 });
     await Bun.sleep(10);
@@ -334,10 +336,11 @@ describe("publish and rollback of dynamic artifacts", () => {
   });
 
   test("a rollout still running after the wait answers 202 with its id, and finishes on its own", async () => {
-    const e = await start({ rolloutWaitMs: 40 });
+    const e = await start();
     const { id, token, digest: v1 } = await liveRelease(e, "v1");
     const v2 = await uploadSite(e, id, token, site("v2"));
     await approvedPreview(e, id, token, v2);
+    e.hosting.setRolloutWaitMs(40); // after the setup: its requests must not race this wait
     // no fake time passes, so the gate cannot finish within the 40 ms the server waits
     const pending = await api(e.server, `/v1/projects/${id}/publish`, token, "POST", { digest: v2, expectedCurrentDigest: v1 });
     expect(pending.status).toBe(202);

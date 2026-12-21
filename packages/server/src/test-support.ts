@@ -344,6 +344,11 @@ export type FakeHosting = {
   readonly world: FakeWorld;
   readonly clock: FakeClock;
   settle<T>(promise: Promise<T>): Promise<T>;
+  /**
+   * Changes how long the next publish, rollback and env apply requests wait before answering 202 (real milliseconds).
+   * A test of the 202 path sets a short wait only after its own setup, whose requests must not race it.
+   */
+  setRolloutWaitMs(ms: number): void;
 };
 export type FakeHostingOptions = {
   readonly config?: Partial<HostingConfig>;
@@ -384,18 +389,24 @@ export function fakeHosting(parts: {
     host: world.host,
     hosts: { site: (id: string) => `${id}.sites.test`, preview: (id: string) => `${id}.previews.test` },
   });
+  let rolloutWaitMs = parts.options?.rolloutWaitMs ?? 5_000;
   return {
     supervisor,
     world,
     clock: fake,
     settle: (promise) => fake.until(promise, { maxMs: 10 * 60 * 1000 }),
+    setRolloutWaitMs: (ms) => {
+      rolloutWaitMs = ms;
+    },
     backend: {
       supervisor,
       rollouts,
       projectRuntime,
       host: world.host,
       descriptorLimits: { minMemoryMiB: config.instanceMinMemoryMiB, maxMemoryMiB: config.instanceMaxMemoryMiB },
-      rolloutWaitMs: parts.options?.rolloutWaitMs ?? 5_000,
+      get rolloutWaitMs() {
+        return rolloutWaitMs;
+      },
     },
   };
 }
