@@ -33,6 +33,28 @@ afterEach(async () => {
   await env.cleanup();
 });
 
+/**
+ * For the two volume tests (lockout levels, the global ceiling) that submit dozens of identical wrong passwords: each argon2 run is
+ * ~100 ms and the login verifies one at a time, so 50+ of them starve the 5 s test timeout under load. This verifier runs the real
+ * `Bun.password.verify` once for the repeated fixture password "wrong" against a given hash and reuses that real result for the
+ * same password and hash. Any other password, the correct one included, is always verified for real. Create one per test: nothing is shared.
+ */
+function memoizeWrongFixture() {
+  const wrongResults = new Map<string, Promise<boolean>>();
+  return {
+    verifyPassword: (password: string, hash: string): Promise<boolean> => {
+      if (password !== "wrong") return Bun.password.verify(password, hash);
+      const key = `${password}\0${hash}`;
+      let result = wrongResults.get(key);
+      if (result === undefined) {
+        result = Bun.password.verify(password, hash);
+        wrongResults.set(key, result);
+      }
+      return result;
+    },
+  };
+}
+
 const noProjects = { projectExists: () => false };
 const peer = (address: string): PeerInfo => ({ requestIP: () => ({ address }) });
 
@@ -843,6 +865,8 @@ describe("lockout", () => {
   }
 
   test("5 wrong passwords in 15 minutes lock the login for 15 minutes, doubling each time up to 24 hours", async () => {
+    await env.cleanup();
+    await boot({ oauthTuning: memoizeWrongFixture() });
     const client = await newClient();
     await consent(client); // an approved client: an unapproved one would be pruned after 24 hours of simulated time
     const locked = await fail(client, 5);
@@ -1397,6 +1421,8 @@ describe("M1: the login lockout is per address bucket, with a global ceiling", (
   });
 
   test("the default ceiling is 50 failures an hour", async () => {
+    await env.cleanup();
+    await boot({ oauthTuning: memoizeWrongFixture() });
     const client = await approvedClient();
     for (let i = 0; i < 49; i++) await failFrom(client, 1, `10.${i}.0.9`);
     expect((await begin(client, {}, "198.51.100.77")).status).toBe(200);
