@@ -125,3 +125,7 @@ const app = new Elysia().get("/account", ({ request }) => {
 - It has no database SDK: ManyForge Auth owns the per-project user store, and a site's own database is separate.
 - The browser entry contains no Node imports or server/database modules; its only runtime dependency is `better-auth` 1.7.30.
 - The full ManyForge Auth reference is `docs/auth.md` in the ManyForge repository.
+
+## License
+
+The `@manyforge/auth` package is licensed under the Apache License, Version 2.0. See `LICENSE` in this package.
