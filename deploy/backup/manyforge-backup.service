@@ -1,0 +1,43 @@
+[Unit]
+Description=ManyForge backup (stops ManyForge and PostgreSQL for a short copy)
+Documentation=https://github.com/psousaj/manyforge/blob/main/docs/deploy-docker.md
+Requires=docker.service
+After=docker.service network-online.target
+# A catch-up run after boot waits for the recovery instead of colliding with its lock.
+After=manyforge-backup-recover.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/manyforge-backup/manyforge-backup.sh
+# Runs however the backup ended, also when it was killed: restarts anything it left stopped.
+ExecStopPost=/usr/local/lib/manyforge-backup/manyforge-backup.sh --recover
+TimeoutStartSec=3h
+TimeoutStopSec=10min
+# A stop sends SIGTERM to the script only: it lets a `docker stop` or `start` finish and restarts the services itself.
+KillMode=mixed
+UMask=0077
+Nice=10
+IOSchedulingClass=best-effort
+
+# Root, because it reads a 0600 root file and writes root-only backups; it needs the Docker socket, which is why it is not
+# inside any container. Add ReadWritePaths= in a drop-in if BACKUP_DIR is somewhere else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/manyforge/backups
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+SystemCallArchitectures=native

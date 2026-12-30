@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily ManyForge backup
+
+[Timer]
+# 04:00 in the host's time zone; a run missed while the host was off happens after boot.
+# Change it with `systemctl edit manyforge-backup.timer`:
+#   [Timer]
+#   OnCalendar=
+#   OnCalendar=*-*-* 02,14:00:00
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

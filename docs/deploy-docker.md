@@ -179,7 +179,7 @@ Before anything is opened the process checks, and **refuses to start** (exit 1, 
 
 Dynamic mode adds secrets to the list; losing one of them is not recoverable:
 
-1. The **`/data` volume**: `manyforge.db` (control plane, releases, sealed env values, rollouts), `store/` (artifacts), `runtime/` (logs of crashed instances). `boxlite/` and `home/` are rebuildable caches (images and native assets; `runtime prepare` recreates them) and `sandbox-state/` is recreated by reconciliation; back them up only to save the re-pull.
+1. The **`/data` volume**: `manyforge.db` (control plane, releases, sealed env values, rollouts), `store/` (artifacts), `runtime/` (logs of crashed instances). `boxlite/` and `home/` are rebuildable caches (images and native assets; `runtime prepare` recreates them) and `sandbox-state/` is recreated by reconciliation; the [backup scripts](#backup-and-restore) leave them out.
 2. **`MANYFORGE_SECRETS_KEY`**, separately from the volume: without it every stored env value is unreadable.
 3. **`MANYFORGE_PREVIEW_SECRET`**: changing it invalidates every preview link and cookie.
 4. **The operator password** (in `MANYFORGE_OPERATOR_PASSWORD`, or its hash in `MANYFORGE_OPERATOR_PASSWORD_HASH`): the remote MCP and dashboard login.
@@ -220,7 +220,7 @@ Not covered: the Compose file itself (the flags were passed to `docker run`), Co
 
 **Connection budget.** `max_connections = 110`, `superuser_reserved_connections = 3`: 107 ordinary connections for the 103 ManyForge's startup check requires (auth 85 + app databases 18: 16 through the gate and 2 of the provisioner). With ManyForge Data on the requirement is 184 and does not fit; keep Data off. The check runs at startup and, while PostgreSQL cannot be reached yet, **retries in the background until it answers** (a server that answers and is too small refuses to start, as before).
 
-**First start in Coolify.** Set `MF_PG_ADMIN_PASSWORD` and `MANYFORGE_AUTH_KEY` (both "Literal") and, for app databases, `MANYFORGE_APP_DATABASE_ADDRESS=10.250.47.2` (needs `artifact-hosting` mode and `MANYFORGE_SECRETS_KEY`). Redeploy. On a **fresh** `manyforge-pg` volume (a new installation, or one that always had the password empty) the one-shot initializer runs `initdb` once before the server starts; every later deploy only validates the existing cluster and recreates the probe. Fresh initialization is not a restore: if a backup was taken while platform PostgreSQL, ManyForge Auth or app databases were enabled, restoring only `/data` and leaving `manyforge-pg` empty creates an unrelated empty cluster while the restored `manyforge.db` still references roles and databases that are not there. Restore the matching stopped PostgreSQL volume archive taken at the same point, or treat that state as lost; see [Backup and restore](#backup-and-restore). **Back up `manyforge-pg`** as part of the matching stopped set; nothing here takes automatic backups (issue #17).
+**First start in Coolify.** Set `MF_PG_ADMIN_PASSWORD` and `MANYFORGE_AUTH_KEY` (both "Literal") and, for app databases, `MANYFORGE_APP_DATABASE_ADDRESS=10.250.47.2` (needs `artifact-hosting` mode and `MANYFORGE_SECRETS_KEY`). Redeploy. On a **fresh** `manyforge-pg` volume (a new installation, or one that always had the password empty) the one-shot initializer runs `initdb` once before the server starts; every later deploy only validates the existing cluster and recreates the probe. Fresh initialization is not a restore: if a backup was taken while platform PostgreSQL, ManyForge Auth or app databases were enabled, restoring only `/data` and leaving `manyforge-pg` empty creates an unrelated empty cluster while the restored `manyforge.db` still references roles and databases that are not there. Restore the matching stopped PostgreSQL volume archive taken at the same point, or treat that state as lost; see [Backup and restore](#backup-and-restore). **Back up `manyforge-pg`** as part of the matching stopped set: the [host backup](#backup-and-restore) does, once installed; the compose stack by itself takes no backups.
 
 **Checks.** `scripts/smoke-pg-gate.sh` brings up the one-shot initializer, `postgres` and `pg-gate` locally with the real networks and checks the whole matrix: the initializer builds the shared image without pulling, initializes once, re-runs through an unconditional `env -i` (an inherited marker cannot skip it), refuses a restored probe that is not empty without deleting it, also refuses an unreadable non-empty probe as uid 999 without changing its mode or contents, is idempotent on the live cluster and scrubs its environment; a restart keeps the cluster and the uid 65532 probe; the admin only over the socket, a tenant only in its own database and only through the gate, no direct path to PostgreSQL from the tenant network, exactly 16 of 20 simultaneous contenders holding a server slot, and the empty-password topology (no cluster, but a usable probe). `bun run test:pg:socket` builds the image, initializes a disposable named volume with `mf-volume-init` exactly as Compose does, removes it afterwards, and runs the auth and app-database suites against it over the unix socket.
 
@@ -386,31 +386,75 @@ Stateful data is **not only** the `/data` volume. Back up every component in use
 
 **Back up the original keys separately from all data backups.** Restore the same original values, never newly generated ones: a new `MANYFORGE_SECRETS_KEY` cannot decrypt stored environment values, and a new `MANYFORGE_AUTH_KEY` cannot recover existing encrypted Auth secrets. Keeping a key in the same backup or next to the volume defeats its encryption; a backup without the key cannot be recovered. See [`MANYFORGE_SECRETS_KEY` and its backup](#manyforge_secrets_key-and-its-backup) and the Auth key warning in [auth](auth.md).
 
-For the volume-backed installation, stop ManyForge first, then PostgreSQL, using the same Compose file before copying so SQLite, PostgreSQL and local artifacts come from the same stopped point:
+`deploy/backup/` automates this for the Docker volumes. The scripts run **on the host, as root** (the ManyForge container has no Docker socket and must not get one). One run stops ManyForge, then PostgreSQL (each with its own stop timeout), copies both volumes from that same stopped point, starts PostgreSQL and then ManyForge again, and only then compresses, checksums, verifies and uploads. Containers are found by the volume they mount, so Coolify's renaming on every deploy does not matter. A failure or signal restarts what was stopped; a redeploy during the copy discards the copy.
+
+**In the backup:** `/data` (without `boxlite/`, `home/`, `tmp/`, `sandbox-state/`, `mcp-staging/` and the artifact staging and blob cache: rebuildable caches, live VM state and unfinished uploads) and the whole PostgreSQL volume. **Not in it:** artifacts in R2/S3 (protect the bucket itself; ManyForge never deletes objects), the keys above, and the platform's own configuration (Coolify variables).
+
+### Install
+
+Needs bash, Docker, GNU tar, gzip, coreutils, `flock`, and for the remote copy curl 7.88 or later (Debian 12, Ubuntu 24.04 or newer; the 7.81 of Ubuntu 22.04 signs requests wrongly and is refused). From a checkout, as root:
 
 ```sh
-docker compose -f docker-compose.coolify.yml stop manyforge
-docker compose -f docker-compose.coolify.yml stop postgres
-docker run --rm -v <manyforge-data-volume>:/data:ro -v "$PWD":/backup ubuntu:24.04 \
-  tar czpf /backup/manyforge-data.tgz -C /data .
-# Only when platform PostgreSQL is enabled:
-docker run --rm -v <manyforge-pg-volume>:/pgdata:ro -v "$PWD":/backup ubuntu:24.04 \
-  tar czpf /backup/manyforge-pg.tgz -C /pgdata .
+install -d -m 0755 /usr/local/lib/manyforge-backup
+install -m 0755 deploy/backup/manyforge-backup.sh deploy/backup/manyforge-restore.sh /usr/local/lib/manyforge-backup/
+install -d -m 0700 /etc/manyforge
+mkdir -p -m 0700 /srv/manyforge/backups
+install -m 0600 deploy/backup/backup.env.example /etc/manyforge/backup.env    # then set the volume names
+install -m 0644 deploy/backup/manyforge-backup.service deploy/backup/manyforge-backup.timer \
+  deploy/backup/manyforge-backup-recover.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable manyforge-backup-recover.service    # before anything is ever stopped
+systemctl start manyforge-backup.service             # first backup, now: a short outage
+journalctl -u manyforge-backup -n 40
+systemctl enable --now manyforge-backup.timer
 ```
 
-When `MANYFORGE_BLOB_STORE=s3`, copy or snapshot the bucket from that same stopped point; neither ManyForge nor PostgreSQL is writing while both are stopped. Do not restart the services between capturing components. Then start the stack through its normal deployment and keep the keys outside `/backup`.
+### Configuration (`/etc/manyforge/backup.env`, mode 0600)
 
-Restore into empty volumes as root with `-p` so owners (uid 65532 for `/data`, uid 999 for `PGDATA`) and modes (`0700`) are preserved, put the **original keys** back in the environment, and start the image on the restored volumes. If PostgreSQL is in use, restore its matching stopped-volume archive at the same time:
+`KEY=VALUE` lines, read and never executed; unknown keys are refused.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `DATA_VOLUME`, `PG_VOLUME` | required | Volume names (`docker volume ls`). `PG_VOLUME=none` only for an installation without platform PostgreSQL. |
+| `BACKUP_DIR` | `/srv/manyforge/backups` | Local destination. If you change it, add `ReadWritePaths=` for it to both services (`systemctl edit`). |
+| `LOCAL_KEEP`, `REMOTE_KEEP` | `7`, `14` | How many backups to keep at each destination. |
+| `MIN_FREE_MIB` | `2048` | Nothing is stopped unless `BACKUP_DIR` has twice the volumes' size free plus this. |
+| `HEALTH_TIMEOUT` | `180` | Seconds to wait for healthy containers after the restart. |
+| `BACKUP_S3_ENDPOINT`, `_BUCKET`, `_PREFIX`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | unset | Remote copy (R2 or S3): all five or none. `BACKUP_S3_REGION` defaults to `auto`. |
+| `HELPER_IMAGE` | pinned `ubuntu:24.04` | The throwaway container that reads and writes the volumes (no network, no capabilities beyond file access). |
+
+For the remote copy use a **bucket of its own** (or at least its own prefix) and an R2 token limited to it. In the artifact bucket the prefixes `blobs/` and `artifacts/` are refused.
+
+**Schedule:** daily at 04:00 host time, and after boot if the host was off then (`Persistent=true`). Change it with `systemctl edit manyforge-backup.timer`: an empty `OnCalendar=` line, then the new one.
+
+**Result:** each run is one `manyforge-backup-<UTC>.tar` (manifest, `data.tar.gz`, `pg.tar.gz`) and a `.sha256` next to it. The log says `LOCAL BACKUP OK` and `REMOTE UPLOAD OK` or `FAILED` separately. Exit status: `0` done; `1` no backup, or the services did not come back healthy; `2` configuration; `3` local copy good, remote failed. **Nothing alerts you**: check `systemctl status manyforge-backup` or monitor the unit.
+
+**Retention** deletes only complete backups with the tool's exact name, never the newest, never other files (`pre-*.tgz` and the like stay), removes nothing remotely when the upload failed, and removes nothing at all when the services are not healthy after the backup. To keep a particular backup (before an upgrade), copy it and its `.sha256` elsewhere.
+
+**Interrupted runs:** the services are restarted by the script, by the unit's `ExecStopPost`, and after a power loss by `manyforge-backup-recover.service`; by hand: `manyforge-backup.sh --recover`. A `SERVICE DOWN` line in the log says why. If Docker did not answer or a container would not start, the list of stopped containers is kept: fix that and run `--recover`; no new backup runs until then. If a container was removed and not replaced, redeploy.
+
+### Restore
+
+Always the full set: there is no per-project restore. The target volumes must be **empty and unused**; missing ones are created.
+
+1. Install the scripts as above (for a remote copy, `backup.env` needs the `BACKUP_S3_*` values).
+2. Find the volume names the stack will use (Coolify: `<resource id>_manyforge-data` and `_manyforge-pg`). If a first deploy already filled them, stop the stack and remove those two volumes, after making sure they hold nothing you want.
+3. Restore from a local file (with its `.sha256`) or from the bucket:
 
 ```sh
-docker run --rm -v <new-data-volume>:/data -v "$PWD":/backup:ro ubuntu:24.04 \
-  tar xzpf /backup/manyforge-data.tgz -C /data
-# Only when the backup includes platform PostgreSQL:
-docker run --rm -v <new-pg-volume>:/pgdata -v "$PWD":/backup:ro ubuntu:24.04 \
-  tar xzpf /backup/manyforge-pg.tgz -C /pgdata
+cd /usr/local/lib/manyforge-backup
+./manyforge-restore.sh --list-s3
+./manyforge-restore.sh --data-volume <data volume> --pg-volume <pg volume> --from-s3 manyforge-backup-<UTC>.tar
+./manyforge-restore.sh --data-volume <data volume> --pg-volume <pg volume> /path/to/manyforge-backup-<UTC>.tar
 ```
 
-**Missing PostgreSQL restore is not a fresh install.** If the backup was taken while ManyForge Auth or app databases were enabled, leaving `manyforge-pg` empty makes the initializer run `initdb` for a brand-new cluster; restored `manyforge.db` rows still reference roles and databases that are not there, so auth and app-database state is not recovered. Restore the matching stopped PostgreSQL volume archive. A fresh cluster is only correct for a brand-new installation or a backup from an installation that never used platform PostgreSQL/auth/app databases. If the PostgreSQL backup is missing, treat that data as lost and restore another backup or roll forward; do not call the fresh cluster a successful restore. Likewise restore the matching R2/S3 bucket or object version when `MANYFORGE_BLOB_STORE=s3`.
+The checksum, manifest format, PostgreSQL major and targets are all checked before anything is written; a restore that fails half way, or during which a container used the volumes, is reported as failed and empties them again.
+
+4. Put the **original keys** in the environment of the stack.
+5. Start the same image or a newer one, never an older one (the manifest records the image and SQLite migration). Compose may warn that a volume was not created by it; it uses it anyway. In `artifact-hosting` mode, first run `docker compose run --rm manyforge runtime prepare`: the BoxLite image cache is not in the backup ([details](#manyforge-runtime-prepare)).
+6. Verify as below.
+
+**Missing PostgreSQL restore is not a fresh install.** If Auth or app databases were in use, starting with an empty `manyforge-pg` makes the initializer run `initdb` for a brand-new cluster while `manyforge.db` still references the old roles and databases. That data is then not recovered; do not call it a successful restore. Likewise the R2/S3 artifact bucket must still hold the objects the restored database references.
 
 ### Verifying a restore
 
@@ -420,17 +464,21 @@ Container health is **not** a restore check. The ManyForge healthcheck only prob
 - on a project with ManyForge Auth enabled, **sign in an existing account** (`POST /api/auth/sign-in/email` on its site host or through the browser) and confirm the session works; signing up creates new data and does not prove restored users, the original `MANYFORGE_AUTH_KEY` or the PostgreSQL restore;
 - when app databases are in use, exercise an existing database-backed app or query, not just the container health.
 
-On a restored volume the admin token is not reprinted, and the preview secret, `MANYFORGE_SECRETS_KEY` and `MANYFORGE_AUTH_KEY` come from the environment, not the volume. The backup contains token hashes, not tokens; protect it like any credential store. Encryption of backups, scheduling and retention are yours to add.
+On a restored volume the admin token is not reprinted, and the preview secret, `MANYFORGE_SECRETS_KEY` and `MANYFORGE_AUTH_KEY` come from the environment, not the volume. The backup contains token hashes and the Auth and app databases; it is **not encrypted**, so protect both destinations like a credential store.
 
 ### Migration downgrade/restore
 
-Take the complete consistent stopped backup described above **before** any upgrade, and record the original keys. After migration `0018_project_app_databases` (and later migrations), do not downgrade the binary against the same SQLite volume: the older binary may not understand the newer schema. Do not manually delete migration rows or edit the schema to simulate a rollback.
+Run a backup (`systemctl start manyforge-backup.service`) **before** any upgrade, set that archive aside from retention, and record the original keys. After migration `0018_project_app_databases` (and later migrations), do not downgrade the binary against the same SQLite volume: the older binary may not understand the newer schema. Do not manually delete migration rows or edit the schema to simulate a rollback.
 
 To roll back to the pre-upgrade image, restore the entire pre-upgrade set together before starting that older image with its original configuration and keys: the pre-upgrade `/data` volume (SQLite and local artifacts), the matching pre-upgrade platform PostgreSQL volume archive when PostgreSQL was enabled, and the matching pre-upgrade R2/S3 bucket state when `MANYFORGE_BLOB_STORE=s3`. Never pair a pre-upgrade SQLite file with a post-upgrade PostgreSQL cluster or bucket (or the reverse), and do not start the upgraded image on restored pre-upgrade volumes before deciding to roll back. Otherwise roll forward with a corrected image.
 
 ### What has actually been tested
 
-A stop/tar/restore of the `/data` volume into a new volume and start was tried once on one host (published site served). That run did not exercise restoring the matching platform PostgreSQL volume archive, an R2 bucket, existing-account sign-in, or a pre-upgrade migration rollback. This is **not a tested disaster-recovery procedure**; rehearse the complete restore on a clean host before relying on it, and report which components were actually restored and verified. No live (no-stop) backup procedure exists yet.
+`scripts/smoke-backup.sh` (local Docker, disposable resources): a round trip with the real ManyForge and PostgreSQL images in static mode (back up, delete the installation, restore from S3 into new volumes, sign in the existing Auth user, published site and earlier preview link work), with the services down **2.6 s** for a few MiB of data; and with stand-in containers the failure paths (failed copy, signals and kill during stop and copy, concurrent run, replaced containers, refusals, retention, upload failure). The S3 server was SeaweedFS with header SigV4; upload, listing, fetch and deletion were also run with curl 7.88, 8.5 and 8.18.
+
+**Not tested:** Cloudflare R2 itself, the systemd units on a root host (only `systemd-analyze verify`), a Coolify installation, microVMs re-created after a restore without `boxlite/` and `sandbox-state/` (no KVM on the test machine), per-project app databases, the R2 artifact bucket in the round trip, large volumes and a pre-upgrade migration rollback. Rehearse a restore on a clean host before relying on it.
+
+**Limits:** every backup is an outage that grows with the volume size; there is no live backup. The remote copy is a single PUT, so an archive above about 5 GB fails the upload (the local copy is kept). Leftovers of a failed upload are not cleaned from the bucket.
 
 Run exactly **one** container on a volume: SQLite and the artifact store are single-node by design. Avoid platform features that start a second container on the same volume while the first still runs (for example rolling updates). In `artifact-hosting` mode a second container is refused at startup by the runtime lock (validated, see above); in static mode nothing stops it, and the overlap was not validated.
 

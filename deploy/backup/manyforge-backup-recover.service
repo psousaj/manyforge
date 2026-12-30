@@ -1,0 +1,18 @@
+[Unit]
+# A power loss during a backup leaves ManyForge and PostgreSQL stopped, and Docker does not restart stopped containers.
+Description=Restart what an interrupted ManyForge backup left stopped
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/manyforge-backup/manyforge-backup.sh --recover
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/manyforge/backups
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
