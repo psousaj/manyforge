@@ -13,7 +13,7 @@ The supervisor ([ADR 0012](adr/0012-dynamic-artifact-hosting-mode.md), issue #14
 | `previewCreated({previewId, projectId, digest, expiresAt})` | Starts the preview's instance in the background (`state: "starting"`). A static artifact needs none (`"static"`). Refused with `runtime_capacity` (no eviction for previews), `env_incomplete` (names missing in the **preview** scope), `unknown_runtime`, `artifact_not_found`. |
 | `previewDeleted(previewId)` | Destroys the preview's instance. |
 | `retireProject(projectId)` | Project deletion: refuses new work for the project from now on (`rollout` answers `project_not_found`, `startPreview` `unknown`), waits for its running rollout, then destroys every instance of the project (production and previews) and drops its routes. Resolves `false` when a VM could not be confirmed gone. Idempotent; touches no store. See [project deletion](api.md#project-deletion). |
-| `restartPreview(previewId)` | Brings back a paused or failed preview with a fresh instance. |
+| `restartPreview(previewId)` | Brings back a paused or failed preview with a fresh instance, or replaces a running one whose VM has another egress policy than the project's. |
 | `publish({projectId, digest, expectedCurrentDigest})` | A production rollout of kind `publish` (or `recycle` when the digest is already live but its instance is not healthy). Resolves when the rollout finished, with a typed outcome. The digest that is already live (and healthy, or static) is answered at once without a rollout or the project's rollout queue: `{ok: true, changed: false, rolloutId: undefined}`. The outcome has `cleanupPending: true` when the old instance's destroy was rejected after the switch. |
 | `rollback({projectId, toDigest, expectedCurrentDigest})` | The same machinery, kind `rollback`. |
 | `applyEnv({projectId})` | Kind `env_change`: a candidate with the newest production env revision; a no-op when the live instance already runs it. |
@@ -58,7 +58,7 @@ Alias `linux-x64-v1` ([ADR 0012 amendment](adr/0012-dynamic-artifact-hosting-mod
 
 ## Production rollouts
 
-Kinds: `publish`, `rollback`, `env_change`, `recycle` (`egress_change` is not implemented). Steps:
+Kinds: `publish`, `rollback`, `env_change`, `recycle`. An [egress change](#egress) is applied as a `recycle`; there is no `egress_change` kind. Steps:
 
 1. **Admission** with nothing started: the digest is publishable (a dry run of the release store's own check), the production env scope has every name the descriptor requires (`env_incomplete` lists the missing ones), the runtime alias is in the catalog, and there is room.
 2. **First release only:** retire the project's previews and empty its app database (`resetForGoLive`; a failure ends the rollout `database_reset_failed`, nothing started). A publish of a project that already has a release, a rollback, an env change and a recycle skip this. See [app databases](app-databases.md#the-first-publish-empties-the-database-once). Then start the **candidate** (a new instance, its VM beside the old one) and run its health gate. **The release pointer is untouched until this passes.**
@@ -102,7 +102,17 @@ A project may carry an optional group label ([REST API: Project groups](api.md#p
 
 ### Egress
 
-`project_runtime.egress` is `none` (default, also with no row) or `public_internet` (the adapter keeps every non-public range, the host's own addresses and the Docker bridge blocked). It is read when an instance is created. There is no API to set it yet; the store method `ProjectRuntimeStore.setEgress` exists for the admin path of a later block.
+`project_runtime.egress` is `none` (default, also with no row) or `public_internet` (the adapter keeps every non-public range, the host's own addresses and the Docker bridge blocked). It is read when a VM is created, so a running VM keeps the policy it started with.
+
+It is set through `PUT /v1/projects/:id/runtime/egress` or the MCP tool `set_internet_access` ([REST API](api.md#internet-access-egress)), by the operator or a full-access grant. The supervisor's part:
+
+- `setEgress` stores the value (only when it differs) and emits `egress_changed`. The server logs `manyforge-runtime: egress <policy> project=<id> by=<operator_session|admin_token|mcp_grant>`. The log is the only record of who changed it.
+- `applyEgress` replaces a live production instance whose VM has another policy: a health-gated `recycle` of the same digest, with the env revision it runs with. It queues behind the project's running rollout, so a candidate that started with the old policy is replaced too. It needs room for a second VM (`runtime_capacity` otherwise).
+- Each instance in `status()` has `egress`: what its VM was created with. It is kept in memory only; after a ManyForge restart every VM is new and has the stored policy.
+- A restart in the same VM keeps the VM's policy. A crash loop's fresh VM, an in-place replacement and any new VM take the stored one.
+- A guest with another policy whose destroy has not answered, or was rejected, is reported (`egressCleanupPending()`, `egressCleanupPendingProjects()`) until it is confirmed gone. `applyEgress` waits for a destroy in flight and retries a rejected one. An in-flight destroy holds no capacity slot; a rejected one does.
+- A restart of ManyForge destroys the old VMs; reconciliation creates the new ones with the stored policy.
+- Previews are not replaced until `restartPreview`, which checks the start limit, the environment and the capacity before it retires the running one.
 
 ## Logs
 
@@ -141,4 +151,4 @@ The adapter halts every VM at its lifetime (7 days for production) and refuses `
 - The supervisor drives the adapter's `serve` one process per instance; a hung process is restarted by stopping and starting the VM because the adapter has no kill-by-process call.
 - The health `Host` header is the public host when the supervisor knows the preview id (not after a restart, when only the hash is stored): the fallback is `localhost`.
 - Environment values are held in plaintext in the controller's memory for the life of an instance (to restart it and to redact its output) and are passed to the adapter in `serve`'s `env`; the adapter's KVM suite shows they reach no file of the BoxLite home.
-- Not covered: workers without an HTTP port, persistent guest disk, ARM64, websockets, per-instance egress controls beyond `none`/`public_internet`, an API to read or set the egress policy, more than two VMs, soak.
+- Not covered: workers without an HTTP port, persistent guest disk, ARM64, websockets, per-instance egress controls beyond `none`/`public_internet`, more than two VMs, soak. Changing the policy through the API has no KVM run of its own: the network modes themselves were checked earlier ([hosting](validation/hosting-ovh-kvm.md), [app database](validation/appdb-network-ovh-kvm.md)).

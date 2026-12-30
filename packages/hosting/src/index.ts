@@ -61,6 +61,7 @@ export { createRuntimeHooks } from "./types";
 export type { ManagedEnv, ManagedEnvScope, ManagedEnvSource } from "./managed-env";
 export type {
   DeliverFile,
+  EgressChangedBy,
   HostingEvent,
   HostingRuntime,
   InstanceStatusView,

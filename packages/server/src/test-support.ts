@@ -22,7 +22,7 @@ import {
   type AppDatabaseProvisionError,
   type AppDatabaseProvisionResult,
 } from "@manyforge/app-database";
-import { createSupervisor, hostingConfig, type HostingConfig, type Supervisor } from "@manyforge/hosting";
+import { createSupervisor, hostingConfig, type HostingConfig, type HostingEvent, type Supervisor } from "@manyforge/hosting";
 import { FakeClock, FakeWorld } from "@manyforge/hosting/test-support";
 import { createSecretBox, type SecretBox } from "@manyforge/secrets";
 import {
@@ -343,6 +343,8 @@ export type FakeHosting = {
   readonly supervisor: Supervisor;
   readonly world: FakeWorld;
   readonly clock: FakeClock;
+  /** The supervisor's operator events, in order. */
+  readonly events: HostingEvent[];
   settle<T>(promise: Promise<T>): Promise<T>;
   /**
    * Changes how long the next publish, rollback and env apply requests wait before answering 202 (real milliseconds).
@@ -372,7 +374,9 @@ export function fakeHosting(parts: {
   const projectRuntime = new ProjectRuntimeStore(storage.db, { clock: () => fake.now() });
   // Tests keep the old 2-instance cap unless a test says otherwise; the product default is no cap.
   const config = hostingConfig({ logDir: join(workDir, "runtime", "logs"), maxInstances: 2, ...parts.options?.config });
+  const events: HostingEvent[] = [];
   const supervisor = createSupervisor({
+    onEvent: (event) => events.push(event),
     runtime: world.runtime,
     hooks: world.hooks,
     artifacts: parts.artifacts,
@@ -394,6 +398,7 @@ export function fakeHosting(parts: {
     supervisor,
     world,
     clock: fake,
+    events,
     settle: (promise) => fake.until(promise, { maxMs: 10 * 60 * 1000 }),
     setRolloutWaitMs: (ms) => {
       rolloutWaitMs = ms;

@@ -19,7 +19,7 @@ Until the hosting runtime is wired (later blocks of #14), `startServer` **refuse
 This is the validated deployment profile (docker image, `--cap-drop ALL`, `no-new-privileges`, read-only root, `/dev/kvm` plus the `kvm` group added, no Docker socket, no blanket privileged mode). BoxLite's own jailer cannot start inside Docker, so isolation rests on the hardware boundary (KVM), the container's confinement of the VMM process, and the controls below. This is a recorded decision, not a claim that the jailer's additional layer is unnecessary: the threat model keeps that residual risk ([threat model](../threat-model.md)). Native Linux installs may turn the jailer on.
 
 ### Network egress: `none` by default
-A workload's guest has no network path out: no host, no other tenant, no metadata service, no public internet. The admin-only opt-in `public_internet` allows public destinations and keeps every non-public address range blocked (the adapter's non-public CIDR list, the host's own interface addresses and the Docker bridge). It is set by the operator through the management API with an admin credential; a project-scoped token and an agent cannot grant it. Inbound traffic reaches the guest only through the ManyForge routing layer.
+A workload's guest has no network path out: no host, no other tenant, no metadata service, no public internet. The admin-only opt-in `public_internet` allows public destinations and keeps every non-public address range blocked (the adapter's non-public CIDR list, the host's own interface addresses and the Docker bridge). It is set by the operator through the management API with an admin credential; a project-scoped token and an agent cannot grant it. *The last clause is superseded for full-access grants by the [amendment of 2026-12-30](#amendment-2026-12-30-full-access-grants-may-open-egress).* Inbound traffic reaches the guest only through the ManyForge routing layer.
 
 ### Runtime catalog: Bun only, immutable aliases
 *"Bun only" is superseded by the [amendment of 2026-12-30](#amendment-2026-12-30-compiled-linux-binaries); immutability and the tenant having no choice of image stand.*
@@ -124,3 +124,17 @@ Decided and built in `packages/hosting` ([documentation](../hosting.md), [KVM ev
 A compiled Rust probe in the same guest (egress `none`) could not connect to public addresses, the metadata address, the Docker bridge or the container network, saw no `/dev/kvm` or Docker socket, and had 1 CPU, about 73 MiB of memory (`memoryMiB` 96) and only the platform's and the project's variables. Names still resolve in that guest, the DNS channel already recorded from M0 ([runtime interface](../runtime-interface.md)). A program that never listens was refused at publish (`health_gate_failed`) and the live release kept serving.
 
 **Still open:** the KVM cases in `hosting.boxlitetest.ts` were not run as a suite; a complete authenticated gzip upload through Cloudflare was not run (the Bun artifact went through the chunked MCP upload).
+
+## Amendment (2026-12-30): full-access grants may open egress
+
+**Why.** Owner decision: an agent that deploys an app which calls an external service must be able to turn that access on, without the operator doing it by hand. This reverses "an agent cannot grant it" for full-access grants.
+
+**Decisions.**
+- `PUT /v1/projects/:id/runtime/egress` and the MCP tool `set_internet_access` change the policy. Both need full access: an admin token, the dashboard session or a full-access grant, like `create_project`. A project token or a one-project grant is refused.
+- The default stays `none`. `public_internet` keeps its meaning: every public address and port over IPv4; private ranges, the metadata address, the host and the Docker bridge stay blocked.
+- A live dynamic app is moved by a health-gated `recycle` rollout. A running preview changes at `restart_preview`.
+
+**Accepted residual risk.** A full-access agent steered by injected text (in logs, pages or files) can open one project's egress. That project's code can then send its data out, or abuse the host's IP address.
+
+**Mitigations.** The full-access requirement; the tool description and agent guide ask for the user's agreement (guidance, not a control); one server log line per change with the kind of credential; the policy and each VM's policy are visible in the runtime view and the dashboard's API; private ranges stay blocked. There is no audit record beyond the log.
+

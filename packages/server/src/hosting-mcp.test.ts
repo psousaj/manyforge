@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { authorizedClient } from "./mcp-test-support";
+import { authorizedClient, ISSUER } from "./mcp-test-support";
 import { setup, testMcpConfig, type Env } from "./test-support";
 
 const DESCRIPTOR = {
@@ -211,6 +211,34 @@ describe("the deploy loop of a dynamic app over MCP", () => {
     expect(ok(await tool("set_project_group", { project_id: web, group: null }))).toEqual({ projectId: web, group: null });
     expect(ok(await tool("get_runtime_status", { project_id: web })).group).toBeNull();
     expect(ok(await tool("get_runtime_status", {})).groups).toEqual([{ group: "clinicare", projectIds: [api, landing].sort(), instances: 1, memoryMiB: 128 }]);
+  });
+
+  test("set_internet_access: a full-access grant may, a one-project grant may not (not even its own project); the log says mcp_grant", async () => {
+    env = (await setup({ mode: "artifact-hosting", mcp: await testMcpConfig([], true), hosting: {} })) as Fixture;
+    const e = env;
+    const admin = await authorizedClient(e);
+    const tool = asTool(e, admin.client);
+    const projectId = ok(await tool("create_project", {})).projectId as string;
+
+    const mine = await authorizedClient(e, `project:${projectId}`);
+    const refused = failure(await asTool(e, mine.client)("set_internet_access", { project_id: projectId, enabled: true }));
+    expect([refused.status, refused.code]).toEqual([403, "forbidden"]);
+    expect(JSON.stringify(refused)).toMatch(/operator or a full-access grant/);
+    expect(e.storage.sqlite.query("SELECT count(*) AS n FROM project_runtime").get()).toEqual({ n: 0 });
+
+    expect(ok(await tool("set_internet_access", { project_id: projectId, enabled: true }))).toEqual({ projectId, egress: "public_internet", rollout: null });
+    expect(e.hosting.events.filter((event) => event.event === "egress_changed").map((event) => [event.projectId, event.detail, event.by])).toEqual([[projectId, "public_internet", "mcp_grant"]]);
+
+    // a static admin token presented to /mcp is logged as what it is
+    const response = await e.server.fetch(
+      new Request(`${ISSUER}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${e.adminToken}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "set_internet_access", arguments: { project_id: projectId, enabled: false } } }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(e.hosting.events.filter((event) => event.event === "egress_changed").map((event) => event.by)).toEqual(["mcp_grant", "admin_token"]);
   });
 
   test("the schemas are strict: unknown fields and malformed values are refused before anything runs", async () => {

@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import type { TokenScope } from "@manyforge/storage";
 
+export type InternalCredentialKind = "mcp_grant" | "admin_token";
+
 /**
  * Short-lived credentials the remote MCP endpoint hands to its own in-process REST client.
  *
@@ -11,16 +13,24 @@ import type { TokenScope } from "@manyforge/storage";
  * a request that arrives from outside carrying one is refused before it reaches the API.
  */
 export class InternalCredentials {
-  readonly #live = new Map<string, TokenScope>();
+  readonly #live = new Map<string, { readonly scope: TokenScope; readonly kind: InternalCredentialKind }>();
 
-  /** `dispose` is idempotent; call it in a `finally`. */
-  mint(scope: TokenScope): { readonly secret: string; readonly dispose: () => void } {
+  /** `dispose` is idempotent; call it in a `finally`. `kind` is what the caller of `/mcp` presented, for the operator's log. */
+  mint(scope: TokenScope, kind: InternalCredentialKind = "mcp_grant"): { readonly secret: string; readonly dispose: () => void } {
     const secret = `mfi_${randomBytes(32).toString("base64url")}`;
-    this.#live.set(secret, scope);
+    this.#live.set(secret, { scope, kind });
     return { secret, dispose: () => void this.#live.delete(secret) };
   }
 
   resolve(secret: string): TokenScope | undefined {
+    return this.#entry(secret)?.scope;
+  }
+
+  kindOf(secret: string): InternalCredentialKind | undefined {
+    return this.#entry(secret)?.kind;
+  }
+
+  #entry(secret: string) {
     return typeof secret === "string" && secret.startsWith("mfi_") ? this.#live.get(secret) : undefined;
   }
 

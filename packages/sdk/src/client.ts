@@ -249,11 +249,35 @@ export type RuntimeInstanceInfo = {
   recentExits: number;
   expiresAt: string;
   lastUsedAt: string;
+  /**
+   * The egress policy its VM was created with; it can differ from the project's (`ProjectRuntime.egress`) until the instance is
+   * replaced. Absent while it has no VM yet, and from a server that predates it.
+   */
+  egress?: EgressPolicy;
+};
+/** A project's internet access: `none`, or `public_internet` (any public address and port; private networks and the host stay blocked). */
+export type EgressPolicy = "none" | "public_internet";
+const EGRESS_POLICIES: readonly EgressPolicy[] = ["none", "public_internet"];
+export type SetEgressOptions = RequestOptions & {
+  /** Move the live production instance to the policy now (a health-gated replacement with a fresh VM). Default true. */
+  apply?: boolean;
+};
+/**
+ * The stored policy, and the `recycle` rollout that applied it: `null` when none was needed or asked for, `pending` while it was
+ * still running (`202`; `rolloutId` is `null` while queued behind another rollout). `cleanupPending`: a VM with the other policy
+ * could not be confirmed destroyed yet and may still be running; it is retried.
+ */
+export type EgressUpdated = {
+  egress: EgressPolicy;
+  rollout: { rolloutId: string | null; state: RolloutState | "queued"; pending?: true } | null;
+  cleanupPending?: true;
 };
 export type ProjectRuntime = {
   /** The project's group label, `null` for none (and from a server that predates groups). */
   group: string | null;
-  egress: "none" | "public_internet";
+  egress: EgressPolicy;
+  /** Present when a VM with another policy than `egress` may still run: it is not in `instances` and is not confirmed destroyed. */
+  egressCleanupPending?: true;
   production: { digest: string; dynamic: boolean; state: PreviewInstanceState; instance: RuntimeInstanceInfo | null } | null;
   lastRollout: { rolloutId: string; kind: RolloutInfo["kind"]; state: RolloutState; targetDigest: string; failureReason: string | null; createdAt: string; updatedAt: string } | null;
   instances: RuntimeInstanceInfo[];
@@ -282,6 +306,8 @@ export type ServerRuntime = {
   host: { memAvailableMiB: number; cgroupHeadroomMiB: number | null; freeDiskBytes: number };
   instances: (RuntimeInstanceInfo & { projectId: string; group: string | null })[];
   unfinishedRollouts: { rolloutId: string; projectId: string; group: string | null; kind: string; state: string }[];
+  /** Projects with a VM of another egress policy that is not confirmed destroyed; absent when there is none. */
+  egressCleanupPending?: string[];
   /** Per group: its projects, the instances holding a guest VM and those guests' memory in total. `[]` from a server that predates groups. */
   groups: ProjectGroupUsage[];
 };
@@ -667,6 +693,7 @@ function instanceInfo(value: unknown): RuntimeInstanceInfo {
     recentExits: int(o, "recentExits"),
     expiresAt: str(o, "expiresAt"),
     lastUsedAt: str(o, "lastUsedAt"),
+    ...(o.egress !== undefined ? { egress: oneOf(o, "egress", EGRESS_POLICIES) } : {}),
   };
 }
 const ROLLOUT_KINDS = ["publish", "rollback", "env_change", "recycle"] as const;
@@ -699,7 +726,8 @@ function projectRuntime(value: unknown): ProjectRuntime {
   if (!Array.isArray(o.instances)) return invalidResponse("instances");
   return {
     group: optionalNullableStr(o, "group"),
-    egress: oneOf(o, "egress", ["none", "public_internet"] as const),
+    egress: oneOf(o, "egress", EGRESS_POLICIES),
+    ...(o.egressCleanupPending === undefined ? {} : o.egressCleanupPending === true ? { egressCleanupPending: true as const } : invalidResponse("egressCleanupPending")),
     production:
       production === null
         ? null
@@ -723,6 +751,20 @@ function projectRuntime(value: unknown): ProjectRuntime {
           },
     instances: o.instances.map(instanceInfo),
   };
+}
+function egressUpdated(status: number, value: unknown): EgressUpdated {
+  const o = rec(value, "egress");
+  let rollout: EgressUpdated["rollout"] = null;
+  if (o.rollout !== null) {
+    const r = rec(o.rollout, "rollout");
+    rollout = {
+      rolloutId: nullableStr(r, "rolloutId"),
+      state: oneOf(r, "state", [...ROLLOUT_STATES, "queued"] as const),
+      ...(status === 202 ? { pending: true as const } : {}),
+    };
+  }
+  if (o.cleanupPending !== undefined && o.cleanupPending !== true) return invalidResponse("cleanupPending");
+  return { egress: oneOf(o, "egress", EGRESS_POLICIES), rollout, ...(o.cleanupPending === true ? { cleanupPending: true as const } : {}) };
 }
 function runtimeLogs(value: unknown): RuntimeLogs {
   const o = rec(value, "logs");
@@ -771,6 +813,7 @@ function serverRuntime(value: unknown): ServerRuntime {
       return { rolloutId: str(r, "rolloutId"), projectId: str(r, "projectId"), group: optionalNullableStr(r, "group"), kind: str(r, "kind"), state: str(r, "state") };
     }),
     groups: o.groups === undefined ? [] : projectGroups(o.groups),
+    ...(o.egressCleanupPending === undefined ? {} : { egressCleanupPending: strings(o.egressCleanupPending, "egressCleanupPending") }),
   };
 }
 
@@ -1281,6 +1324,21 @@ export function createClient(options: ClientOptions) {
       const segment = projectSegment(projectId);
       if (typeof rolloutId !== "string" || !ROLLOUT_ID.test(rolloutId)) invalidArgument("rolloutId is malformed");
       return rolloutInfo((await json("GET", `/v1/projects/${segment}/rollouts/${encodeURIComponent(rolloutId)}`, undefined, opts)).json);
+    },
+
+    /**
+     * Full access only (the operator, an admin token or a full-access grant): turns the project's internet access on or off. With
+     * `apply` (the default) a live dynamic app is replaced by a fresh VM of the same release behind the health check, with no
+     * downtime; a running preview keeps its policy until `restartPreview`. Idempotent. A failed rollout is an `ApiError` with
+     * `details.egressUpdated: true`: the setting is saved and the running VM still has the old policy (call again to retry).
+     */
+    async setEgress(projectId: string, egress: EgressPolicy, opts?: SetEgressOptions): Promise<EgressUpdated> {
+      const segment = projectSegment(projectId);
+      if (!EGRESS_POLICIES.includes(egress)) invalidArgument("egress must be none or public_internet");
+      const apply = opts?.apply;
+      if (apply !== undefined && typeof apply !== "boolean") invalidArgument("apply must be a boolean");
+      const reply = await json("PUT", `/v1/projects/${segment}/runtime/egress`, { egress, ...(apply !== undefined ? { apply } : {}) }, opts, rolloutTimeoutMs);
+      return egressUpdated(reply.status, reply.json);
     },
 
     /** The project's runtime: egress policy, what production is running, the last rollout and its instances. */

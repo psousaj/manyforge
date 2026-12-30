@@ -28,6 +28,16 @@ describe("supervisor event logging", () => {
     );
   });
 
+  test("logs an egress change with the policy and the kind of credential, nothing else", () => {
+    for (const by of ["operator_session", "admin_token", "mcp_grant"]) {
+      expect(supervisorEventLogLine({ event: "egress_changed", projectId: "prj_test", detail: "public_internet", by })).toBe(
+        `manyforge-runtime: egress public_internet project=prj_test by=${by}`,
+      );
+    }
+    expect(supervisorEventLogLine({ event: "egress_changed", projectId: "prj_test", detail: "none", by: "mfk_secret" })).toBeUndefined();
+    expect(supervisorEventLogLine({ event: "egress_changed", projectId: "prj_test", detail: "anything", by: "admin_token" })).toBeUndefined();
+  });
+
   test("logs rollout terminal events with validated IDs and a fixed outcome only", () => {
     const event = {
       event: "rollout_finished",

@@ -447,6 +447,7 @@ export function createServer(options: CreateServerOptions): Server {
     ...(domainService !== undefined ? { domains: domainService } : {}),
     oauth,
     ...(dashboard !== undefined ? { dashboardSession: { authenticate: dashboard.authenticate } } : {}),
+    internalCredentialKind: (secret: string) => internal.kindOf(secret),
     unlockLogin: () => (operatorLogin === undefined ? oauth.audit({ event: "unlock" }) : operatorLogin.unlock()),
     limits,
     maxConcurrentUploadsPerProject: options.maxConcurrentUploadsPerProject ?? 2,

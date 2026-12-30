@@ -242,3 +242,83 @@ describe("dynamic hosting through the SDK", () => {
     rewrite = undefined;
   });
 });
+
+describe("internet access through the SDK", () => {
+  test("setEgress rolls the live app over, is idempotent, honours apply: false and shows each instance's policy", async () => {
+    const digest = await upload("v1");
+    await agent.publish(projectId, digest, null, { direct: true });
+    expect((await agent.getRuntime(projectId)).production?.instance?.egress).toBe("none");
+
+    const opened = await admin.setEgress(projectId, "public_internet");
+    expect(opened).toEqual({ egress: "public_internet", rollout: { rolloutId: expect.stringMatching(/^rol_/), state: "completed" } });
+    const view = await agent.getRuntime(projectId);
+    expect([view.egress, view.production?.instance?.egress, view.instances.map((i) => i.egress)]).toEqual(["public_internet", "public_internet", ["public_internet"]]);
+    expect(await admin.setEgress(projectId, "public_internet")).toEqual({ egress: "public_internet", rollout: null });
+    expect(await admin.setEgress(projectId, "none", { apply: false })).toEqual({ egress: "none", rollout: null });
+    expect((await agent.getRuntime(projectId)).production?.instance?.egress).toBe("public_internet");
+
+    env.hosting.world.onServed = (id) => env.hosting.world.setHealth(id, 500);
+    const failed = (await admin.setEgress(projectId, "none").catch((e: unknown) => e)) as ManyForgeApiError;
+    expect([failed.status, failed.code, failed.details?.egressUpdated]).toEqual([409, "health_check_failed", true]);
+    const refused = (await agent.setEgress(projectId, "public_internet").catch((e: unknown) => e)) as ManyForgeApiError;
+    expect([refused.status, refused.code]).toEqual([403, "forbidden"]);
+  });
+
+  test("a rollout still running is reported as pending", async () => {
+    const digest = await upload("v1");
+    await agent.publish(projectId, digest, null, { direct: true });
+    env.hosting.setRolloutWaitMs(20);
+    env.hosting.world.onServed = (id) => env.hosting.world.setHealth(id, undefined);
+    const still = createClient({ baseUrl: BASE_URL, token: env.adminToken, fetch: inProcessFetch(env) }); // the fake clock stands still
+    expect(await still.setEgress(projectId, "public_internet")).toEqual({
+      egress: "public_internet",
+      rollout: { rolloutId: expect.stringMatching(/^rol_/), state: "starting", pending: true },
+    });
+    for (const sandbox of env.hosting.world.sandboxes.values()) sandbox.health = "default";
+    await env.hosting.settle(env.hosting.supervisor.idle());
+  });
+
+  test("bad arguments send nothing; answers are parsed strictly; an older server's instances have no egress", async () => {
+    let sent = 0;
+    const counting = createClient({ baseUrl: BASE_URL, token: env.adminToken, fetch: async (input, init) => (sent++, inProcessFetch(env)(input, init)) });
+    for (const run of [
+      () => counting.setEgress(projectId, "allowlist" as never),
+      () => counting.setEgress(projectId, "none", { apply: "yes" as never }),
+      () => counting.setEgress("../x", "none"),
+    ]) {
+      expect(((await run().catch((e: unknown) => e)) as ManyForgeClientError).code).toBe("invalid_argument");
+    }
+    expect(sent).toBe(0);
+
+    const digest = await upload("v1");
+    await agent.publish(projectId, digest, null, { direct: true });
+    for (const change of [
+      (j: any) => ({ ...j, egress: "all" }),
+      (j: any) => ({ ...j, rollout: "done" }),
+      (j: any) => ({ ...j, cleanupPending: false }),
+      ({ rollout: _rollout, ...j }: any) => j,
+    ]) {
+      rewrite = (path, json) => (/egress$/.test(path) ? change(json) : json);
+      expect(((await admin.setEgress(projectId, "none").catch((e: unknown) => e)) as ManyForgeClientError).code).toBe("invalid_response");
+    }
+    rewrite = (path, json) => (/egress$/.test(path) ? { ...json, cleanupPending: true } : json);
+    expect(await admin.setEgress(projectId, "none")).toEqual({ egress: "none", rollout: null, cleanupPending: true });
+
+    // the views: absent unless a VM with the other policy may still run
+    expect(await agent.getRuntime(projectId)).not.toHaveProperty("egressCleanupPending");
+    expect(await admin.getServerRuntime()).not.toHaveProperty("egressCleanupPending");
+    rewrite = (path, json) => (/\/runtime$/.test(path) ? { ...json, egressCleanupPending: /projects/.test(path) ? true : [projectId] } : json);
+    expect((await agent.getRuntime(projectId)).egressCleanupPending).toBe(true);
+    expect((await admin.getServerRuntime()).egressCleanupPending).toEqual([projectId]);
+    rewrite = (path, json) => (/\/runtime$/.test(path) ? { ...json, egressCleanupPending: /projects/.test(path) ? "yes" : [1] } : json);
+    for (const read of [() => agent.getRuntime(projectId), () => admin.getServerRuntime()]) {
+      expect(((await read().catch((e: unknown) => e)) as ManyForgeClientError).code).toBe("invalid_response");
+    }
+
+    rewrite = (path, json) => (/runtime$/.test(path) ? { ...json, instances: json.instances.map(({ egress: _egress, ...i }: any) => i) } : json);
+    expect((await agent.getRuntime(projectId)).instances[0]).not.toHaveProperty("egress");
+    rewrite = (path, json) => (/runtime$/.test(path) ? { ...json, instances: json.instances.map((i: any) => ({ ...i, egress: "all" })) } : json);
+    expect(((await agent.getRuntime(projectId).catch((e: unknown) => e)) as ManyForgeClientError).code).toBe("invalid_response");
+    rewrite = undefined;
+  });
+});

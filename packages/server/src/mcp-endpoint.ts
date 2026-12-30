@@ -130,7 +130,8 @@ export function createMcpEndpoint(deps: McpEndpointDeps): McpEndpoint {
       return json(405, { error: { code: "method_not_allowed", message: "this endpoint accepts POST only" } }, { Allow: "POST", ...cors });
     }
 
-    const credential = deps.internal.mint(who.scope);
+    // No grant id: the caller presented a static `mfk_` token.
+    const credential = deps.internal.mint(who.scope, who.grantId === undefined ? "admin_token" : "mcp_grant");
     // In-process: there is no network to save, so compressing would only cost this server CPU and memory.
     const client = createClient({ baseUrl: deps.issuer, token: credential.secret, fetch: bridge, compressUploads: false });
     const context: McpRequestContext = { grantId: who.grantId, scope: who.scope, client };

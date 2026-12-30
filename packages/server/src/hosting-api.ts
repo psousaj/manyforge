@@ -24,7 +24,21 @@ const LOG_LINE_OVERHEAD_BYTES = 48;
 export type HostingBackend = {
   readonly supervisor: Pick<
     Supervisor,
-    "previewCreated" | "previewDeleted" | "restartPreview" | "publish" | "rollback" | "applyEnv" | "routeFor" | "stateOf" | "logs" | "status" | "retireProject"
+    | "previewCreated"
+    | "previewDeleted"
+    | "restartPreview"
+    | "publish"
+    | "rollback"
+    | "applyEnv"
+    | "setEgress"
+    | "applyEgress"
+    | "egressCleanupPending"
+    | "egressCleanupPendingProjects"
+    | "routeFor"
+    | "stateOf"
+    | "logs"
+    | "status"
+    | "retireProject"
   >;
   readonly rollouts: Pick<RolloutStore, "get" | "unfinishedFor" | "list" | "events">;
   readonly projectRuntime: Pick<ProjectRuntimeStore, "egress">;

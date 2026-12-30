@@ -154,6 +154,8 @@ export type InstanceStatusView = {
   readonly lastUsedAt: number;
   /** This instance's own guest memory, MiB: what admission charges for it (its release's declared value or the operator's default). */
   readonly memoryMiB: number;
+  /** The egress policy its VM was created with, which a later change of the project's policy does not alter. Absent while it has no VM. */
+  readonly egress?: "none" | "public_internet";
 };
 
 export type SupervisorStatus = {
@@ -181,6 +183,8 @@ export type ReconcileReport = {
 };
 
 export type RolloutTerminalOutcome = "completed" | "failed" | "abandoned";
+/** Which kind of credential changed an egress policy: never the credential itself. */
+export type EgressChangedBy = "operator_session" | "admin_token" | "mcp_grant";
 export type HostingEvent = {
   readonly event: string;
   readonly instanceId?: string;
@@ -188,4 +192,6 @@ export type HostingEvent = {
   readonly detail?: string | number;
   readonly rolloutId?: string;
   readonly outcome?: RolloutTerminalOutcome;
+  /** `egress_changed` only. */
+  readonly by?: EgressChangedBy;
 };

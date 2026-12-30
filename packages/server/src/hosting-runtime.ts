@@ -87,6 +87,8 @@ type SupervisorLogEvent = {
   readonly projectId?: string;
   readonly rolloutId?: string;
   readonly outcome?: string;
+  readonly detail?: string | number;
+  readonly by?: string;
 };
 
 const SAFE_LOG_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -109,6 +111,18 @@ export function supervisorEventLogLine(
       return undefined;
     }
     return `manyforge-runtime: instance ready ${event.instanceId} project=${event.projectId} kind=${instanceKind}`;
+  }
+
+  if (event.event === "egress_changed") {
+    if (
+      event.projectId === undefined ||
+      !SAFE_LOG_ID.test(event.projectId) ||
+      (event.detail !== "none" && event.detail !== "public_internet") ||
+      (event.by !== "operator_session" && event.by !== "admin_token" && event.by !== "mcp_grant")
+    ) {
+      return undefined;
+    }
+    return `manyforge-runtime: egress ${event.detail} project=${event.projectId} by=${event.by}`;
   }
 
   if (event.event === "rollout_finished") {

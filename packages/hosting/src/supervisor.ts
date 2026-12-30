@@ -32,6 +32,7 @@ import {
   hashPreviewId,
   type ArtifactRuntimeRecord,
   type ArtifactRuntimeStore,
+  type EgressPolicy,
   type InstanceRecord,
   type PreviewStore,
   type ProjectEnvStore,
@@ -49,6 +50,7 @@ import { LogRing, OutputBudget, PERSISTED_LOG_BYTES, PersistentLogs, Redactor, R
 import type { ManagedEnv, ManagedEnvSource } from "./managed-env";
 import type {
   DeliverFile,
+  EgressChangedBy,
   HostingEvent,
   HostingRuntime,
   InstanceStatusView,
@@ -114,7 +116,7 @@ export type SupervisorDeps = {
   readonly env: Pick<ProjectEnvStore, "view" | "values">;
   /** Platform-managed variables (the app database's `DATABASE_URL`) injected in memory; absent means none. */
   readonly managed?: ManagedEnvSource;
-  readonly projectRuntime: Pick<ProjectRuntimeStore, "egress">;
+  readonly projectRuntime: Pick<ProjectRuntimeStore, "egress" | "setEgress">;
   readonly config: HostingConfig;
   readonly clock: Clock;
   readonly probe: HealthProbe;
@@ -166,6 +168,8 @@ type Live = {
   /** The first characters the current process printed, to tell a program that never ran from one that failed. */
   outputHead: string;
   sandboxId: SandboxId | undefined;
+  /** The egress policy the current VM was (or is being) created with; `undefined` until there is one. */
+  egress: EgressPolicy | undefined;
   endpoint: PrivateEndpoint | undefined;
   state: "provisioning" | "ready" | "restarting" | "draining" | "closed";
   phase: Phase;
@@ -203,8 +207,13 @@ export function createSupervisor(deps: SupervisorDeps) {
    */
   const pendingDestroys = new Map<
     SandboxId,
-    { readonly sandboxId: SandboxId; readonly projectId: string; readonly instanceId: string; readonly memoryMiB: number; attempts: number; cancel: (() => void) | undefined; readonly onGone: Array<() => void>; inFlight?: Promise<boolean> | undefined }
+    { readonly sandboxId: SandboxId; readonly projectId: string; readonly instanceId: string; readonly memoryMiB: number; readonly egress: EgressPolicy | undefined; attempts: number; cancel: (() => void) | undefined; readonly onGone: Array<() => void>; inFlight?: Promise<boolean> | undefined }
   >();
+  /**
+   * Destroys that have not answered yet, with the policy their VM was created with: meanwhile no instance claims the guest and it may
+   * still run. Not counted as capacity (a rejected one moves to `pendingDestroys`, which is).
+   */
+  const destroying = new Map<SandboxId, { readonly projectId: string; readonly egress: EgressPolicy | undefined; readonly done: Promise<void> }>();
   /** preview id hash -> latest instance id (live or not), for routing and status. */
   const previewInstances = new Map<string, string>();
   const provisioning = new Mutex();
@@ -399,6 +408,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       lastDropReportAt: 0,
       outputHead: "",
       sandboxId: undefined,
+      egress: undefined,
       endpoint: undefined,
       state: "provisioning",
       phase: "idle",
@@ -460,9 +470,14 @@ export function createSupervisor(deps: SupervisorDeps) {
     };
   }
 
+  const egressPolicy = (projectId: string): EgressPolicy => (deps.projectRuntime.egress(projectId) === "public_internet" ? "public_internet" : "none");
+  /** Whether a VM of this instance exists (or is being created) with a policy that is not the project's any more. */
+  const otherEgress = (vm: { readonly projectId: string; readonly egress: EgressPolicy | undefined }): boolean =>
+    vm.egress !== undefined && vm.egress !== egressPolicy(vm.projectId);
+
   /** The egress policy, plus (only) the database gate's address when the project has a ready app database for this scope. */
   function networkFor(live: Live): SandboxCreateSpec["network"] {
-    const mode = deps.projectRuntime.egress(live.projectId) === "public_internet" ? "public_internet" : "none";
+    const mode = egressPolicy(live.projectId);
     return live.privateAddresses.length > 0 ? { mode, privateAddresses: [...live.privateAddresses] } : { mode };
   }
 
@@ -492,22 +507,29 @@ export function createSupervisor(deps: SupervisorDeps) {
     const id = live.sandboxId;
     if (id === undefined) return true;
     live.stopping = "intentional";
+    const egress = live.egress;
     live.sandboxId = undefined;
+    live.egress = undefined;
     live.endpoint = undefined;
     bySandbox.delete(id);
+    let settled!: () => void;
+    destroying.set(id, { projectId: live.projectId, egress, done: new Promise<void>((resolve) => (settled = resolve)) });
     try {
       await runtime.destroy(id);
       return true;
     } catch (error) {
       if (error instanceof SandboxError && error.code === "not_found") return true; // already gone is gone
       emit({ event: "destroy_failed", instanceId: live.id, projectId: live.projectId });
-      holdUntilDestroyed(live, id, onGone);
+      holdUntilDestroyed(live, id, egress, onGone);
       return false;
+    } finally {
+      destroying.delete(id);
+      settled();
     }
   }
 
-  function holdUntilDestroyed(live: Live, sandboxId: SandboxId, onGone: (() => void) | undefined): void {
-    const entry = { sandboxId, projectId: live.projectId, instanceId: live.id, memoryMiB: live.memoryMiB, attempts: 0, cancel: undefined as (() => void) | undefined, onGone: onGone === undefined ? [] : [onGone] };
+  function holdUntilDestroyed(live: Live, sandboxId: SandboxId, egress: EgressPolicy | undefined, onGone: (() => void) | undefined): void {
+    const entry = { sandboxId, projectId: live.projectId, instanceId: live.id, memoryMiB: live.memoryMiB, egress, attempts: 0, cancel: undefined as (() => void) | undefined, onGone: onGone === undefined ? [] : [onGone] };
     pendingDestroys.set(sandboxId, entry);
     emit({ event: "cleanup_pending", instanceId: live.id, projectId: live.projectId });
     scheduleDestroyRetry(entry);
@@ -806,7 +828,10 @@ export function createSupervisor(deps: SupervisorDeps) {
       if (isClosed(live) || closed) return "provision_failed";
       try {
         if (live.sandboxId === undefined) {
-          const info = await runtime.create(specFor(live));
+          const spec = specFor(live);
+          // Recorded before the first await: a policy change made while the VM is being created must see what it is created with.
+          live.egress = spec.network.mode === "public_internet" ? "public_internet" : "none";
+          const info = await runtime.create(spec);
           live.sandboxId = info.id;
           bySandbox.set(info.id, live);
           if (isClosed(live) || closed) {
@@ -1505,6 +1530,12 @@ export function createSupervisor(deps: SupervisorDeps) {
     while (backgroundTasks.size > 0) await Promise.allSettled([...backgroundTasks]);
   }
 
+  /** The projects with a guest that may still run with another egress policy than theirs: destroy rejected, or not answered yet. */
+  function egressCleanupProjects(): string[] {
+    const guests = [...destroying.values(), ...pendingDestroys.values()];
+    return [...new Set(guests.filter(otherEgress).map((guest) => guest.projectId))].sort();
+  }
+
   const noProduction = (): RolloutOutcome => ({ ok: false, reason: "no_production" });
 
   return {
@@ -1529,10 +1560,36 @@ export function createSupervisor(deps: SupervisorDeps) {
       if (live !== undefined) await retire(live, { status: "destroyed", event: "destroyed", note: "the preview was deleted" });
     },
 
-    /** Brings back a paused or failed preview with a fresh instance. */
+    /**
+     * Brings back a paused or failed preview with a fresh instance. A running one is left alone, except when its VM was created with an
+     * egress policy the project no longer has: it is then replaced, unless the new instance would be refused anyway.
+     */
     async restartPreview(previewId: string): Promise<PreviewStartOutcome> {
       const resolved = deps.previews.resolve(previewId);
       if (resolved === undefined) return { ok: false, reason: "unknown" };
+      const key = previewKey(hashPreviewId(previewId), resolved.generationId);
+      const outdated = (): Live | undefined => {
+        const id = previewInstances.get(key);
+        const live = id === undefined ? undefined : lives.get(id);
+        return live !== undefined && otherEgress(live) ? live : undefined;
+      };
+      if (outdated() !== undefined) {
+        // Refuse what can be refused while the running instance is still there, so it is not lost for nothing.
+        const limited = previewStartLimit(resolved.projectId);
+        if (limited !== undefined) return { ok: false, reason: "rate_limited", retryAfterSeconds: limited };
+        const desc = await descriptorOf(resolved.projectId, resolved.digest);
+        if (desc === "artifact_not_found") return { ok: false, reason: "artifact_not_found" };
+        // No await from here to the retirement: the capacity decided on is the one the replacement finds.
+        const old = outdated();
+        if (old !== undefined && desc !== undefined) {
+          if (!aliasKnown(desc)) return { ok: false, reason: "unknown_runtime" };
+          const { missing } = envCheck(resolved.projectId, "preview", desc);
+          if (missing.length > 0) return { ok: false, reason: "env_incomplete", missing };
+          const refusal = admissionRefusal(memoryOf(desc), old);
+          if (refusal !== undefined) return { ok: false, reason: "runtime_capacity", refusal };
+          await retire(old, { status: "destroyed", event: "destroyed", note: "replaced: the project's egress policy changed" });
+        }
+      }
       return startPreview({ previewHash: hashPreviewId(previewId), previewGenerationId: resolved.generationId, previewId, projectId: resolved.projectId, digest: resolved.digest, expiresAt: resolved.expiresAt });
     },
 
@@ -1576,6 +1633,44 @@ export function createSupervisor(deps: SupervisorDeps) {
         return rollout({ kind: "env_change", projectId: args.projectId, digest: current.digest, expectedCurrentDigest: current.digest });
       });
     },
+
+    /**
+     * Stores the project's egress policy (the only writer). It changes no running VM: `applyEgress` does that for production, and
+     * `restartPreview` for a preview. `false` when it already was that value.
+     */
+    setEgress(args: { readonly projectId: string; readonly egress: EgressPolicy; readonly by: EgressChangedBy }): boolean {
+      if (deps.projectRuntime.egress(args.projectId) === args.egress) return false;
+      deps.projectRuntime.setEgress(args.projectId, args.egress);
+      emit({ event: "egress_changed", projectId: args.projectId, detail: args.egress, by: args.by });
+      return true;
+    },
+
+    /**
+     * Replaces the live production instance when its VM has another egress policy than the project's, by a `recycle` rollout of the
+     * same digest (health-gated, the environment it runs with). No-op otherwise: nothing published, a static release, nothing live, or
+     * the policy already applied. Waits for the project's running rollout first, so a candidate that started with the old policy is
+     * replaced as well. Then waits for any destroy in flight of a guest with another policy, and retries the ones the runtime had
+     * rejected, so a clean answer does not hide a VM that may still run.
+     */
+    applyEgress(args: { readonly projectId: string }): Promise<RolloutOutcome> {
+      return rolloutCall(args.projectId, async () => {
+        await Promise.all([...destroying.values()].filter((guest) => guest.projectId === args.projectId && otherEgress(guest)).map((guest) => guest.done));
+        for (const entry of [...pendingDestroys.values()]) {
+          if (entry.projectId === args.projectId && otherEgress(entry)) await retryDestroy(entry);
+        }
+        const current = deps.releases.current(args.projectId);
+        const live = liveProduction(args.projectId);
+        if (current === undefined || live === undefined || !otherEgress(live)) return { ok: true, changed: false, release: current, rolloutId: undefined };
+        return rollout({ kind: "recycle", projectId: args.projectId, digest: current.digest, expectedCurrentDigest: current.digest });
+      });
+    },
+
+    /** Whether a guest not confirmed destroyed yet may still run with another egress policy than the project's. */
+    egressCleanupPending(projectId: string): boolean {
+      return egressCleanupProjects().includes(projectId);
+    },
+
+    egressCleanupPendingProjects: egressCleanupProjects,
 
     /**
      * A project deletion: from now on nothing new is started for the project (rollouts answer `project_not_found`, previews `unknown`);
@@ -1648,6 +1743,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         expiresAt: live.expiresAt,
         lastUsedAt: live.lastUsed,
         memoryMiB: live.memoryMiB,
+        ...(live.egress !== undefined ? { egress: live.egress } : {}),
       }));
       const unfinished: Array<{ id: string; projectId: string; kind: string; status: string }> = [];
       for (const projectId of new Set([...lives.values()].map((live) => live.projectId))) {

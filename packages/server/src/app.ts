@@ -48,6 +48,7 @@ import {
   type ProvisionError,
 } from "@manyforge/auth-service";
 import { previewHostname, projectSiteLabel, projectSiteLabels, type HostLayout } from "@manyforge/gateway";
+import type { EgressChangedBy } from "@manyforge/hosting";
 import {
   AUTH_PROVIDERS,
   MAX_HISTORY_LIMIT,
@@ -120,6 +121,7 @@ import {
 } from "./upload";
 import { ARTIFACT_UPLOAD_CONTENT_TYPE, UPLOAD_HEADER_BYTES } from "./upload-format";
 import type { DomainService } from "./domains/service";
+import type { InternalCredentialKind } from "./internal-credentials";
 import { deleteProject, type ProjectDeletionDeps, type ProjectDeletionOutcome } from "./project-deletion";
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -232,6 +234,8 @@ export type ManagementDeps = {
    * (no operator password): then a cookie is never looked at.
    */
   readonly dashboardSession?: { readonly authenticate: (request: Request) => boolean } | undefined;
+  /** What the `/mcp` caller behind an in-process `mfi_` credential presented (operator log only). */
+  readonly internalCredentialKind?: (secret: string) => InternalCredentialKind | undefined;
   /** Clears the OAuth login lockout (operator route `POST /v1/oauth/unlock`); records it in the audit log. */
   readonly unlockLogin: () => void;
   /** OAuth clients and grants for the operator routes (`/v1/oauth/...`). */
@@ -918,6 +922,13 @@ export function createManagementApp(deps: ManagementDeps) {
     return credential(request).scope;
   }
 
+  /** What the already authenticated caller presented, for the operator's log: a kind, never the credential. */
+  function credentialKind(request: Request): EgressChangedBy {
+    const secret = parseBearer(request);
+    if (secret === undefined) return "operator_session";
+    return deps.internalCredentialKind?.(secret) ?? "admin_token";
+  }
+
   /**
    * The operator routes: a long-lived admin API token (`mfk_`) or the operator's dashboard session, and nothing else. An agent's OAuth
    * credential, even one with admin scope, must not be able to manage who else has access.
@@ -1268,6 +1279,7 @@ export function createManagementApp(deps: ManagementDeps) {
     recentExits: i.recentExits,
     expiresAt: iso(i.expiresAt),
     lastUsedAt: iso(i.lastUsedAt),
+    ...(i.egress !== undefined ? { egress: i.egress } : {}),
   });
 
   async function upload(request: Request, projectId: string): Promise<Response> {
@@ -1838,6 +1850,7 @@ export function createManagementApp(deps: ManagementDeps) {
           group: projects.projectGroup(params.id),
           databases: deps.appDatabase === undefined ? null : databaseView(deps.appDatabase, params.id),
           egress: hosting.projectRuntime.egress(params.id),
+          ...(hosting.supervisor.egressCleanupPending(params.id) ? { egressCleanupPending: true } : {}),
           production:
             current === undefined
               ? null
@@ -1861,6 +1874,64 @@ export function createManagementApp(deps: ManagementDeps) {
                 },
           instances: mine.map(instanceView),
         });
+      },
+      { parse: "none" },
+    )
+
+    .put(
+      "/v1/projects/:id/runtime/egress",
+      async ({ request, params }) => {
+        // Full access only (the operator, an admin token or a full-access MCP grant, like the project labels): never a project token.
+        if (authenticate(request).kind !== "admin") {
+          throw new ApiError(403, "forbidden", "changing a project's internet access needs the operator or a full-access grant");
+        }
+        if (!PROJECT_ID.test(params.id) || !projects.projectExists(params.id)) throw notFound();
+        const hosting = requireHosting();
+        const body = await readJsonObject(request, ["egress", "apply"]);
+        const egress = body.egress;
+        if (egress !== "none" && egress !== "public_internet") throw new ApiError(400, "invalid_request", "egress must be none or public_internet");
+        const apply = Object.hasOwn(body, "apply") ? optionalFlag(body, "apply") : true;
+        // The body was read asynchronously: a deletion may have started meanwhile.
+        if (!projects.projectExists(params.id)) throw notFound();
+        hosting.supervisor.setEgress({ projectId: params.id, egress, by: credentialKind(request) });
+        // The setting is saved from here on, so every failure says so.
+        let reported: unknown;
+        const report = (error: unknown): void => {
+          reported = error;
+          deps.onInternalError(error);
+        };
+        try {
+          const answer = (status: number, rollout: Record<string, unknown> | null) =>
+            json(status, {
+              egress: hosting.projectRuntime.egress(params.id),
+              rollout,
+              ...(hosting.supervisor.egressCleanupPending(params.id) ? { cleanupPending: true } : {}),
+            });
+          if (!apply) return answer(200, null);
+          // A rollout already running now is not ours: ours queues behind it.
+          const running = hosting.rollouts.unfinishedFor(params.id)?.id;
+          const raced = await raceRollout(hosting, params.id, hosting.supervisor.applyEgress({ projectId: params.id }), report);
+          if (!raced.done) {
+            // Ours is a new `recycle`: while we are still queued behind another rollout, its id would mislead.
+            const ours = raced.rolloutId !== null && raced.rolloutId !== running && hosting.rollouts.get(raced.rolloutId)?.kind === "recycle";
+            return answer(202, ours ? { rolloutId: raced.rolloutId, state: raced.state } : { rolloutId: null, state: "queued" });
+          }
+          const outcome = raced.outcome;
+          if (!outcome.ok) {
+            if (outcome.reason === "release") throw releaseError(outcome.error);
+            throw rolloutFailure(outcome, {}) ?? new ApiError(500, "internal_error", "internal error");
+          }
+          return answer(200, outcome.rolloutId === undefined ? null : { rolloutId: outcome.rolloutId, state: "completed" });
+        } catch (error) {
+          if (!(error instanceof ApiError)) {
+            if (error !== reported) deps.onInternalError(error);
+            throw new ApiError(500, "internal_error", "internal error", { details: { egressUpdated: true } });
+          }
+          throw new ApiError(error.status, error.code, error.message, {
+            details: { ...error.details, egressUpdated: true },
+            ...(error.headers !== undefined ? { headers: error.headers } : {}),
+          });
+        }
       },
       { parse: "none" },
     )
@@ -1910,8 +1981,10 @@ export function createManagementApp(deps: ManagementDeps) {
         const status = hosting.supervisor.status();
         const grouped = projects.groupedProjects();
         const groupOf = new Map(grouped.map((entry) => [entry.projectId, entry.group]));
+        const cleanupPending = hosting.supervisor.egressCleanupPendingProjects();
         return json(200, {
           reconciled: status.reconciled,
+          ...(cleanupPending.length > 0 ? { egressCleanupPending: cleanupPending } : {}),
           capacity: {
             // `max` is null when the operator set no instance cap: guest memory is then the only bound.
             instances: { used: status.capacity.used, max: status.capacity.max },

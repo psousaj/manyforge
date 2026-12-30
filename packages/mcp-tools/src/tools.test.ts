@@ -209,7 +209,7 @@ describe("surfaces", () => {
     expect(names).toEqual([
       "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "delete_project", "deploy_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_logs", "get_releases",
       "get_rollout", "get_runtime_status", "list_env", "list_previews", "list_projects", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback", "set_auth_enabled",
-      "set_auth_provider", "set_project_group", "update_env", "update_project", "upload_artifact", "verify_domain",
+      "set_auth_provider", "set_internet_access", "set_project_group", "update_env", "update_project", "upload_artifact", "verify_domain",
     ]);
     const create = (await agent.listTools()).tools.find((t) => t.name === "create_project")!;
     expect(Object.keys((create.inputSchema as { properties: object }).properties)).toEqual(["include_project_token", "group", "name", "slug"]);
@@ -220,7 +220,7 @@ describe("surfaces", () => {
     expect(names).toEqual([
       "add_domain", "create_database", "create_preview", "create_project", "delete_preview", "get_auth_config", "get_database", "get_domain", "get_domains", "get_guide", "get_logs", "get_releases",
       "get_rollout", "get_runtime_status", "list_env", "list_previews", "list_projects", "publish", "remove_auth_provider", "remove_domain", "restart_preview", "revoke_preview_access", "rollback",
-      "set_auth_enabled", "set_auth_provider", "set_project_group", "update_env", "update_project", "verify_domain",
+      "set_auth_enabled", "set_auth_provider", "set_internet_access", "set_project_group", "update_env", "update_project", "verify_domain",
     ]);
     expect(names).not.toContain("upload_artifact");
     expect(names).not.toContain("deploy_preview");

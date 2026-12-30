@@ -40,6 +40,7 @@ const TOOL_NAMES = [
   "rollback",
   "set_auth_enabled",
   "set_auth_provider",
+  "set_internet_access",
   "set_project_group",
   "update_env",
   "update_project",
