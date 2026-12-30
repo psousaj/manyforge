@@ -58,7 +58,7 @@ Recipes that were run on real microVMs:
 - **Astro SSR:** `output: "server"` with `@astrojs/node` in `mode: "standalone"`, **`vite: { ssr: { noExternal: true } }`** (so the dependencies are bundled into `dist/server`; a pruned `node_modules` has thousands of files and does not fit the upload limits) and `image: { service: passthroughImageService() }` (no native `sharp`). Upload `dist/` (the `client/` and `server/` directories) with the descriptor at `.manyforge/runtime.json`, `entry` `server/entry.mjs`. An app that imports a package by a computed `import()` name cannot be bundled.
 - A dynamic artifact is capped at 128 MiB and the usual entry limits, and there is no persistent disk: what the app writes is lost when it restarts or is redeployed. Only HTTP is served (no background worker without a port). WebSockets are not supported (`501`); request bodies are capped at 10 MiB; a response may stream (SSE works).
 
-**Compiled binaries (`kind` `binary`).** These builds were checked in the runtime image with Docker, **not yet on a KVM microVM**. The descriptor, for a program at `dist/server`:
+**Compiled binaries (`kind` `binary`).** These builds were run on real microVMs; each served with `memoryMiB` 96 (Go, Rust) or 128 (Bun). The descriptor, for a program at `dist/server`:
 
 ```json
 { "schema": 1, "kind": "binary", "runtime": "linux-x64-v1", "entry": "server", "health": { "path": "/health" } }
