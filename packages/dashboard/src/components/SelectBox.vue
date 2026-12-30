@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { MinusIcon } from "@lucide/vue";
 import { Checkbox } from "@/components/ui/checkbox";
 import type { SelectAllState } from "@/lib/selection";
 
@@ -18,7 +19,10 @@ const emit = defineEmits<{ "update:modelValue": [value: boolean] }>();
       :disabled="disabled"
       class="relative after:absolute after:-inset-3.5 after:content-['']"
       @update:model-value="emit('update:modelValue', $event === true)"
-    />
+    >
+      <!-- Some rows only: a dash, so it does not read as "all selected". -->
+      <template v-if="props.modelValue === 'indeterminate'" #default><MinusIcon class="size-3.5" aria-hidden="true" /></template>
+    </Checkbox>
     <span v-if="text">{{ text }}</span>
   </label>
 </template>

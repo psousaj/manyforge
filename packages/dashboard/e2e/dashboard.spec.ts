@@ -205,9 +205,9 @@ test("deleting the project needs its id typed, then it is gone; sign out ends th
   const confirm = page.getByRole("alertdialog");
   const submit = confirm.getByRole("button", { name: "Apagar projeto" });
   await expect(submit).toBeDisabled();
-  await confirm.getByLabel(/Digite/).fill(`${projectId}x`);
+  await confirm.getByLabel(/cole abaixo para confirmar/).fill(`${projectId}x`);
   await expect(submit).toBeDisabled();
-  await confirm.getByLabel(/Digite/).fill(projectId);
+  await confirm.getByLabel(/cole abaixo para confirmar/).fill(projectId);
   await expect(submit).toBeEnabled();
   await submit.click();
   await expect(page).toHaveURL(/\/dashboard\/projetos$/);

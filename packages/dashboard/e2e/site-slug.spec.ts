@@ -163,8 +163,9 @@ test("the list shows each project's address and finds a project by it", async ({
   await signedIn(page);
   const row = page.getByRole("row", { name: /Outro \(slug\)/ });
   await expect(row.getByRole("link", { name: /^ocupado\./ })).toBeVisible();
-  await row.getByText(/outros endereços/).click();
-  await expect(row.getByRole("list", { name: /Outros endereços/ }).getByRole("link")).toHaveCount(2);
+  await row.getByRole("button", { name: /^\+2 endereços de / }).click();
+  await expect(page.getByRole("dialog").getByRole("list", { name: /Outros endereços/ }).getByRole("link")).toHaveCount(2);
+  await page.keyboard.press("Escape");
   await page.getByRole("searchbox", { name: "Buscar projetos" }).fill("ocupado");
   await expect(page.getByRole("row")).toHaveCount(2); // header + the one project
 });

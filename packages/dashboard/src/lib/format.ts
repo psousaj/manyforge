@@ -1,11 +1,24 @@
 const dateTime = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" });
 const time = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const date = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short" });
+const hourMinute = new Intl.DateTimeFormat("pt-BR", { timeStyle: "short" });
 const relative = new Intl.RelativeTimeFormat("pt-BR", { numeric: "auto" });
 
 export function formatDateTime(value: string | null | undefined): string {
   if (!value) return "—";
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? "—" : dateTime.format(d);
+}
+
+/** The two halves of `formatDateTime`, for a narrow column that stacks them; no date gives "—" and an empty time. */
+export function formatDate(value: string | null | undefined): string {
+  const d = new Date(value ?? "");
+  return Number.isNaN(d.getTime()) ? "—" : date.format(d);
+}
+
+export function formatHourMinute(value: string | null | undefined): string {
+  const d = new Date(value ?? "");
+  return Number.isNaN(d.getTime()) ? "" : hourMinute.format(d);
 }
 
 export function formatTime(value: string): string {

@@ -6,10 +6,8 @@ import { cn } from "@/lib/utils"
 import {
   SelectContent,
   SelectPortal,
-  SelectViewport,
   useForwardPropsEmits,
 } from "reka-ui"
-import { SelectScrollDownButton, SelectScrollUpButton } from "."
 
 defineOptions({
   inheritAttrs: false,
@@ -41,11 +39,10 @@ const forwarded = useForwardPropsEmits(delegatedProps, emits)
       )
       "
     >
-      <SelectScrollUpButton />
-      <SelectViewport :class="cn('p-1', position === 'popper' && 'h-(--reka-select-trigger-height) w-full min-w-(--reka-select-trigger-width) scroll-my-1')">
+      <!-- Not reka's SelectViewport: it renders an inline <style>, which the dashboard's CSP refuses. The content itself scrolls. -->
+      <div role="presentation" :class="cn('p-1', position === 'popper' && 'w-full min-w-(--reka-select-trigger-width)')">
         <slot />
-      </SelectViewport>
-      <SelectScrollDownButton />
+      </div>
     </SelectContent>
   </SelectPortal>
 </template>
