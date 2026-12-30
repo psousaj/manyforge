@@ -16,6 +16,17 @@ Customer exposure is **not approved** (ADR 0007). Read [Limits](#limits) before 
 - **Listen address:** the image sets `MANYFORGE_LISTEN_ADDRESS=0.0.0.0`. The current configuration allows a non-loopback address unless TLS is configured; no code change was needed. Inside the container that is the container network only; do not publish the port to a public interface of the host (see [Network](#network)).
 - **Health check:** the server has no health endpoint and none was added. `HEALTHCHECK` runs `manyforge healthcheck`, which requests `/` on the listener and succeeds on any non-5xx response (an unknown host is an empty `404`, which counts as alive); it fails on a refused connection, a timeout or a 5xx. It tests liveness of the listener, not the database or the artifact store.
 
+### Volumes on another disk
+
+If the Docker volumes live on another disk (bind mounts in `/etc/fstab`, especially with `nofail`), order Docker after those mounts, or containers can start at boot on an empty directory. Create `/etc/systemd/system/docker.service.d/manyforge-volumes.conf`, then run `systemctl daemon-reload`:
+
+```ini
+[Unit]
+WantsMountsFor=/var/lib/docker/volumes/<resource-id>_manyforge-data/_data /var/lib/docker/volumes/<resource-id>_manyforge-pg/_data
+```
+
+`WantsMountsFor=` needs systemd 256 or later; Docker still starts if a mount fails. On older versions use `RequiresMountsFor=`, which keeps Docker down if the disk is missing.
+
 ## Environment variables
 
 | Variable | Required | Set by the image | Meaning |
@@ -417,8 +428,8 @@ systemctl enable --now manyforge-backup.timer
 | --- | --- | --- |
 | `DATA_VOLUME`, `PG_VOLUME` | required | Volume names (`docker volume ls`). `PG_VOLUME=none` only for an installation without platform PostgreSQL. |
 | `BACKUP_DIR` | `/srv/manyforge/backups` | Local destination. If you change it, add `ReadWritePaths=` for it to both services (`systemctl edit`). |
-| `LOCAL_KEEP`, `REMOTE_KEEP` | `7`, `14` | How many backups to keep at each destination. |
-| `MIN_FREE_MIB` | `2048` | Nothing is stopped unless `BACKUP_DIR` has twice the volumes' size free plus this. |
+| `LOCAL_KEEP`, `REMOTE_KEEP` | `7`, `14` | How many backups to keep at each destination. `LOCAL_KEEP=0` keeps none on the host (backups only in R2/S3); it needs the remote destination. |
+| `MIN_FREE_MIB` | `2048` | Nothing is stopped unless `BACKUP_DIR` has twice the volumes' size free plus this, also with `LOCAL_KEEP=0`: the archive is built there. |
 | `HEALTH_TIMEOUT` | `180` | Seconds to wait for healthy containers after the restart. |
 | `BACKUP_S3_ENDPOINT`, `_BUCKET`, `_PREFIX`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | unset | Remote copy (R2 or S3): all five or none. `BACKUP_S3_REGION` defaults to `auto`. |
 | `HELPER_IMAGE` | pinned `ubuntu:24.04` | The throwaway container that reads and writes the volumes (no network, no capabilities beyond file access). |
@@ -427,9 +438,13 @@ For the remote copy use a **bucket of its own** (or at least its own prefix) and
 
 **Schedule:** daily at 04:00 host time, and after boot if the host was off then (`Persistent=true`). Change it with `systemctl edit manyforge-backup.timer`: an empty `OnCalendar=` line, then the new one.
 
-**Result:** each run is one `manyforge-backup-<UTC>.tar` (manifest, `data.tar.gz`, `pg.tar.gz`) and a `.sha256` next to it. The log says `LOCAL BACKUP OK` and `REMOTE UPLOAD OK` or `FAILED` separately. Exit status: `0` done; `1` no backup, or the services did not come back healthy; `2` configuration; `3` local copy good, remote failed. **Nothing alerts you**: check `systemctl status manyforge-backup` or monitor the unit.
+**Result:** each run is one `manyforge-backup-<UTC>.tar` (manifest, `data.tar.gz`, `pg.tar.gz`) and a `.sha256` next to it. The log says `LOCAL BACKUP OK` and `REMOTE UPLOAD OK` or `FAILED` separately. Exit status: `0` done; `1` no backup, or a service was already down or did not come back healthy; `2` configuration; `3` local copy good, remote failed. **Nothing alerts you**: check `systemctl status manyforge-backup` or monitor the unit.
 
-**Retention** deletes only complete backups with the tool's exact name, never the newest, never other files (`pre-*.tgz` and the like stay), removes nothing remotely when the upload failed, and removes nothing at all when the services are not healthy after the backup. To keep a particular backup (before an upgrade), copy it and its `.sha256` elsewhere.
+**Retention** deletes only complete backups with the tool's exact name, never the newest, never other files (`pre-*.tgz` and the like stay), removes nothing remotely when the upload failed, and removes nothing at all when a service is down or unhealthy. To keep a particular backup (before an upgrade), copy it and its `.sha256` elsewhere.
+
+**Only remote (`LOCAL_KEEP=0`):** the archive is still built, verified and held in `BACKUP_DIR` during the run. After both objects are confirmed in the bucket, it and any older complete local backups are deleted. If the upload fails, the local copy is the only one: it is kept (exit `3`) until a later successful run uploads a newer backup and removes it, so copy it elsewhere if you want that point in time. A run with a service down also keeps its local copy. Other files, such as `pre-*.tgz`, are never touched.
+
+**A service already down:** if no ManyForge container runs on the data volume, or no PostgreSQL container on its volume, the backup is still taken and uploaded, the log says `SERVICE DOWN` with the stopped containers, their exit code and Docker's error, nothing is removed and the run exits `1`. The backup never starts a container it did not stop.
 
 **Interrupted runs:** the services are restarted by the script, by the unit's `ExecStopPost`, and after a power loss by `manyforge-backup-recover.service`; by hand: `manyforge-backup.sh --recover`. A `SERVICE DOWN` line in the log says why. If Docker did not answer or a container would not start, the list of stopped containers is kept: fix that and run `--recover`; no new backup runs until then. If a container was removed and not replaced, redeploy.
 
@@ -447,6 +462,8 @@ cd /usr/local/lib/manyforge-backup
 ./manyforge-restore.sh --data-volume <data volume> --pg-volume <pg volume> --from-s3 manyforge-backup-<UTC>.tar
 ./manyforge-restore.sh --data-volume <data volume> --pg-volume <pg volume> /path/to/manyforge-backup-<UTC>.tar
 ```
+
+With `LOCAL_KEEP=0` there is no local file: use `--from-s3` (the fetched copy is removed by a later successful backup).
 
 The checksum, manifest format, PostgreSQL major and targets are all checked before anything is written; a restore that fails half way, or during which a container used the volumes, is reported as failed and empties them again.
 
@@ -474,9 +491,11 @@ To roll back to the pre-upgrade image, restore the entire pre-upgrade set togeth
 
 ### What has actually been tested
 
-`scripts/smoke-backup.sh` (local Docker, disposable resources): a round trip with the real ManyForge and PostgreSQL images in static mode (back up, delete the installation, restore from S3 into new volumes, sign in the existing Auth user, published site and earlier preview link work), with the services down **2.6 s** for a few MiB of data; and with stand-in containers the failure paths (failed copy, signals and kill during stop and copy, concurrent run, replaced containers, refusals, retention, upload failure). The S3 server was SeaweedFS with header SigV4; upload, listing, fetch and deletion were also run with curl 7.88, 8.5 and 8.18.
+`scripts/smoke-backup.sh` (local Docker, disposable resources): a round trip with the real ManyForge and PostgreSQL images in static mode (back up, delete the installation, restore from S3 into new volumes, sign in the existing Auth user, published site and earlier preview link work), with the services down **2.6 s** for a few MiB of data; and with stand-in containers the failure paths (failed copy, signals and kill during stop and copy, concurrent run, replaced containers, a service already down, refusals, retention, `LOCAL_KEEP=0`, upload failure). The S3 server was SeaweedFS with header SigV4; upload, listing, fetch and deletion were also run with curl 7.88, 8.5 and 8.18.
 
-**Not tested:** Cloudflare R2 itself, the systemd units on a root host (only `systemd-analyze verify`), a Coolify installation, microVMs re-created after a restore without `boxlite/` and `sandbox-state/` (no KVM on the test machine), per-project app databases, the R2 artifact bucket in the round trip, large volumes and a pre-upgrade migration rollback. Rehearse a restore on a clean host before relying on it.
+**In production** (Coolify on Ubuntu 26.04, root systemd unit): a backup has run, uploaded to Cloudflare R2 and downloaded byte-identical, with 15 to 20 s of downtime. The service-already-down check and `LOCAL_KEEP=0` are newer and have only run in the smoke script.
+
+**Still untested there:** restore, microVMs re-created after a restore without `boxlite/` and `sandbox-state/`, a timer-triggered run and a reboot in the middle of a backup. Also not tested anywhere: per-project app databases, the R2 artifact bucket in the round trip, large volumes and a pre-upgrade migration rollback. Rehearse a restore on a clean host before relying on it.
 
 **Limits:** every backup is an outage that grows with the volume size; there is no live backup. The remote copy is a single PUT, so an archive above about 5 GB fails the upload (the local copy is kept). Leftovers of a failed upload are not cleaned from the bucket.
 

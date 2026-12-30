@@ -6,8 +6,8 @@
 #   manyforge-backup.sh [--config FILE]             one backup: stop, copy, restart, verify, keep, upload
 #   manyforge-backup.sh [--config FILE] --recover   restart what an interrupted backup left stopped
 #
-# Exit status: 0 done; 1 no local backup, or the services did not come back healthy; 2 wrong usage or configuration;
-# 3 the local backup is good but the remote upload failed.
+# Exit status: 0 done; 1 no local backup, or a service was already down or did not come back healthy (the backup is still
+# taken); 2 wrong usage or configuration; 3 the local backup is good but the remote upload failed.
 set -Eeuo pipefail
 
 NAME_RE='^manyforge-backup-[0-9]{8}T[0-9]{6}Z\.tar$'
@@ -57,9 +57,10 @@ load_config() { # file, required(yes|no)
   : "${BACKUP_DIR:=/srv/manyforge/backups}" "${LOCAL_KEEP:=7}" "${REMOTE_KEEP:=14}" "${MIN_FREE_MIB:=2048}"
   : "${HEALTH_TIMEOUT:=180}" "${HELPER_IMAGE:=$DEFAULT_HELPER_IMAGE}" "${PG_IMAGE:=manyforge-postgres:latest}"
   : "${BACKUP_S3_REGION:=auto}" "${S3_MAX_PUT_BYTES:=5000000000}" "${S3_LIST_PAGE:=1000}"
-  for key in LOCAL_KEEP REMOTE_KEEP HEALTH_TIMEOUT S3_MAX_PUT_BYTES S3_LIST_PAGE; do
+  for key in REMOTE_KEEP HEALTH_TIMEOUT S3_MAX_PUT_BYTES S3_LIST_PAGE; do
     [[ "${!key}" =~ ^[1-9][0-9]{0,11}$ ]] || usage_error "$key must be a positive integer"
   done
+  [[ "$LOCAL_KEEP" =~ ^(0|[1-9][0-9]{0,11})$ ]] || usage_error "LOCAL_KEEP must be 0 or a positive integer"
   [[ "$MIN_FREE_MIB" =~ ^[0-9]{1,9}$ ]] || usage_error "MIN_FREE_MIB must be a number of MiB"
   [[ "$BACKUP_DIR" = /* && "$BACKUP_DIR" != / ]] || usage_error "BACKUP_DIR must be an absolute path"
 }
@@ -439,15 +440,20 @@ recover() {
 
 # ---- retention -------------------------------------------------------------------------------------
 
-# Only files of this tool's exact name, only complete ones (with their checksum), never the backup just written.
+# Only files of this tool's exact name, only complete ones (with their checksum). The backup just written is never removed,
+# except with LOCAL_KEEP=0: then the caller has confirmed it at the remote destination, so it and every older one go.
 prune_local() { # current archive name
   local file kept=0
   while IFS= read -r file; do
     [[ "$file" =~ $NAME_RE ]] && [ -f "$BACKUP_DIR/$file.sha256" ] || continue
     kept=$((kept + 1))
-    [ "$kept" -le "$LOCAL_KEEP" ] || [ "$file" = "$1" ] && continue
+    if [ "$LOCAL_KEEP" = 0 ]; then
+      [[ "$file" > "$1" ]] && continue
+    else
+      [ "$kept" -le "$LOCAL_KEEP" ] || [ "$file" = "$1" ] && continue
+    fi
     rm -f -- "$BACKUP_DIR/$file" "$BACKUP_DIR/$file.sha256"
-    say "removed old local backup $file"
+    say "removed local backup $file"
   done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'manyforge-backup-*.tar' -printf '%f\n' | sort -r)
 }
 
@@ -481,6 +487,17 @@ backup_cleanup() {
   exit "$code"
 }
 
+report_down() { # service, volume
+  local id ids state found=''
+  ids="$(docker ps -aq --no-trunc --filter "volume=$2")" || die "cannot ask Docker about $2"
+  for id in $ids; do
+    state="$(docker inspect -f '{{if not .State.Running}}{{.Name}} (exit code {{.State.ExitCode}}, error "{{.State.Error}}"){{end}}' "$id")" ||
+      state="$id (cannot be inspected)"
+    [ -z "$state" ] || found+="${found:+; }${state#/}"
+  done
+  warn "ERROR: SERVICE DOWN: no $1 container runs on $2; stopped on it: ${found:-none}"
+}
+
 container_env() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1"; }
 
 archive_volume() { # volume, destination, tar options...
@@ -498,6 +515,8 @@ run_backup() {
     [ "$PG_VOLUME" != "$DATA_VOLUME" ] || usage_error "DATA_VOLUME and PG_VOLUME are the same"
   fi
   check_remote_config
+  [ "$LOCAL_KEEP" != 0 ] || [ "$REMOTE" = yes ] ||
+    usage_error "LOCAL_KEEP=0 needs a remote destination: no copy of the backup would be left"
   check_prefix_against_artifacts "$ARTIFACT_S3_BUCKET"
   take_lock || die "another backup or restore is running"
   trap backup_cleanup EXIT
@@ -520,7 +539,7 @@ run_backup() {
   remove_helpers
 
   # What runs on the volumes now. By volume, not by name: the platform renames containers on every deploy.
-  local data_ids pg_ids='' id
+  local data_ids pg_ids='' id absent=no
   data_ids="$(users_of "$DATA_VOLUME")" || die "cannot ask Docker who uses $DATA_VOLUME"
   if [ "$PG_VOLUME" != none ]; then
     local pg_users
@@ -552,9 +571,12 @@ run_backup() {
     commit="$(container_env "$id" | sed -n 's/^SOURCE_COMMIT=//p')"
     [ -n "$commit" ] || commit="$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")"
     [ "$commit" != '<no value>' ] || commit=''
-  else
-    warn "no container runs on $DATA_VOLUME; backing up the volumes as they are, nothing to stop or start"
   fi
+
+  # A volume nobody runs on means a service is already down. Its data is still worth copying, but the run fails and removes
+  # nothing. ManyForge mounts a subpath of the PostgreSQL volume, so only other containers (pg_ids) count for PostgreSQL.
+  if [ -z "$data_ids" ]; then report_down ManyForge "$DATA_VOLUME"; absent=yes; fi
+  if [ "$PG_VOLUME" != none ] && [ -z "$pg_ids" ]; then report_down PostgreSQL "$PG_VOLUME"; absent=yes; fi
 
   # Refuse for lack of space before anything is stopped: the raw tar and its compressed copies need at most twice the data.
   local mounts=(--mount "type=volume,src=$DATA_VOLUME,dst=/src/data,readonly,volume-nocopy")
@@ -636,11 +658,10 @@ run_backup() {
 
   # ---- services are back: everything below costs no downtime ----
   local healthy=yes
-  if wait_healthy; then
+  wait_healthy || healthy=no
+  [ "$absent" = no ] || healthy=no
+  [ "$healthy" = no ] ||
     say "services are healthy ($(awk -v ms=$(($(date +%s%3N) - stop_started_ms)) 'BEGIN {printf "%.1f", ms / 1000}') s after the first stop)"
-  else
-    healthy=no
-  fi
 
   local members=(data.tar) pg_version=none migration
   [ "$PG_VOLUME" = none ] || members+=(pg.tar)
@@ -684,11 +705,12 @@ run_backup() {
   mv -- "$PARTIAL" "$BACKUP_DIR/$name"
   PARTIAL=''
   say "LOCAL BACKUP OK: $BACKUP_DIR/$name ($(stat -c %s "$BACKUP_DIR/$name") bytes)"
-  # With the services unhealthy, older backups may be what is needed: remove none.
-  if [ "$healthy" = yes ]; then
-    prune_local "$name"
-  else
+  # With the services unhealthy, older backups may be what is needed: remove none. With LOCAL_KEEP=0 nothing is removed
+  # before the upload is confirmed.
+  if [ "$healthy" = no ]; then
     warn "services are not healthy: no older backup is removed"
+  elif [ "$LOCAL_KEEP" != 0 ]; then
+    prune_local "$name"
   fi
 
   local result=0
@@ -698,9 +720,12 @@ run_backup() {
     if in_background s3_put "$BACKUP_DIR/$name.sha256" "$name.sha256" "$WORK" &&
       in_background s3_put "$BACKUP_DIR/$name" "$name" "$WORK"; then
       say "REMOTE UPLOAD OK: $BACKUP_S3_PREFIX/$name"
-      [ "$healthy" = no ] || prune_remote "$name" "$WORK" || { warn "REMOTE RETENTION FAILED (the upload is good)"; result=3; }
+      if [ "$healthy" = yes ]; then
+        prune_remote "$name" "$WORK" || { warn "REMOTE RETENTION FAILED (the upload is good)"; result=3; }
+        [ "$LOCAL_KEEP" != 0 ] || prune_local "$name"
+      fi
     else
-      warn "REMOTE UPLOAD FAILED: the local backup $BACKUP_DIR/$name is good and was kept; no remote backup was removed"
+      warn "REMOTE UPLOAD FAILED: the only copy of this backup is local: $BACKUP_DIR/$name is good and was kept; no remote backup was removed"
       result=3
     fi
   else

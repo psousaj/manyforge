@@ -330,6 +330,9 @@ tools_section() {
   write_config "$WORK/x.env" "$data" "$pg" "$dir" "$(remote_lines host/a)"
   run env PATH="$WORK/oldcurl:$PATH" "$BACKUP" --config "$WORK/x.env"
   expect "a curl too old to sign requests is refused" 2 'needs curl 7.88'
+  write_config "$WORK/x.env" "$data" "$pg" "$dir" LOCAL_KEEP=0
+  run "$BACKUP" --config "$WORK/x.env"
+  expect "LOCAL_KEEP=0 without a remote destination is refused" 2 'LOCAL_KEEP=0 needs a remote destination'
   write_config "$WORK/x.env" "$data" "$pg" "$dir" "$(remote_lines /)"
   run "$BACKUP" --config "$WORK/x.env"
   expect "an empty prefix is refused" 2 '(partly configured|must not be empty)'
@@ -549,6 +552,34 @@ tools_section() {
   in_volume "$data" 'rm unhealthy'
   poll both_healthy || abort "stand-ins"
 
+  echo "-- a service already down before the backup"
+  write_config "$WORK/down.env" "$data" "$pg" "$dir" "$(remote_lines down/a)" LOCAL_KEEP=1 REMOTE_KEEP=1
+  s3 PUT "$BUCKET/down/a/manyforge-backup-20200101T000000Z.tar" -f -o /dev/null --upload-file "$first"
+  s3 PUT "$BUCKET/down/a/manyforge-backup-20200101T000000Z.tar.sha256" -f -o /dev/null --upload-file "$first.sha256"
+  down_run() { # what, stopped container, container this run stops and starts, expected log, remote objects afterwards
+    local before_other
+    before_other="$(docker inspect -f '{{.State.StartedAt}}' "$3")"
+    docker stop "$2" >/dev/null
+    count="$(archives "$dir" | wc -l)"
+    run "$BACKUP" --config "$WORK/down.env"
+    expect "$1 down: reported with its volume and stopped container, exit 1" 1 "$4"
+    expect "  ... and the backup is still taken and uploaded" 1 'REMOTE UPLOAD OK'
+    check "  ... no older local backup is removed" [ "$(archives "$dir" | wc -l)" = $((count + 1)) ]
+    check "  ... no older remote backup is removed" [ "$(s3_keys | grep -c '^down/a/')" = "$5" ]
+    check "  ... the stopped container is not started" [ "$(docker inspect -f '{{.State.Running}}' "$2")" = false ]
+    check "  ... the other one was restarted" [ "$(docker inspect -f '{{.State.Running}}' "$3")" = true ]
+    check "  ... by this run" [ "$(docker inspect -f '{{.State.StartedAt}}' "$3")" != "$before_other" ]
+    docker start "$2" >/dev/null
+    poll both_healthy || abort "stand-ins"
+  }
+  # A container that never started: Docker's own error is part of the report.
+  docker run -d --name "$P-s-broken" -v "$data:/data" "$BASE" /no-such-binary >/dev/null 2>&1 || true
+  down_run ManyForge "$app" "$db" "SERVICE DOWN: no ManyForge container runs on $data; stopped on it: .*$app \\(exit code 0, error \"\"\\)" 4
+  check "  ... a failed start shows its exit code and error" said "$P-s-broken \(exit code 127, error \".*no-such-binary"
+  docker rm "$P-s-broken" >/dev/null
+  # The stand-in ManyForge mounts the PostgreSQL volume too, as the real one mounts a subpath of it.
+  down_run PostgreSQL "$db" "$app" "SERVICE DOWN: no PostgreSQL container runs on $pg; stopped on it: .*$db \\(exit code 0" 6
+
   echo "-- S3: upload, list, retention, fetch"
   rm -f "$dir"/manyforge-backup-*
   : >"$dir/pre-deploy.tgz"
@@ -600,6 +631,53 @@ tools_section() {
   run "$BACKUP" --config "$WORK/big.env"
   expect "an archive over the single-PUT bound fails clearly" 3 'single PUT'
   check "and nothing remote was removed" [ "$(s3_keys | grep -c 'Z\.tar$')" = "$(grep -c 'Z\.tar$' <<<"$keys")" ]
+
+  echo "-- LOCAL_KEEP=0: backups only at the remote destination"
+  local zero="$WORK/zero-backups" older="manyforge-backup-20200101T000000Z.tar" future="manyforge-backup-29990101T000000Z.tar"
+  mkdir "$zero"
+  local file
+  for file in "$older" "$future"; do
+    echo old >"$zero/$file"
+    sha256sum "$zero/$file" | cut -c1-64 >"$zero/$file.sha256"
+  done
+  : >"$zero/pre-deploy.tgz"
+  : >"$zero/manyforge-backup-20190101T000000Z.tar"
+  write_config "$WORK/zero.env" "$data" "$pg" "$zero" "$(remote_lines zero/a)" LOCAL_KEEP=0
+  sed 's/^BACKUP_S3_SECRET_ACCESS_KEY=.*/BACKUP_S3_SECRET_ACCESS_KEY=wrong-secret-value/' "$WORK/zero.env" >"$WORK/zero-wrong.env"
+  chmod 0600 "$WORK/zero-wrong.env"
+  local_files() { find "$zero" -maxdepth 1 -type f ! -name '.*' -printf '%f\n' | sort | tr '\n' ' '; }
+  kept_always() { printf '%s\n' manyforge-backup-20190101T000000Z.tar "$future" "$future.sha256" pre-deploy.tgz "$@" | sort | tr '\n' ' '; }
+  remote_newest() { s3_keys | { grep '^zero/a/.*\.tar$' || true; } | tail -n 1 | sed 's#.*/##'; }
+
+  run "$BACKUP" --config "$WORK/zero-wrong.env"
+  expect "a failed upload exits 3 and says the only copy is local" 3 'the only copy of this backup is local'
+  local failed
+  failed="$(archives "$zero" | grep -vx -e "$older" -e "$future" -e manyforge-backup-20190101T000000Z.tar || true)"
+  check "  ... the new and the older local backups are kept" \
+    [ "$(local_files)" = "$(kept_always "$older" "$older.sha256" "$failed" "$failed.sha256")" ]
+
+  in_volume "$data" 'touch unhealthy'
+  sed 's/^MIN_FREE_MIB=.*/&\nHEALTH_TIMEOUT=6/' "$WORK/zero.env" >"$WORK/zero-sick.env"
+  chmod 0600 "$WORK/zero-sick.env"
+  count="$(archives "$zero" | wc -l)"
+  run "$BACKUP" --config "$WORK/zero-sick.env"
+  expect "unhealthy with LOCAL_KEEP=0: uploaded, exit 1" 1 'REMOTE UPLOAD OK'
+  check "  ... and every local backup is kept, this one too" [ "$(archives "$zero" | wc -l)" = $((count + 1)) ]
+  in_volume "$data" 'rm unhealthy'
+  poll both_healthy || abort "stand-ins"
+
+  run "$BACKUP" --config "$WORK/zero.env"
+  expect "a successful run with LOCAL_KEEP=0 exits 0" 0 'REMOTE UPLOAD OK'
+  check "  ... leaves no local backup of its own, nor the leftovers; other files stay" [ "$(local_files)" = "$(kept_always)" ]
+  local only_remote
+  only_remote="$(remote_newest)"
+  check "  ... the backup and its checksum are at the destination" \
+    [ "$(s3_keys | grep -c "^zero/a/$only_remote")" = 2 ]
+  mkdir "$WORK/zero-host"
+  write_config "$WORK/zero-clean.env" "$data" "$pg" "$WORK/zero-host" "$(remote_lines zero/a)" LOCAL_KEEP=0
+  run "$RESTORE" --config "$WORK/zero-clean.env" --data-volume "$P-o-data" --pg-volume "$P-o-pg" --from-s3 "$only_remote"
+  expect "  ... and it restores from there" 0 'RESTORE OK'
+  check "  ... with the data" [ "$(in_volume "$P-o-data" 'cat runtime/logs/i.log' 2>/dev/null)" = log ]
   check "both containers are healthy at the end" both_healthy
 }
 
