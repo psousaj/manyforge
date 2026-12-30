@@ -163,6 +163,8 @@ type Live = {
   /** The output rate budget: a workload that prints as fast as it can has the excess dropped (and counted). */
   readonly output: OutputBudget;
   lastDropReportAt: number;
+  /** The first characters the current process printed, to tell a program that never ran from one that failed. */
+  outputHead: string;
   sandboxId: SandboxId | undefined;
   endpoint: PrivateEndpoint | undefined;
   state: "provisioning" | "ready" | "restarting" | "draining" | "closed";
@@ -395,6 +397,7 @@ export function createSupervisor(deps: SupervisorDeps) {
       ring: new LogRing(),
       output: new OutputBudget(() => clock.now()),
       lastDropReportAt: 0,
+      outputHead: "",
       sandboxId: undefined,
       endpoint: undefined,
       state: "provisioning",
@@ -450,6 +453,7 @@ export function createSupervisor(deps: SupervisorDeps) {
         path: entry.path,
         size: entry.size,
         sha256: entry.sha256,
+        ...(live.desc.kind === "binary" && entry.path === live.desc.entry ? { executable: true } : {}),
         // The store's `open` verifies (size, and for object storage the hash) before the bytes are served.
         open: async () => (await (await deps.artifacts.open(artifact, entry)).body()).stream() as ReadableStream<Uint8Array>,
       })),
@@ -575,14 +579,32 @@ export function createSupervisor(deps: SupervisorDeps) {
     }
   }
 
+  /** A `binary` entry is the program itself; the other kinds are Bun programs. No shell and no tenant arguments either way. */
+  function argvFor(desc: ArtifactRuntimeRecord): readonly [string, ...string[]] {
+    const entry = `${GUEST_APP_DIR}/${desc.entry}`;
+    return desc.kind === "binary" ? [entry] : ["bun", "--no-install", entry];
+  }
+
+  /**
+   * A `binary` the guest could not execute at all, for example one whose ELF interpreter is missing (a musl build). The
+   * adapter reports it as an exit, not as an error of its own: 126 or 127, with nothing printed by the program. BoxLite
+   * 0.16.4's source writes one line about the path itself (`executable '/app/x' not found in $PATH`), which is not the
+   * program's output either. A missing shared library also exits 127, but the loader says which one.
+   */
+  function neverRan(live: Live, exitCode: number): boolean {
+    if (live.desc.kind !== "binary" || (exitCode !== 126 && exitCode !== 127)) return false;
+    return live.outputHead === "" || live.outputHead.startsWith(`executable '${GUEST_APP_DIR}/${live.desc.entry}' `);
+  }
+
   /** Starts the workload process in the guest and waits for it to pass the gate. */
   async function serveAndGate(live: Live): Promise<"ready" | { failed: "workload_exited" | "serve_timeout" | "serve_failed" | "health_gate_failed"; exitCode?: number }> {
     const id = live.sandboxId as SandboxId;
     live.exitedDuringGate = false;
+    live.outputHead = "";
     live.phase = "serving";
     try {
       live.endpoint = await runtime.serve(id, {
-        argv: ["bun", "--no-install", `${GUEST_APP_DIR}/${live.desc.entry}`],
+        argv: argvFor(live.desc),
         port: live.desc.port,
         readyTimeoutMs: live.desc.health.timeoutSeconds * 1000,
         cwd: GUEST_APP_DIR,
@@ -591,9 +613,12 @@ export function createSupervisor(deps: SupervisorDeps) {
     } catch (error) {
       live.phase = "idle";
       if (error instanceof SandboxError && error.detail.code === "workload_exited") {
-        return { failed: "workload_exited", exitCode: error.detail.exitCode };
+        const { exitCode } = error.detail;
+        if (neverRan(live, exitCode)) system(live, `exit code ${exitCode} and no output from the program: if it did not run, build it statically or against glibc`);
+        return { failed: "workload_exited", exitCode };
       }
       if (error instanceof SandboxError && error.detail.code === "timeout") return { failed: "serve_timeout" };
+      // Anything else is the runtime's own failure: nothing is known about the program.
       return { failed: "serve_failed" };
     }
     live.phase = "gate";
@@ -753,6 +778,7 @@ export function createSupervisor(deps: SupervisorDeps) {
   function handleServeOutput(sandboxId: SandboxId, _port: number, stream: "stdout" | "stderr", text: string): void {
     const live = bySandbox.get(sandboxId);
     if (live === undefined) return;
+    if (live.outputHead.length < 600) live.outputHead += text.slice(0, 600 - live.outputHead.length);
     const now = clock.now();
     if (!live.output.admit(Buffer.byteLength(text))) {
       // Dropped, not buffered. The drops are reported at most once a second, as a fixed-form system line.

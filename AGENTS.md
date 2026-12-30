@@ -2,7 +2,7 @@
 
 ## Mission and delivery priority
 
-ManyForge is an agent-first, self-hosted hosting engine for Astro and Elysia applications. The immediate business objective is to enable automated website sales through a working end-to-end flow:
+ManyForge is an agent-first, self-hosted hosting engine for Astro and Elysia applications and compiled Linux x86-64 HTTP servers. The immediate business objective is to enable automated website sales through a working end-to-end flow:
 
 Agent -> upload Astro source/artifact -> isolated build (source only) -> preview URL -> customer approval -> publish exact release -> rollback or delete.
 
@@ -24,7 +24,7 @@ See ROADMAP.md and GitHub issues for work breakdown. Do not wait for the full pl
 
 - TypeScript, Bun, Elysia, Bun Workspaces; native ManyForge executable via bun build --compile.
 - Native BoxLite SDK for hardware-isolated builds and dynamic workloads; Caddy for static hosting, reverse proxy and TLS; SQLite + Drizzle for control-plane state; filesystem artifact store; Vue + Vite operator dashboard served by ManyForge (ADR 0001).
-- Application scope: Astro SSG, Astro SSR, Elysia. No Next.js or NestJS.
+- Application scope: Astro SSG, Astro SSR, Elysia, and HTTP servers uploaded as a compiled Linux x86-64 program (`bun build --compile`, Go, Rust; ADR 0012 amendment). No Next.js or NestJS.
 - Single-node, agent-first, artifact-first, immutable deployments. Publishing must not rebuild an approved artifact.
 - Native Linux and Docker OCI distribution. Docker packages ManyForge; it is not the tenant execution runtime. No Docker socket, blanket privileged mode, Kubernetes, Coolify or Dokploy.
 - No alternative Node/CLI/REST runtime adapters unless reproducible blockers justify a superseding ADR. Node may be used as a diagnostic baseline only. Caddy, BoxLite shim and native assets may be distributed alongside the compiled executable.

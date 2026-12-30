@@ -1,6 +1,6 @@
 # ManyForge agent guide
 
-You are connected to ManyForge, a hosting service for **compiled static sites** (the output of `astro build`, a `dist/` directory) and, on servers where dynamic hosting is on, for **compiled dynamic apps** (Astro SSR or Elysia, see "Dynamic apps"). ManyForge never builds source code: you upload finished files, the customer reviews a preview, and only then do you publish. A static site is only files. A dynamic app runs inside its own isolated microVM, never on the host.
+You are connected to ManyForge, a hosting service for **compiled static sites** (the output of `astro build`, a `dist/` directory) and, on servers where dynamic hosting is on, for **compiled dynamic apps** (Astro SSR, Elysia, or an HTTP server compiled to a Linux x86-64 program with Bun, Go or Rust, see "Dynamic apps"). ManyForge never builds source code: you upload finished files, the customer reviews a preview, and only then do you publish. A static site is only files. A dynamic app runs inside its own isolated microVM, never on the host.
 
 ## Rules you must follow
 
@@ -33,7 +33,7 @@ Preview, then the owner's approval, then `publish` is the default and what you d
 
 ## Dynamic apps
 
-An artifact is a **dynamic app** when it contains `.manyforge/runtime.json` (the upload answer then has a non-null `runtime`). The server runs it with `bun --no-install <entry>` in a microVM (256 MiB unless the descriptor declares `memoryMiB`), passing `PORT`, `HOST=0.0.0.0` and `NODE_ENV=production` plus the project's environment variables. `--no-install` means nothing is installed at start: **everything the app needs must be inside the artifact**. The microVM has **no network access** (egress `none`) unless the operator granted the project `public_internet`, so an app cannot call an external API or database by default.
+An artifact is a **dynamic app** when it contains `.manyforge/runtime.json` (the upload answer then has a non-null `runtime`). The server starts its `entry` in a microVM (256 MiB unless the descriptor declares `memoryMiB`), passing `PORT`, `HOST=0.0.0.0` and `NODE_ENV=production` plus the project's environment variables. `kind` `elysia` and `astro-ssr` are Bun apps, run with `bun --no-install <entry>`; `kind` `binary` is a compiled program, run as `/app/<entry>` (the artifact is at `/app`, the working directory) with no arguments and no shell. Nothing is built or installed at start: **everything the app needs must be inside the artifact**. The microVM has **no network access** (egress `none`) unless the operator granted the project `public_internet`, so an app cannot call an external API or database by default.
 
 The descriptor (exactly these keys, at most 16 KiB; `env` and `port` are optional):
 
@@ -50,13 +50,27 @@ The descriptor (exactly these keys, at most 16 KiB; `env` and `port` are optiona
 }
 ```
 
-`kind` is `elysia` or `astro-ssr`; `runtime` is `bun-1.4.5` (the only alias); `entry` is a `.js`, `.mjs` or `.cjs` file inside the artifact; `health.path` must answer a 2xx on `GET` (twice in a row, within `timeoutSeconds`, 5 to 120) before the app takes traffic. `env.required` lists names the project must have set in the scope being started, `env.optional` the ones the app may read. The descriptor holds names only, never values. `memoryMiB` (optional) sets the microVM's memory: a whole number from 96 up to the operator's maximum (512 by default); a smaller guest lets more apps share the host, so declare what the app needs (a Bun server idles near 40 MiB; the guest itself uses about 50 MiB). Outside the operator's range the upload fails with `422 runtime_descriptor_invalid`, `field: memoryMiB`, `reason: out-of-range`. Without it the operator's default (256 MiB) applies. When the host has no room the platform answers `503 runtime_capacity` and starts nothing.
+`kind` and `runtime` go together: `elysia` or `astro-ssr` with `bun-1.4.5`, `binary` with `linux-x64-v1`. `entry` is a file inside the artifact: `.js`, `.mjs` or `.cjs` for a Bun app, any name for a `binary`. `health.path` must answer a 2xx on `GET` (twice in a row, within `timeoutSeconds`, 5 to 120) before the app takes traffic. `env.required` lists names the project must have set in the scope being started, `env.optional` the ones the app may read. The descriptor holds names only, never values. `memoryMiB` (optional) sets the microVM's memory: a whole number from 96 up to the operator's maximum (512 by default); a smaller guest lets more apps share the host, so declare what the app needs (a Bun server idles near 40 MiB; the guest itself uses about 50 MiB). Outside the operator's range the upload fails with `422 runtime_descriptor_invalid`, `field: memoryMiB`, `reason: out-of-range`. Without it the operator's default (256 MiB) applies. When the host has no room the platform answers `503 runtime_capacity` and starts nothing.
 
 Recipes that were run on real microVMs:
 
 - **Elysia:** bundle the server into **one file**: `bun build src/server.ts --target=bun --outfile dist/server/entry.mjs`. The server must listen on `Number(process.env.PORT)` and `process.env.HOST ?? "0.0.0.0"` and answer `GET` on the health path. Put the descriptor and any static files next to it.
 - **Astro SSR:** `output: "server"` with `@astrojs/node` in `mode: "standalone"`, **`vite: { ssr: { noExternal: true } }`** (so the dependencies are bundled into `dist/server`; a pruned `node_modules` has thousands of files and does not fit the upload limits) and `image: { service: passthroughImageService() }` (no native `sharp`). Upload `dist/` (the `client/` and `server/` directories) with the descriptor at `.manyforge/runtime.json`, `entry` `server/entry.mjs`. An app that imports a package by a computed `import()` name cannot be bundled.
-- A dynamic artifact is capped at 128 MiB and the usual entry limits. WebSockets are not supported (`501`); request bodies are capped at 10 MiB; a response may stream (SSE works).
+- A dynamic artifact is capped at 128 MiB and the usual entry limits, and there is no persistent disk: what the app writes is lost when it restarts or is redeployed. Only HTTP is served (no background worker without a port). WebSockets are not supported (`501`); request bodies are capped at 10 MiB; a response may stream (SSE works).
+
+**Compiled binaries (`kind` `binary`).** These builds were checked in the runtime image with Docker, **not yet on a KVM microVM**. The descriptor, for a program at `dist/server`:
+
+```json
+{ "schema": 1, "kind": "binary", "runtime": "linux-x64-v1", "entry": "server", "health": { "path": "/health" } }
+```
+
+Put it at `dist/.manyforge/runtime.json`, build for **Linux x86-64**, and upload `dist/`. The program must speak HTTP, listen on `0.0.0.0:$PORT` (read both `HOST` and `PORT` from the environment) and answer `GET` on the health path. It starts with the artifact directory as its working directory.
+
+- **Bun:** `bun build --compile --target=bun-linux-x64 src/server.ts --outfile dist/server` (about 105 MiB, which leaves about 20 MiB for other files).
+- **Go:** `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/server .`
+- **Rust:** `cargo build --release --target x86_64-unknown-linux-gnu`, then copy the program to `dist/server`. Build on glibc 2.41 (Debian trixie) or older, for example in a `rust:1-slim-trixie` container, or link statically with `--target x86_64-unknown-linux-musl`.
+
+The upload checks that `entry` is a 64-bit x86-64 ELF executable (`422 runtime_descriptor_invalid`, `field: entry`, `reason: not-elf`, `wrong-architecture` or `not-executable`; a script is `not-elf`). It cannot check libraries: the guest has glibc, `libgcc_s`, `libstdc++`, OpenSSL, zlib and CA certificates, and nothing else can be installed. A program that needs another shared library, or a newer glibc, fails to start and `get_logs` shows the loader's message. A program dynamically linked against **musl** cannot be executed at all: build it statically or against glibc.
 
 How a dynamic app goes live:
 
@@ -73,7 +87,7 @@ Logs: `get_logs` (target `production` or `preview:<previewId>`, `tail`, `since`)
 
 You are connected remotely, so there is no local directory to point at. Stage the files in a few calls, then commit.
 
-1. `begin_upload` with `project_id` returns `uploadId`, `expiresAt` and `limits`. Read `limits`: `maxFiles`, `maxFileBytes`, `maxTotalBytes`, `maxPathBytes`, `maxBytesPerCall`, `maxFilesPerCall`.
+1. `begin_upload` with `project_id` returns `uploadId`, `expiresAt` and `limits`. Read `limits`: `maxFiles`, `maxFileBytes` (`maxDynamicFileBytes` for an artifact with `.manyforge/runtime.json`), `maxTotalBytes`, `maxPathBytes`, `maxBytesPerCall`, `maxFilesPerCall`.
 2. `put_files` with `upload_id` and a `files` list. Each item is `{ "path", "offset", "data_base64" }`, optionally `size`, `sha256`, `last`.
    - `path` is relative to the site root, uses `/`, and is exactly what visitors will request, for example `index.html` or `_astro/app.4f2a.css`. No leading `/`, no `..`, no empty segment, no backslash, no `%XX`, no control characters, Unicode in NFC.
    - `data_base64` is strict standard base64 of the bytes (alphabet `A-Za-z0-9+/`, `=` padding, no whitespace or line breaks).
@@ -104,6 +118,8 @@ Example, a two-file site, each file in one chunk:
 ```json
 { "name": "finish_upload", "arguments": { "upload_id": "mfu_Qm3xYb7KpR2sLd9TnVwEaA" } }
 ```
+
+**A compiled binary is usually too large for `put_files`**, which carries every byte through this conversation. Upload its directory with the `upload_artifact` tool of the local (stdio) ManyForge MCP server or with `uploadArtifactFromDirectory` of `@manyforge/sdk`, both of which need an API token from the user (both gzip uploads above 64 MiB on the way); then preview the digest here.
 
 A file larger than `maxBytesPerCall` is sent in several `put_files` calls: the second chunk uses `offset` equal to the bytes sent so far, and the last one has `last: true`. If a call is interrupted, a wrong `offset` fails with `offset_mismatch` and the current `received` count: continue from that count.
 
@@ -154,7 +170,7 @@ Values are secrets. Rules you must follow:
 
 ## A database for a dynamic app
 
-An Astro SSR or Elysia app that keeps state can use a per-project PostgreSQL database. The flow is `create_database` (once, before deploying), then `deploy_preview`/`publish` as usual.
+A dynamic app that keeps state can use a per-project PostgreSQL database. The flow is `create_database` (once, before deploying), then `deploy_preview`/`publish` as usual.
 
 - **Call `create_database` before the app needs one.** It provisions one database for the project, used by production **and by previews**. It is idempotent: repeating it returns the same database.
 - **The app reads `process.env.DATABASE_URL`.** The agent never sees or sets a password: the platform injects `DATABASE_URL` into the workload in memory and `list_env` shows it as `managed` (it cannot be set with `update_env`, and the database cannot be created while the project has its own `DATABASE_URL`). `get_database` shows the redacted URL.

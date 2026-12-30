@@ -22,6 +22,8 @@ This is the validated deployment profile (docker image, `--cap-drop ALL`, `no-ne
 A workload's guest has no network path out: no host, no other tenant, no metadata service, no public internet. The admin-only opt-in `public_internet` allows public destinations and keeps every non-public address range blocked (the adapter's non-public CIDR list, the host's own interface addresses and the Docker bridge). It is set by the operator through the management API with an admin credential; a project-scoped token and an agent cannot grant it. Inbound traffic reaches the guest only through the ManyForge routing layer.
 
 ### Runtime catalog: Bun only, immutable aliases
+*"Bun only" is superseded by the [amendment of 2026-12-30](#amendment-2026-12-30-compiled-linux-binaries); immutability and the tenant having no choice of image stand.*
+
 The descriptor names a runtime by an **alias** from a catalog built into ManyForge, never an image reference. v0.2 has one entry, `bun-1.4.5`, pinned to the exact `oven/bun` index digest already validated by the adapter's tests (`sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b`, Bun 1.4.5 on alpine). An alias is immutable: its image never changes; a new Bun version is a new alias and a ManyForge release. Tenants cannot choose an image, a registry, a tag or a digest. Both `astro-ssr` and `elysia` artifacts are Bun programs started from their `entry`. The artifact must already contain everything it needs (compiled output and `node_modules` if any); nothing is installed at start.
 
 The catalog and the descriptor parser live in `packages/artifacts` (`runtime-descriptor.ts`), a dependency-free module that the server (upload validation) and the future `packages/hosting` (starting the workload) both already depend on, so the catalog has one definition and `boxlite-runtime` stays unaware of tenant concepts. The image digest is also named by the BoxLite integration suite's default image; the two must be changed together when the pinned image changes.
@@ -32,7 +34,7 @@ The catalog and the descriptor parser live in `packages/artifacts` (`runtime-des
 | key | rule |
 | --- | --- |
 | `schema` | `1` |
-| `kind` | `astro-ssr` or `elysia` |
+| `kind` | `astro-ssr` or `elysia` (`binary` added 2026-12-30, below) |
 | `runtime` | an alias in the catalog (`bun-1.4.5`) |
 | `entry` | a manifest path ending in `.js`, `.mjs` or `.cjs`, not under `.manyforge/` |
 | `port` | optional integer 1024–65535, default 3000 |
@@ -74,7 +76,7 @@ Nothing in this ADR approves customer exposure. Before any public preview or cus
 - **Host-side Bun process under a sandbox wrapper:** forbidden by the architecture: tenant code never runs on the host.
 
 ## Rollback
-Set `MANYFORGE_MODE=static-artifact-only` (or `disabled`). Dynamic artifacts already stored stay in the store and are not served; their rows in `artifact_runtimes` are harmless. No data is deleted.
+Rolling back the ManyForge **binary** to a release older than a migration this database has applied (for example 0033) is refused at startup (`unknown migration`): restore the backup taken before the upgrade. To stop running tenant code without changing the binary, set `MANYFORGE_MODE=static-artifact-only` (or `disabled`). Dynamic artifacts already stored stay in the store and are not served; their rows in `artifact_runtimes` are harmless. No data is deleted.
 
 ## Block 4: the hosting supervisor (implemented)
 Decided and built in `packages/hosting` ([documentation](../hosting.md), [KVM evidence](../validation/hosting-ovh-kvm.md)):
@@ -101,3 +103,20 @@ Decided and built in `packages/hosting` ([documentation](../hosting.md), [KVM ev
 - **The container's memory limit is optional** (`CONTAINER_MEMORY_LIMIT` unset means `mem_limit: 0`, unlimited). The operator then balances the total against the host's other services; the sizing formula is in [deploy-docker](../deploy-docker.md#sizing-the-memory).
 
 **Consequences.** More, smaller apps fit; the host-side cost of a tiny VM (about 115 MiB resident plus its guest) exceeds its guest memory, so the guest total undercounts host cost when VMs are many and small, which is why the host floor and the VMM allowance in admission remain. Websockets, scale-to-zero and a measured sub-128 MiB boot remain open.
+
+## Amendment (2026-12-30): compiled Linux binaries
+
+**Why.** Owner decision (issue #29): host any HTTP server compiled for Linux x86-64 (`bun build --compile`, Go, Rust) without adding a runtime per language. This widens the scope beyond Astro and Elysia and supersedes "Only Bun programs are hosted".
+
+**Decisions.**
+- **A third kind, `binary`, and a second immutable alias, `linux-x64-v1`.** Each catalog entry declares the kinds it runs, so `binary` runs only on `linux-x64-v1` and the Bun kinds only on `bun-1.4.5`. The tenant still chooses no image. A newer image is a new alias (`linux-x64-v2`).
+- **Image:** `gcr.io/distroless/cc-debian13` (Google's distroless, Debian 13, glibc 2.41), the `debug` variant, pinned by index digest. It has what a compiled server links to (glibc, `libgcc_s`, `libstdc++`, OpenSSL, zlib), CA certificates and time zone data, and the BusyBox `sleep`, `mkdir`, `tar` and `rm` the adapter runs in the guest; about 31 MB unpacked. Rejected: `debian:trixie-slim` (no CA certificates, about 84 MB), `buildpack-deps:trixie-curl` (about 188 MB), the Debian 12 distroless (older glibc).
+- **Start:** `["/app/<entry>"]`, no tenant arguments, no shell; `PORT`, `HOST=0.0.0.0` and `NODE_ENV` as for Bun apps. Health gate, restarts, liveness, rollouts, recycling, egress and resource limits are the same code path.
+- **Delivery:** the entry of a `binary` app is the only guest file with mode 0755. The host store keeps 0600, and nothing of the tenant runs on the host.
+- **Upload check:** the first 64 bytes of `entry` must be a 64-bit little-endian x86-64 ELF of type `ET_EXEC` or `ET_DYN` with a non-zero entry point. It rejects mistakes early and is not a security boundary (the microVM is): a static PIE and a shared library are both `ET_DYN`, and missing libraries are only found at start.
+- **A program that cannot start** fails the health gate like any other, and the live release keeps serving. A missing shared library puts the loader's message in the instance log. A missing ELF interpreter (a musl-dynamic program) is expected to end with exit code 127 (126 when not permitted) and at most the guest's own line `executable '/app/<entry>' not found in $PATH`: that is what BoxLite 0.16.4's source does and what M0 observed for a missing program, but it has **not been observed for a musl program on KVM**. When a `binary` exits 126 or 127 having printed nothing of its own, the supervisor adds a fixed line suggesting a static or glibc build.
+- **Per-file limit.** A Bun binary is about 104 MiB, over the 64 MiB per-file admission limit. An artifact that contains the descriptor may have a file up to 128 MiB; its total stays capped at 128 MiB, and static artifacts keep 64 MiB. With an S3 blob cache smaller than 128 MiB, the limit is the cache size.
+- **Reserved names are unchanged.** `BUN_*` and `NODE_OPTIONS` stay reserved for every kind: a Bun-compiled program reads them, and the environment belongs to the project, which may switch kinds between releases.
+- **Persistence:** migration 0033 rebuilds `artifact_runtimes` with the wider `kind` check, keeping every row, constraint and trigger.
+
+**Evidence and what is open.** The fixtures (`packages/hosting/fixtures/build-binaries.ts`) were run in the pinned image with **plain Docker**, a compatibility check and not a microVM validation: programs of 104 MiB (Bun), 5.5 MiB (Go, static) and 0.4 MiB (Rust, glibc) answered with resident memory of about 29, 6 to 7 and 2 MiB (much of it reclaimable file pages). The KVM cases in `hosting.boxlitetest.ts` were **not run**: booting this image in BoxLite, delivery, start and guest memory under KVM are unverified, so no `memoryMiB` value is recommended from measurement yet.

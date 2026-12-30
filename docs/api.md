@@ -169,7 +169,7 @@ Environment errors: `409 env_revision_conflict` (`details: {scope, current}`), `
 
 Domain errors: `422 invalid_hostname | reserved_hostname`, `409 domain_taken | primary_exists | primary_in_use | primary_required | domain_not_active`, `404 domain_not_found`, `429 domain_limit` (`details.scope`) and `503 domains_unavailable`, see [Custom domains](#custom-domains).
 
-Other error codes: `400 invalid_request | invalid_json | invalid_upload | length_mismatch | truncated_body | trailing_bytes | upload_aborted`, `408 request_timeout | upload_timeout`, `411 length_required`, `413 payload_too_large | artifact_too_large`, `415 unsupported_media_type`, `422 invalid_manifest | artifact_invalid | runtime_descriptor_invalid | dynamic_hosting_disabled` (`details.reason` is the artifact store or manifest code; for `runtime_descriptor_invalid` `details` is `{field, reason}`, see [Dynamic artifacts](#dynamic-artifacts-and-the-runtime-descriptor)), `429 too_many_uploads` (`Retry-After: 5`), `500 internal_error`, `503 static_mode_disabled | storage_unavailable | env_unavailable` (see [Modes](#modes); `storage_unavailable` carries `Retry-After: 10` and means object storage, [ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md), could not be reached in time or an object failed verification: nothing was half-written, retry).
+Other error codes: `400 invalid_request | invalid_json | invalid_upload | invalid_gzip | length_mismatch | truncated_body | trailing_bytes | upload_aborted`, `408 request_timeout | upload_timeout`, `411 length_required`, `413 payload_too_large | artifact_too_large`, `415 unsupported_media_type | unsupported_content_encoding`, `422 invalid_manifest | artifact_invalid | runtime_descriptor_invalid | dynamic_hosting_disabled` (`details.reason` is the artifact store or manifest code; for `runtime_descriptor_invalid` `details` is `{field, reason}`, see [Dynamic artifacts](#dynamic-artifacts-and-the-runtime-descriptor)), `429 too_many_uploads` (`Retry-After: 5`), `500 internal_error`, `503 static_mode_disabled | storage_unavailable | env_unavailable` (see [Modes](#modes); `storage_unavailable` carries `Retry-After: 10` and means object storage, [ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md), could not be reached in time or an object failed verification: nothing was half-written, retry).
 
 ## Batch routes
 
@@ -285,11 +285,12 @@ Project deletion adds `400 confirmation_required`, `502 project_deletion_failed`
 
 ## Artifact upload
 
-`POST /v1/projects/:id/artifacts` is one bounded, streamed request. There is no archive format and nothing is unpacked, executed or decompressed. The body is not buffered: a file's bytes go chunk by chunk into the artifact store's private staging, which enforces each file's declared size and SHA-256.
+`POST /v1/projects/:id/artifacts` is one bounded, streamed request. There is no archive format and nothing is unpacked or executed; the only decompression is the optional gzip [transfer encoding](#compressed-uploads) of the whole body. The body is not buffered: a file's bytes go chunk by chunk into the artifact store's private staging, which enforces each file's declared size and SHA-256.
 
 ```text
 Content-Type:   application/vnd.manyforge.artifact.v1
-Content-Length: 4 + N + sum(file sizes)          (required)
+Content-Length: 4 + N + sum(file sizes)          (required, unless gzipped)
+Content-Encoding: gzip                           (optional; see Compressed uploads)
 Body:           u32 big-endian N | N bytes of manifest JSON | file bytes back to back
 ```
 
@@ -299,13 +300,24 @@ Why one request instead of manifest plus one `PUT` per file: the artifact store'
 
 Bounds, all fixed before any file byte is read or staged:
 
-- The declared `Content-Length` must be present, at most the largest legal body for the admission limits, and exactly equal to the framed size computed from the manifest; otherwise `411`, `413` or `400 length_mismatch`. The HTTP listener also caps request bodies at that largest size.
+- Without `Content-Encoding`, the declared `Content-Length` must be present, at most the largest legal body for the admission limits, and exactly equal to the framed size computed from the manifest; otherwise `411`, `413` or `400 length_mismatch`. The HTTP listener also caps request bodies at that largest size.
 - The manifest is buffered up to a size derived from `maxEntries` and `maxPathBytes`, and validated by the same parser the store uses (relative NFC paths, no traversal or control characters, no duplicates).
 - A bytes-beyond-declared check runs after the last file is verified and before the store publishes, so a rejected upload is never visible.
 - The whole upload has a deadline (default 300 s); reads race it, so a client that stops sending gets `408 upload_timeout` and frees its slot. Staging is removed on every failure (a crash can still leave residue, see the artifact store's known limits).
 - At most 2 concurrent uploads per project and 8 in total (`429` beyond that).
 
-Admission limits default to 5,000 files, 256 MiB total, 64 MiB per file and 512 bytes per path. They are code defaults (`DEFAULT_ARTIFACT_LIMITS`), not environment settings.
+### Compressed uploads
+
+`Content-Encoding: gzip` sends the same framed body as one gzip member. `identity` or no header behaves as described above; any other value is `415 unsupported_content_encoding`.
+
+- `Content-Length` is then the **compressed** size. It is optional (chunked transfer is accepted); if present it must be a number no larger than the cap. `length_required` and `length_mismatch` do not apply.
+- The framing still has to be exact: decompressed bytes that stop early are `400 truncated_body`, extra ones are `400 trailing_bytes`, both before anything is committed.
+- `400 invalid_gzip` for a damaged or incomplete stream, a wrong CRC or length trailer, or anything after the member (junk, padding or a second member).
+- Compressed bytes are capped like an identity body (`413 payload_too_large`). What is decompressed is bounded by the manifest limits and the declared total, a few MiB at a time, so a highly compressible body costs neither memory nor disk beyond them.
+
+The SDK (and so the stdio MCP server) and the dashboard gzip bodies above 64 MiB and send smaller ones unchanged. A server without this support answers such an upload with `411 length_required`; the SDK option `compressUploads: false` turns it off.
+
+Admission limits default to 5,000 files, 256 MiB total, 64 MiB per file (128 MiB in an artifact that contains `.manyforge/runtime.json`, whose total is capped at 128 MiB anyway) and 512 bytes per path. They are code defaults (`DEFAULT_ARTIFACT_LIMITS`), not environment settings.
 
 ## Environment values
 
@@ -343,11 +355,21 @@ Per-project environment variables for dynamic workloads ([ADR 0012](adr/0012-dyn
 }
 ```
 
-- `schema` is `1`. `kind` is `astro-ssr` or `elysia`. `runtime` is an alias from ManyForge's built-in catalog (never an image): the only one is `bun-1.4.5`. `entry` is a file of the artifact ending in `.js`, `.mjs` or `.cjs`, not under `.manyforge/`.
+- `schema` is `1`. `kind` is `astro-ssr`, `elysia` or `binary`. `runtime` is an alias from ManyForge's built-in catalog (never an image), and each alias runs only its own kinds: `bun-1.4.5` runs `astro-ssr` and `elysia`, `linux-x64-v1` runs `binary` (a mismatch is `field: runtime`, `reason: kind-mismatch`). `entry` is a file of the artifact, not under `.manyforge/`: for a Bun kind it ends in `.js`, `.mjs` or `.cjs`; for `binary` it has any name and must be a compiled program (below).
 - Optional: `port` (1024 to 65535, default 3000); `health.timeoutSeconds` (5 to 120, default 30); `memoryMiB` (the guest memory of the microVM; an integer from 96 to 4096 in the document and within the **operator's** minimum and maximum, 96 and 512 by default; absent means the operator's default, 256 MiB; see below); `env` and each of its lists (default empty). `health` and `health.path` are required: the path is origin-form (starts with one `/`, at most 256 bytes of printable ASCII, no query, fragment, backslash or `..` segment).
 - `env` names match `^[A-Z_][A-Z0-9_]{0,127}$`, at most 64 in total without duplicates; `PORT`, `HOST`, `NODE_ENV`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS` and anything starting `MANYFORGE_` or `BUN_` are reserved. The descriptor declares names, never values, and of the resources only `memoryMiB`: CPU, disk, lifetime and everything else stay the operator's (`cpuCount`, `diskMiB` and a `resources` object are unknown keys).
 
 Validation happens while the upload streams. An invalid descriptor fails the commit before the stream ends, so nothing is stored or recorded: `422 runtime_descriptor_invalid` with `details: {field, reason}` (`field` is a path such as `port`, `health.path`, `env.required[2]` or `$` for the whole document; `reason` is a fixed code such as `out-of-range`, `unknown-alias`, `not-in-manifest`, `reserved-name`, `too-large`). No value from the descriptor is echoed. `memoryMiB` that is not an integer is `reason: invalid`; an integer outside the operator's minimum and maximum (`MANYFORGE_RUNTIME_INSTANCE_MIN_MEMORY_MIB` and `..._MAX_MEMORY_MIB`, 96 and 512 by default; never below the 96 MiB guest floor, never above 4096) is `422 runtime_descriptor_invalid`, `details: {field: "memoryMiB", reason: "out-of-range"}`. The accepted value is stored with the artifact's runtime row (`artifact_runtimes.memory_mib`, migration 0026, `NULL` when undeclared) and every instance of that release (candidate, previews, restarts) gets a guest of that size; the supervisor clamps it into the operator's current bounds when it starts the VM. Admission counts each instance at its own size: `503 runtime_capacity` (`details.reason`: `instances`, `memory`, `memory_floor`, `cgroup_headroom` or `disk_floor`) when it does not fit, before anything is created. `GET /v1/runtime` reports `capacity.instances.max: null` when no instance cap (`MANYFORGE_RUNTIME_MAX_INSTANCES`) is set, and `capacity.memoryMiB.used` is the sum of the running guests' own sizes. A dynamic artifact is capped at 128 MiB in total (`413 artifact_too_large`, `details.reason: dynamic-artifact-too-large`; static artifacts keep the 256 MiB limit).
+
+**`binary`** ([ADR 0012 amendment](adr/0012-dynamic-artifact-hosting-mode.md#amendment-2026-12-30-compiled-linux-binaries)). The server runs `/app/<entry>` with no arguments, no shell, the artifact directory as working directory and the same `PORT`, `HOST`, `NODE_ENV` and project variables as a Bun app; only `entry` is executable in the guest. While the upload streams, the first 64 bytes of `entry` are checked; `details.field` is `entry` and `details.reason` is:
+
+| `reason` | the file |
+| --- | --- |
+| `not-elf` | is not an ELF file (a script, a JavaScript bundle, a truncated or empty file) |
+| `wrong-architecture` | is ELF but not 64-bit, little-endian x86-64 |
+| `not-executable` | is an object file, a core dump, or has no entry point (a typical shared library) |
+
+`ET_EXEC`, and `ET_DYN` with an entry point (a PIE), are accepted. This catches mistakes, not intent: a static PIE and a shared library are both `ET_DYN`, so a library that declares an entry point (glibc's `libc.so.6` does) passes and fails when it starts. Missing libraries are not checked either. Examples and build commands: [agent guide](../packages/mcp-tools/src/agent-guide.md).
 
 A valid dynamic artifact is answered with `runtime: {kind, runtime, entry, healthPath, env: {required, optional}}`, and its validated descriptor is recorded in `artifact_runtimes` (migration 0010, immutable, one row per project and digest). The artifact is the source of truth: a missing row (for example after restoring an older database while the artifact is still in the bucket) is rebuilt by re-parsing the descriptor.
 

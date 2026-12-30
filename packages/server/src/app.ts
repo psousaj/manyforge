@@ -108,6 +108,7 @@ import {
   type HostingBackend,
   type PreviewInstanceState,
 } from "./hosting-api";
+import { gunzipBody } from "./gzip-body";
 import {
   BoundedBodyReader,
   deadline,
@@ -1273,12 +1274,23 @@ export function createManagementApp(deps: ManagementDeps) {
     if (mediaType(request) !== ARTIFACT_UPLOAD_CONTENT_TYPE) {
       throw new ApiError(415, "unsupported_media_type", `Content-Type must be ${ARTIFACT_UPLOAD_CONTENT_TYPE}`);
     }
+    const encoding = request.headers.get("content-encoding")?.trim().toLowerCase() || "identity";
+    if (encoding !== "identity" && encoding !== "gzip") {
+      throw new ApiError(415, "unsupported_content_encoding", "Content-Encoding must be gzip or identity");
+    }
+    const gzip = encoding === "gzip";
+    // With gzip, Content-Length counts compressed bytes: it may be absent (chunked), and says nothing about the content.
     const declared = request.headers.get("content-length");
-    if (declared === null) throw new ApiError(411, "length_required", "Content-Length is required");
-    const contentLength = /^[0-9]{1,16}$/.test(declared) ? Number(declared) : NaN;
-    if (!Number.isSafeInteger(contentLength)) throw new ApiError(400, "invalid_request", "Content-Length is invalid");
-    if (contentLength > bodyCap) throw new ApiError(413, "payload_too_large", "the upload exceeds the size limit");
-    if (contentLength < UPLOAD_HEADER_BYTES + 1 || !request.body) {
+    if (declared === null && !gzip) throw new ApiError(411, "length_required", "Content-Length is required");
+    let contentLength: number | undefined;
+    if (declared !== null) {
+      contentLength = /^[0-9]{1,16}$/.test(declared) ? Number(declared) : NaN;
+      if (!Number.isSafeInteger(contentLength)) throw new ApiError(400, "invalid_request", "Content-Length is invalid");
+      if (contentLength > bodyCap) throw new ApiError(413, "payload_too_large", "the upload exceeds the size limit");
+    }
+    /** The length of the framed upload, when the request states it. */
+    const framedLength = gzip ? undefined : contentLength;
+    if ((framedLength !== undefined && framedLength < UPLOAD_HEADER_BYTES + 1) || !request.body) {
       throw new ApiError(400, "invalid_upload", "the upload body is empty or too short");
     }
 
@@ -1287,10 +1299,12 @@ export function createManagementApp(deps: ManagementDeps) {
     const limit = deadline(deps.uploadTimeoutMs);
     const { signal } = limit;
     const onClientAbort = () => limit.abort(new UploadAbortedError("the client closed the request"));
+    let wire: BoundedBodyReader | undefined;
     let reader: BoundedBodyReader | undefined;
     let release: (() => void) | undefined;
     try {
-      reader = new BoundedBodyReader(request.body, signal);
+      wire = new BoundedBodyReader(request.body, signal);
+      reader = gzip ? new BoundedBodyReader(gunzipBody(wire, bodyCap), signal) : wire;
       if (request.signal.aborted) onClientAbort();
       else request.signal.addEventListener("abort", onClientAbort, { once: true });
       release = acquireUploadSlot(projectId);
@@ -1300,7 +1314,7 @@ export function createManagementApp(deps: ManagementDeps) {
       if (manifestLength < 1 || manifestLength > manifestCap) {
         throw new ApiError(400, "invalid_upload", "the manifest length is out of range");
       }
-      if (UPLOAD_HEADER_BYTES + manifestLength > contentLength) {
+      if (framedLength !== undefined && UPLOAD_HEADER_BYTES + manifestLength > framedLength) {
         throw new ApiError(400, "length_mismatch", "Content-Length does not match the declared content");
       }
       let raw: unknown;
@@ -1313,7 +1327,7 @@ export function createManagementApp(deps: ManagementDeps) {
         throw error;
       }
       const manifest = parseArtifactManifest(raw, limits);
-      if (contentLength !== UPLOAD_HEADER_BYTES + manifestLength + manifest.totalBytes) {
+      if (framedLength !== undefined && framedLength !== UPLOAD_HEADER_BYTES + manifestLength + manifest.totalBytes) {
         throw new ApiError(400, "length_mismatch", "Content-Length does not match the declared content");
       }
       // A dynamic artifact carries `.manyforge/runtime.json` (ADR 0012). Where dynamic hosting is off, it is
@@ -1347,6 +1361,7 @@ export function createManagementApp(deps: ManagementDeps) {
       limit.clear();
       release?.();
       await reader?.cancel();
+      if (wire !== reader) await wire?.cancel();
     }
   }
 

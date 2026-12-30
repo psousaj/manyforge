@@ -56,13 +56,21 @@ export class ArtifactManifestError extends Error {
   }
 }
 
-/** Caller-supplied bounds. All fields are required positive safe integers. */
+/** The manifest path that makes an artifact dynamic (ADR 0012). */
+export const RUNTIME_DESCRIPTOR_PATH = ".manyforge/runtime.json";
+
+/** Caller-supplied bounds, all positive safe integers. */
 export interface ArtifactLimits {
   readonly maxEntries: number;
   readonly maxTotalBytes: number;
   readonly maxFileBytes: number;
   /** Maximum UTF-8 byte length of one whole path. */
   readonly maxPathBytes: number;
+  /**
+   * Per-file limit of an artifact that carries a runtime descriptor, when higher than `maxFileBytes`: a compiled
+   * server is one large file (a Bun binary is about 104 MiB). A static artifact keeps `maxFileBytes`.
+   */
+  readonly maxDynamicFileBytes?: number;
 }
 
 /** Admission limits for uploaded artifacts (tighter than the store's persisted-format bounds). */
@@ -71,6 +79,7 @@ export const DEFAULT_ARTIFACT_LIMITS: ArtifactLimits = Object.freeze({
   maxTotalBytes: 256 * 1024 * 1024,
   maxFileBytes: 64 * 1024 * 1024,
   maxPathBytes: 512,
+  maxDynamicFileBytes: 128 * 1024 * 1024, // the whole-artifact cap of a dynamic artifact
 });
 
 export interface ArtifactEntry {
@@ -104,7 +113,8 @@ function checkLimits(limits: ArtifactLimits): void {
     !isPositiveSafeInteger(limits.maxEntries) ||
     !isPositiveSafeInteger(limits.maxTotalBytes) ||
     !isPositiveSafeInteger(limits.maxFileBytes) ||
-    !isPositiveSafeInteger(limits.maxPathBytes)
+    !isPositiveSafeInteger(limits.maxPathBytes) ||
+    (limits.maxDynamicFileBytes !== undefined && !isPositiveSafeInteger(limits.maxDynamicFileBytes))
   ) {
     fail("invalid-limits", "limits must be positive safe integers");
   }
@@ -229,7 +239,7 @@ export function parseArtifactManifest(input: unknown, limits: ArtifactLimits): A
     if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) {
       fail("invalid-size", "size must be a non-negative safe integer", i);
     }
-    if (size > limits.maxFileBytes) fail("file-too-large", "file exceeds limit", i);
+    if (size > Math.max(limits.maxFileBytes, limits.maxDynamicFileBytes ?? 0)) fail("file-too-large", "file exceeds limit", i);
     if (size > limits.maxTotalBytes - totalBytes) {
       fail("total-too-large", "total size exceeds limit", i);
     }
@@ -241,6 +251,12 @@ export function parseArtifactManifest(input: unknown, limits: ArtifactLimits): A
     if (seen.has(path.path)) fail("duplicate-path", "duplicate path", i);
     seen.add(path.path);
     prepared.push({ path, entry: Object.freeze({ path: path.path, size, sha256 }) });
+  }
+
+  // Only known now that every path has been read: the higher per-file limit is for dynamic artifacts alone.
+  if (!seen.has(RUNTIME_DESCRIPTOR_PATH)) {
+    const big = prepared.findIndex((p) => p.entry.size > limits.maxFileBytes);
+    if (big !== -1) fail("file-too-large", "file exceeds limit", big);
   }
 
   // A path may not be both a file and a directory prefix of another file.

@@ -33,6 +33,8 @@ export interface ArtifactFile {
 }
 
 export interface ArtifactStoreOf<D extends ArtifactDescriptor> {
+  /** Set when the store takes less than the configured `maxDynamicFileBytes` allows: its effective limit. */
+  readonly maxDynamicFileBytes?: number;
   /**
    * Validates `manifest`, streams every file into private staging while enforcing declared
    * sizes and hashes, then publishes the whole artifact atomically. All input is always

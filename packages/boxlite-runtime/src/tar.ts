@@ -68,6 +68,8 @@ export type TarFileInput = {
   readonly size: number;
   /** Lowercase hex SHA-256 of the file bytes. */
   readonly sha256: string;
+  /** Gets mode 0755 in the guest instead of 0644. Set only for the program the sandbox runs directly. */
+  readonly executable?: boolean;
   open(): TarContent | Promise<TarContent>;
 };
 
@@ -99,6 +101,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const NAME_BYTES = 100;
 const FLUSH_BYTES = 256 * 1024;
 const FILE_MODE = 0o644;
+const EXECUTABLE_MODE = 0o755;
 const DIRECTORY_MODE = 0o755;
 const FIXED_MTIME = 0;
 
@@ -278,8 +281,8 @@ async function* chunksOf(content: TarContent): AsyncGenerator<Uint8Array> {
  * Writes a deterministic tar of verified files into a private staging directory (0700 directory, 0600 file).
  *
  * The same file list always yields the same bytes: entries are sorted by the UTF-8 bytes of their path,
- * every implied directory is emitted (mode 0755) before its children, files have mode 0644, uid/gid 0, empty
- * owner names and mtime 0. The format is ustar; a path longer than 100 bytes gets a PAX `path` extended header
+ * every implied directory is emitted (mode 0755) before its children, files have mode 0644 (0755 when marked
+ * `executable`), uid/gid 0, empty owner names and mtime 0. The format is ustar; a path longer than 100 bytes gets a PAX `path` extended header
  * (the ustar name field then holds its first 100 bytes). Paths follow the rules of `validateArtifactPath`, and
  * the limits are checked on the declared sizes before anything is read or written.
  *
@@ -335,7 +338,8 @@ export async function writeDeterministicTar(options: {
           await sink.write(Buffer.alloc(padding(payload.length)));
         }
         const name = nameBytes.length > NAME_BYTES ? truncateName(namePath) : nameBytes;
-        await sink.write(ustarHeader(name, isDir ? DIRECTORY_MODE : FILE_MODE, size, isDir ? "5" : "0"));
+        const mode = isDir ? DIRECTORY_MODE : (entry.file as TarFileInput).executable === true ? EXECUTABLE_MODE : FILE_MODE;
+        await sink.write(ustarHeader(name, mode, size, isDir ? "5" : "0"));
         if (isDir) continue;
         await streamFile(entry, sink, cancelled);
         await sink.write(Buffer.alloc(padding(size)));

@@ -39,13 +39,15 @@ export class FakeWorld {
   readonly sandboxes = new Map<SandboxId, Sandbox>();
   readonly created: SandboxCreateSpec[] = [];
   readonly destroyed: SandboxId[] = [];
-  readonly deliveries: Array<{ id: SandboxId; paths: string[] }> = [];
+  readonly deliveries: Array<{ id: SandboxId; paths: string[]; executables: string[] }> = [];
   readonly serveCalls: Array<{ id: SandboxId; request: ServeRequest; at: number }> = [];
   /** Set by the harness: the fake clock, so calls can be timed. */
   now: () => number = () => 0;
   readonly probes: Array<{ port: number; path: string; host: string }> = [];
-  /** One entry per `serve` call: `ok`, `exit:<code>` (the process dies before it is ready) or `timeout`. */
+  /** One entry per `serve` call: `ok`, `exit:<code>` (the process dies before it is ready), `timeout`, or a runtime failure: `unavailable` or `conflict`. */
   serveScript: string[] = [];
+  /** Called at the start of `serve`, whatever it then does: what a starting process prints. */
+  onServe: ((id: SandboxId) => void) | undefined;
   /** When set, `create` rejects with this code. */
   failCreate: "capacity_exhausted" | "unavailable_runtime" | undefined;
   failDeliver = false;
@@ -121,7 +123,10 @@ export class FakeWorld {
       const sandbox = this.#require(id);
       if (sandbox.expired) throw new SandboxError({ code: "timeout" });
       this.serveCalls.push({ id, request, at: this.now() });
+      this.onServe?.(id);
       const step = this.serveScript.shift() ?? "ok";
+      if (step === "unavailable") throw new SandboxError({ code: "unavailable_runtime" });
+      if (step === "conflict") throw new SandboxError({ code: "conflict" });
       if (step === "timeout") throw new SandboxError({ code: "timeout" });
       if (step.startsWith("exit:")) {
         const code = Number(step.slice(5));
@@ -143,7 +148,7 @@ export class FakeWorld {
         for await (const _chunk of content as AsyncIterable<Uint8Array>) void _chunk;
       }
       sandbox.files = files.map((file) => file.path);
-      this.deliveries.push({ id, paths: sandbox.files });
+      this.deliveries.push({ id, paths: sandbox.files, executables: files.filter((file) => file.executable === true).map((file) => file.path) });
       return {};
     },
   };

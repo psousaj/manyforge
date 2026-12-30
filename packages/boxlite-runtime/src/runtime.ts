@@ -217,6 +217,8 @@ type ServeEntry = {
   readonly stdout: Ring;
   readonly stderr: Ring;
   exitCode: number | undefined;
+  /** Resolves when both output streams ended. */
+  drained: Promise<void> | undefined;
   endpoint: PrivateEndpoint | undefined;
   /** Hook failures already reported for this process; a broken hook is reported once, not once per chunk. */
   readonly reportedHookFailures: Set<string>;
@@ -634,6 +636,7 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
       stdout: new Ring(),
       stderr: new Ring(),
       exitCode: undefined,
+      drained: undefined,
       endpoint: undefined,
       reportedHookFailures: new Set(),
     };
@@ -644,6 +647,8 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
     for (;;) {
       if (entry.exitCode !== undefined) {
         forSandbox.delete(request.port);
+        // The caller may tear the sandbox down on this error: deliver the dying process's output (why it died) first.
+        await settleWithin(entry.drained as Promise<void>, EXIT_DRAIN_GRACE_MS);
         throw new SandboxError({ code: "workload_exited", exitCode: entry.exitCode });
       }
       if (await probeTcp(endpoint.host, endpoint.port)) {
@@ -885,6 +890,7 @@ export class BoxliteSandboxRuntime implements SandboxRuntime {
       (stream === "stdout" ? entry.stdout : entry.stderr).push(text);
       this.runHook(entry, "onServeOutput", () => this.options.onServeOutput?.(id, port, stream, text));
     });
+    entry.drained = drained;
     void entry.execution
       .wait()
       .then(

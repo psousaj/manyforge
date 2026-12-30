@@ -148,12 +148,15 @@ async function runPool<T>(items: readonly T[], limit: number, signal: AbortSigna
 }
 
 export async function openObjectArtifactStore(options: ObjectArtifactStoreOptions): Promise<ObjectArtifactStore> {
-  const { root, limits, backend } = options;
-  validateLimits(limits);
+  const { root, backend } = options;
+  validateLimits(options.limits);
   const cacheBytes = options.cacheBytes ?? DEFAULT_BLOB_CACHE_BYTES;
-  if (!Number.isSafeInteger(cacheBytes) || cacheBytes < limits.maxFileBytes) {
+  if (!Number.isSafeInteger(cacheBytes) || cacheBytes < options.limits.maxFileBytes) {
     throw new TypeError("cacheBytes must be a safe integer of at least the largest admissible file");
   }
+  // A blob must fit the cache to be served, so a cache under the dynamic per-file limit lowers that limit to its size.
+  const { maxDynamicFileBytes } = options.limits;
+  const limits = maxDynamicFileBytes === undefined ? options.limits : { ...options.limits, maxDynamicFileBytes: Math.min(maxDynamicFileBytes, cacheBytes) };
   const concurrency = options.uploadConcurrency ?? 4;
   if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 32) {
     throw new TypeError("uploadConcurrency must be an integer from 1 to 32");
@@ -381,5 +384,6 @@ export async function openObjectArtifactStore(options: ObjectArtifactStoreOption
     return missing.sort();
   }
 
-  return { commit, lookup, open, verifyBlobs, cacheStats: () => cache.stats() };
+  const effective = limits.maxDynamicFileBytes === undefined ? {} : { maxDynamicFileBytes: limits.maxDynamicFileBytes };
+  return { commit, lookup, open, verifyBlobs, cacheStats: () => cache.stats(), ...effective };
 }

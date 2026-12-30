@@ -81,6 +81,69 @@ describe("migration 0010_artifact_runtimes", () => {
   });
 });
 
+describe("migration 0033_binary_artifact_runtimes", () => {
+  const BEFORE = () => MIGRATIONS.slice(0, MIGRATIONS.findIndex((m) => m.id === "0033_binary_artifact_runtimes"));
+  const rows = (sqlite: Database) => sqlite.query("SELECT rowid, * FROM artifact_runtimes ORDER BY rowid").all();
+  const columns = (sqlite: Database) => sqlite.query("SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('artifact_runtimes')").all();
+  const triggers = (sqlite: Database) =>
+    sqlite.query<{ name: string; sql: string }, []>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'artifact_runtimes' ORDER BY name").all();
+  const insert = (sqlite: Database, project: string, digest: string, kind: string, memory: string) =>
+    sqlite.exec(
+      `INSERT INTO artifact_runtimes (project_id, digest, kind, runtime_alias, image_ref, entry, port, health_path, health_timeout_s, env_required, env_optional, created_at, memory_mib)
+       VALUES ('${project}', '${digest}', '${kind}', 'bun-1.4.5', 'i', 'e.js', 3000, '/h', 30, '["A"]', '["B"]', 7, ${memory})`,
+    );
+
+  test("is appended right after 0032", () => {
+    expect(BEFORE().at(-1)?.id).toBe("0032_env_secret_flag");
+  });
+
+  test("rebuilds a populated database keeping every row, column, constraint and trigger, and only widens the kind", () => {
+    const sqlite = new Database(":memory:", { strict: true });
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    migrate(sqlite, BEFORE());
+    sqlite.exec("INSERT INTO projects (id, created_at) VALUES ('p1', 'x'), ('p2', 'x')");
+    let n = 0;
+    for (const project of ["p1", "p2"]) {
+      for (const kind of ["astro-ssr", "elysia"]) {
+        for (const memory of ["NULL", "128"]) insert(sqlite, project, (n++).toString(16).repeat(64).slice(0, 64), kind, memory);
+      }
+    }
+    expect(() => insert(sqlite, "p1", "f".repeat(64), "binary", "NULL")).toThrow(/CHECK/);
+    const before = { rows: rows(sqlite), columns: columns(sqlite), triggers: triggers(sqlite) };
+    expect(before.rows).toHaveLength(8);
+    expect(before.triggers.map((t) => t.name)).toEqual(["artifact_runtimes_no_delete", "artifact_runtimes_no_replace", "artifact_runtimes_no_update"]);
+
+    migrate(sqlite);
+
+    expect(rows(sqlite)).toEqual(before.rows);
+    expect(columns(sqlite)).toEqual(before.columns);
+    expect(triggers(sqlite)).toEqual(before.triggers);
+    expect(sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(sqlite.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+    expect(sqlite.query<{ strict: number }, []>("SELECT strict FROM pragma_table_list WHERE name = 'artifact_runtimes'").get()?.strict).toBe(1);
+    expect(sqlite.query("SELECT name FROM sqlite_master WHERE name = 'artifact_runtimes_v2'").all()).toEqual([]);
+
+    expect(() => insert(sqlite, "p1", "f".repeat(64), "binary", "NULL")).not.toThrow();
+    expect(() => insert(sqlite, "p1", "e".repeat(64), "static", "NULL")).toThrow(/CHECK/);
+    expect(() => insert(sqlite, "p1", "e".repeat(64), "binary", "95")).toThrow(/CHECK/);
+    expect(() => insert(sqlite, "ghost", "e".repeat(64), "binary", "NULL")).toThrow(/FOREIGN KEY/);
+    expect(() => insert(sqlite, "p1", "f".repeat(64), "elysia", "NULL")).toThrow(/never replaced/);
+    expect(() => sqlite.exec("UPDATE artifact_runtimes SET port = 4000")).toThrow(/immutable/);
+    expect(() => sqlite.exec("DELETE FROM artifact_runtimes")).toThrow(/never deleted/);
+    expect(() => sqlite.exec("DELETE FROM projects WHERE id = 'p1'")).toThrow(/FOREIGN KEY/);
+    sqlite.close();
+  });
+
+  test("the store records and reads back a binary descriptor", () => {
+    const storage = open();
+    const store = new ArtifactRuntimeStore(storage.db);
+    const recorded = store.record("p1", DIGEST, input({ kind: "binary", runtime: "linux-x64-v1", entry: "server" }));
+    expect(store.get("p1", DIGEST)).toEqual(recorded);
+    expect(recorded).toMatchObject({ kind: "binary", runtime: "linux-x64-v1", entry: "server" });
+    storage.close();
+  });
+});
+
 describe("ArtifactRuntimeStore", () => {
   test("records a descriptor and reads it back, keyed by project and digest", () => {
     const storage = open();

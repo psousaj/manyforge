@@ -22,6 +22,24 @@ async function decode(body: Blob) {
 }
 
 describe("prepareArtifact", () => {
+  it("gzips a body above 64 MiB and leaves a smaller one as it is", async () => {
+    const small = await prepareArtifact([file("a.txt", "abc")]);
+    expect(small.contentEncoding).toBeUndefined();
+    const size = 64 * 1024 * 1024;
+    const large = await prepareArtifact([{ path: "zeros.bin", blob: new Blob([new Uint8Array(size)]) }]);
+    expect(large.contentEncoding).toBe("gzip");
+    expect(large.contentLength).toBe(large.body.size);
+    expect(large.body.size).toBeLessThan(1024 * 1024);
+    expect(large.totalBytes).toBe(size);
+    const content = await new Response(large.body.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+    const headLength = 4 + new DataView(content).getUint32(0, false);
+    expect(content.byteLength).toBe(headLength + size);
+
+    const xhr = new FakeXhr();
+    void uploadArtifact("prj_1", large, { onUnauthorized: () => undefined, createXhr: () => xhr as unknown as XMLHttpRequest });
+    expect(xhr.headers["Content-Encoding"]).toBe("gzip");
+  });
+
   it("frames u32 N | manifest | files sorted by UTF-8 bytes of the path", async () => {
     // "Z" (0x5a) < "a" (0x61) < "é" (0xc3 0xa9): byte order, not locale order.
     const prepared = await prepareArtifact([file("é.txt", "3"), file("a/b.html", "22"), file("Z.css", "1")]);
@@ -58,6 +76,14 @@ describe("prepareArtifact", () => {
     const error = await prepareArtifact(files).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ArtifactPrepareError);
     expect((error as ArtifactPrepareError).code).toBe(code);
+  });
+
+  it("allows one large program only in an artifact with a runtime descriptor", async () => {
+    const limits = { maxEntries: 5, maxTotalBytes: 1000, maxFileBytes: 4, maxPathBytes: 100, maxDynamicFileBytes: 10 };
+    await expect(prepareArtifact([file("server", "1234567890")], limits)).rejects.toMatchObject({ code: "file-too-large" });
+    const dynamic = [file("server", "1234567890"), file(".manyforge/runtime.json", "{}")];
+    expect((await prepareArtifact(dynamic, limits)).totalBytes).toBe(12);
+    await expect(prepareArtifact([file("server", "12345678901"), dynamic[1]!], limits)).rejects.toMatchObject({ code: "file-too-large" });
   });
 
   it("enforces the admission limits", async () => {

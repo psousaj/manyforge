@@ -143,11 +143,16 @@ Erros: `422 invalid_hostname` (minúsculas ASCII, letras, números e hífens, pe
 
 ```text
 Content-Type:   application/vnd.manyforge.artifact.v1
-Content-Length: 4 + N + soma dos tamanhos dos arquivos   (obrigatório)
+Content-Length: 4 + N + soma dos tamanhos dos arquivos   (obrigatório, exceto com gzip)
+Content-Encoding: gzip                                   (opcional)
 Corpo:          u32 big-endian N | N bytes do manifesto JSON | bytes dos arquivos, um após o outro
 ```
 
-O manifesto é `{"version": 1, "entries": [{"path", "size", "sha256"}]}`. Os arquivos seguem na ordem das entradas ordenadas pelos bytes UTF-8 de `path`. O servidor confere cada tamanho e SHA-256 enquanto recebe, e o digest devolvido é o do manifesto. Limites: 5.000 arquivos, 256 MiB no total, 64 MiB por arquivo, 512 bytes por caminho; 2 envios simultâneos por projeto. Erros comuns: `411 length_required`, `413 artifact_too_large`, `400 length_mismatch`, `422 invalid_manifest`, `422 artifact_invalid`, `429 too_many_uploads`, `408 upload_timeout`.
+O manifesto é `{"version": 1, "entries": [{"path", "size", "sha256"}]}`. Os arquivos seguem na ordem das entradas ordenadas pelos bytes UTF-8 de `path`. O servidor confere cada tamanho e SHA-256 enquanto recebe, e o digest devolvido é o do manifesto. Limites: 5.000 arquivos, 256 MiB no total, 64 MiB por arquivo (128 MiB num artefato com `.manyforge/runtime.json`, cujo total também é 128 MiB), 512 bytes por caminho; 2 envios simultâneos por projeto.
+
+Com `Content-Encoding: gzip`, o mesmo corpo vai como um único membro gzip: o `Content-Length` é o tamanho comprimido e é opcional, e nada pode vir depois do membro (`400 invalid_gzip` para gzip corrompido, incompleto ou seguido de bytes; `415 unsupported_content_encoding` para outra codificação). Os limites continuam valendo sobre o conteúdo descomprimido. O SDK, o MCP local e o painel comprimem sozinhos corpos acima de 64 MiB.
+
+Erros comuns: `411 length_required`, `413 artifact_too_large`, `400 length_mismatch`, `422 invalid_manifest`, `422 artifact_invalid`, `429 too_many_uploads`, `408 upload_timeout`.
 
 ## OAuth (operador)
 
@@ -164,7 +169,7 @@ Estas rotas aceitam **somente** um token de administrador `mfk_` (um token de pr
 
 | Status | `code` | Significado |
 | --- | --- | --- |
-| 400 | `invalid_request`, `invalid_json`, `length_mismatch`, `truncated_body`, `trailing_bytes` | Requisição malformada |
+| 400 | `invalid_request`, `invalid_json`, `invalid_gzip`, `length_mismatch`, `truncated_body`, `trailing_bytes` | Requisição malformada |
 | 401 | `unauthorized` | Token ausente ou inválido |
 | 403 | `forbidden` | O token não permite a ação |
 | 404 | `project_not_found`, `artifact_not_found`, `preview_not_found`, `domain_not_found`, `client_not_found`, `grant_not_found`, `not_found` | Não existe (ou não é seu) |

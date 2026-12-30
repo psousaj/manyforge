@@ -1,7 +1,8 @@
 /**
  * Opt-in KVM suite of the hosting supervisor (#14 block 4): real BoxLite microVMs, the real supervisor, SQLite, the
  * filesystem artifact store and real HTTP. Nothing is mocked. Run it with `bun run test:hosting` on a Linux host with
- * a usable /dev/kvm, after `bun packages/hosting/fixtures/build.ts`:
+ * a usable /dev/kvm, after `bun packages/hosting/fixtures/build.ts && bun packages/hosting/fixtures/build-binaries.ts`
+ * (the second needs Docker):
  *
  *   MANYFORGE_HOSTING_KVM_DIR=<absolute work dir> HOME=<work>/home XDG_DATA_HOME=<work>/home/.local/share bun run test:hosting
  *
@@ -290,5 +291,99 @@ describe("Astro SSR on Bun", () => {
     const html = await (await c.get(`/site/${bundled.project}/`)).text();
     expect(html).toContain("astro-bundled");
     record("astro-bundled-publish", { ms: Date.now() - t });
+  });
+});
+
+describe("compiled binaries on linux-x64-v1 (kind `binary`)", () => {
+  const DATABASE_URL = "postgres://app:kvm-test-only@10.0.0.9:5432/app";
+  /** These fixtures need Docker to build, so only the tests here require them: each fails by name when one is absent. */
+  const requireFixtures = (...names: string[]) => {
+    const missing = names.filter((name) => !existsSync(join(fixtures, name)));
+    if (missing.length > 0) throw new Error(`fixtures ${missing.join(", ")} are missing: run bun packages/hosting/fixtures/build-binaries.ts`);
+  };
+  const guestMemory = 'awk \'/MemTotal|MemAvailable/\' /proc/meminfo; for p in /proc/[0-9]*; do [ "$(readlink $p/exe)" = /app/server ] && grep -E "^(VmRSS|VmHWM|RssAnon|RssFile)" $p/status; done; true';
+
+  // The suites above leave one VM per published project, which is all the adapter allows: their projects are retired first.
+  beforeAll(async () => {
+    controller ??= await Controller.start("binaries");
+    const status = await controller.call("status");
+    for (const id of new Set(status.instances.map((i: { projectId: string }) => i.projectId))) await controller.call("retireProject", { projectId: id });
+  });
+
+  async function newProject(lang: string) {
+    const c = controller!;
+    const project = (await c.call("project")).id;
+    await c.call("envSet", { projectId: project, scopes: ["preview"], set: { FIXTURE_GREETING: "hello-preview", DATABASE_URL } });
+    await c.call("envSet", { projectId: project, scopes: ["production"], set: { FIXTURE_GREETING: "hello-production", DATABASE_URL } });
+    const upload = async (name: string) => {
+      const uploaded = await c.call("upload", { projectId: project, dir: join(fixtures, name) });
+      record("binary-upload", { name, lang, ...uploaded });
+      return uploaded.digest as string;
+    };
+    return { project, upload };
+  }
+
+  const served = async (path: string) => {
+    const response = await controller!.get(path);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+
+  test.each(["bun", "go", "rust"])("%s: preview, health, env, publish, rollback, delete", async (lang) => {
+    const c = controller!;
+    requireFixtures(`binary-${lang}`, `binary-${lang}-v2`);
+    const { project, upload } = await newProject(lang);
+    const v1 = await upload(`binary-${lang}`);
+    const v2 = await upload(`binary-${lang}-v2`);
+
+    const approved = await c.call("approve", { projectId: project, digest: v1 });
+    const started = Date.now();
+    await c.call("previewCreated", { previewId: approved.previewId, projectId: project, digest: v1, expiresAt: approved.expiresAt });
+    const target = { kind: "preview", previewId: approved.previewId };
+    await until(`${lang} preview ready`, async () => ((await c.call("route", { target })).ok ? true : undefined), 180_000, 250);
+    record("binary-preview-ready", { lang, readyMs: Date.now() - started });
+    expect((await c.get(`/preview/${approved.previewId}/health`)).status).toBe(200);
+    expect(await served(`/preview/${approved.previewId}/`)).toEqual({ marker: "v1", lang, env: "hello-preview", database: DATABASE_URL });
+    const memory = await c.call("guestExec", { target, script: guestMemory });
+    expect(memory.out).toContain("VmRSS");
+    record("binary-guest-memory", { lang, memory: memory.out, hostVmRssMiB: (await c.call("stats")).vmRssMiB });
+
+    expect(await c.call("publish", { projectId: project, digest: v1, expectedCurrentDigest: null })).toMatchObject({ ok: true });
+    expect(await served(`/site/${project}/`)).toMatchObject({ marker: "v1", env: "hello-production", database: DATABASE_URL });
+    await c.call("deletePreview", { previewId: approved.previewId });
+
+    await c.call("approve", { projectId: project, digest: v2 });
+    expect(await c.call("publish", { projectId: project, digest: v2, expectedCurrentDigest: v1 })).toMatchObject({ ok: true, changed: true });
+    expect(await served(`/site/${project}/`)).toMatchObject({ marker: "v2" });
+    expect(await c.call("rollback", { projectId: project, toDigest: v1, expectedCurrentDigest: v2 })).toMatchObject({ ok: true, changed: true });
+    expect(await served(`/site/${project}/`)).toMatchObject({ marker: "v1" });
+
+    expect(await c.call("retireProject", { projectId: project })).toBe(true);
+    expect((await c.get(`/site/${project}/`)).status).toBe(503);
+    expect((await c.call("status")).capacity.used).toBe(0);
+  });
+
+  test.each([
+    ["misses a shared library", "binary-broken", "libfixture.so"],
+    // The unverified case: what BoxLite does with a missing ELF interpreter. The log is recorded for the evidence.
+    ["is built for musl", "binary-musl", "build it statically or against glibc"],
+  ])("a binary that %s keeps the old release serving and says so in its log", async (_name, fixture, expected) => {
+    const c = controller!;
+    requireFixtures("binary-go", fixture);
+    const { project, upload } = await newProject(fixture);
+    const good = await upload("binary-go");
+    const broken = await upload(fixture);
+    await c.call("approve", { projectId: project, digest: good });
+    expect(await c.call("publish", { projectId: project, digest: good, expectedCurrentDigest: null })).toMatchObject({ ok: true });
+    await c.call("approve", { projectId: project, digest: broken });
+    expect(await c.call("publish", { projectId: project, digest: broken, expectedCurrentDigest: good })).toMatchObject({ ok: false });
+    expect(await c.call("pointer", { projectId: project })).toMatchObject({ digest: good });
+    expect(await served(`/site/${project}/`)).toMatchObject({ marker: "v1", lang: "go" });
+    const failed = (await c.call("instances", { projectId: project })).find((i: { status: string }) => i.status === "failed");
+    const log = await c.call("persistedLog", { instanceId: failed.id });
+    record("binary-failed-start", { fixture, log, events: await c.call("instanceEvents", { instanceId: failed.id }) });
+    expect(log).toContain(expected);
+    expect((await c.call("status")).capacity.used).toBe(1);
+    await c.call("retireProject", { projectId: project });
   });
 });

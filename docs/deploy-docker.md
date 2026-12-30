@@ -63,7 +63,7 @@ WantsMountsFor=/var/lib/docker/volumes/<resource-id>_manyforge-data/_data /var/l
 | `MANYFORGE_S3_BUCKET` | **you set** with `s3` | no | e.g. `manyforge-artifacts`. |
 | `MANYFORGE_S3_REGION` | no | no (`auto`) | `auto` for R2. |
 | `MANYFORGE_S3_ACCESS_KEY_ID`, `MANYFORGE_S3_SECRET_ACCESS_KEY` | **you set** with `s3` | no | The R2 API token's key pair. **Mark both "Literal" in Coolify.** |
-| `MANYFORGE_BLOB_CACHE_BYTES` | no | no (1 GiB) | Upper bound of the local verified blob cache, in bytes; at least 67108864 (64 MiB). |
+| `MANYFORGE_BLOB_CACHE_BYTES` | no | no (1 GiB) | Upper bound of the local verified blob cache, in bytes; at least 67108864 (64 MiB). Under 134217728 (128 MiB) it also caps the size of a compiled binary. |
 | `MF_PG_ADMIN_PASSWORD` | no, **turns the platform PostgreSQL on** | no | The password of `mf_admin`, the platform PostgreSQL's one login. 24 to 128 characters of `A-Za-z0-9._~-`; generate with `openssl rand -hex 24`. Empty: PostgreSQL stays off and ManyForge Auth is off (the static and dynamic modes start as before). **Not** a `MANYFORGE_` name on purpose: Coolify hands every variable to every service, and the server rejects unknown `MANYFORGE_*` names. Mark it "Literal". See [Platform PostgreSQL](#platform-postgresql-the-database-gate-and-manyforge-auth). |
 | `MANYFORGE_AUTH_KEY` | **you set** with `MF_PG_ADMIN_PASSWORD` | no | Hex, at least 32 bytes (`openssl rand -hex 32`). The master key of ManyForge Auth's own secrets (each project's auth secret, providers' client secrets). The app databases' passwords are sealed with `MANYFORGE_SECRETS_KEY` instead. **Mark it "Literal" and back it up with the other keys.** |
 | `MANYFORGE_AUTH_DATABASE_URL` | built by Compose | built from `MF_PG_ADMIN_PASSWORD` | `postgres://mf_admin:<password>@%2Frun%2Fmanyforge-pg/postgres`: the unix socket of the platform PostgreSQL, a local connection (no TLS, no `sslmode`). Do not set it yourself in Coolify; leave it empty. |
@@ -184,7 +184,7 @@ Before anything is opened the process checks, and **refuses to start** (exit 1, 
 
 ### `manyforge runtime prepare`
 
-`docker compose run --rm manyforge runtime prepare` (with the same environment) creates, starts and destroys one box per catalog image (`bun-1.4.5`), so the BoxLite assets are extracted and the image is pulled before the first preview needs it. Run it where no manyforge holds the volume (before the first start, or with the service stopped): it takes the same runtime lock and, if a server holds it, says so and exits non-zero instead of waiting.
+`docker compose run --rm manyforge runtime prepare` (with the same environment) creates, starts and destroys one box per catalog image (`bun-1.4.5`, `linux-x64-v1`), so the BoxLite assets are extracted and the image is pulled before the first preview needs it. Run it where no manyforge holds the volume (before the first start, or with the service stopped): it takes the same runtime lock and, if a server holds it, says so and exits non-zero instead of waiting.
 
 ### What to back up
 
@@ -332,7 +332,7 @@ proxy_request_buffering off;  # stream uploads to ManyForge instead of spooling 
 
 NPM preserves the original `Host` header (it forwards `$host`), which ManyForge needs. Notes on credentials in logs: `access_log off` covers nginx's access log only. nginx's *error* log can still print a request line (the URL, token included) when an upstream error occurs, Cloudflare's own logs and tunnel logs can see URLs, and a preview URL is a credential until `expiresAt`, so keep the logs of every hop private and use short preview TTLs. The preview token is swapped for a host-only cookie on first use and stripped from the URL by a `303` with `Referrer-Policy: no-referrer`.
 
-Cloudflare's free plan limits a request body to 100 MB; a larger artifact fails before it reaches NPM. This recipe was **not** run against a real Cloudflare Tunnel or NPM (see [Verified locally](#verified-locally)); the ManyForge side is covered by tests that call `server.fetch` and a real loopback socket with `Host` headers.
+Cloudflare's free plan limits a request body to 100 MB; a larger request fails before it reaches NPM. For an artifact upload this is the **compressed** size: the SDK, the stdio MCP server and the dashboard gzip bodies above 64 MiB ([compressed uploads](api.md#compressed-uploads); a Bun `--compile` program of 109 MB travels as about 64 MB). An upload that does not compress below 100 MB still fails there. This recipe was **not** run against a real Cloudflare Tunnel or NPM (see [Verified locally](#verified-locally)); the ManyForge side is covered by tests that call `server.fetch` and a real loopback socket with `Host` headers.
 
 ### What the shared base domain costs
 
@@ -512,5 +512,5 @@ Docker 29.9.3, Bun 1.4.5 build image. Build, run (`--read-only --cap-drop=ALL --
 - **Exposure is not approved (ADR 0007).** Passing this verification does not clear the acceptance gates in the ADR (authentication, per-project authorization, quotas, artifact checks, routing and cleanup evidence) for customers. Treat a public deployment as an operator-only environment. The management host carries the admin API on the public Internet if you route it that way; consider restricting it at the edge (for example an access policy or IP allowlist) in addition to the bearer token.
 - No project deletion or token revocation endpoint yet, no domain verification, no audit log, no built-in TLS in this setup, no monitoring beyond the liveness probe.
 - Artifact storage in R2 was verified against an S3 fake and SeaweedFS, not against Cloudflare R2 itself; there is no garbage collection of the bucket and no deletion of artifacts.
-- Quotas and artifact limits are code defaults (5,000 files, 256 MiB total, 64 MiB per file); there are no per-container CPU or memory settings in the image: set them in the platform.
+- Quotas and artifact limits are code defaults (5,000 files, 256 MiB total, 64 MiB per file; 128 MiB per file and in total for a dynamic artifact); there are no per-container CPU or memory settings in the image: set them in the platform.
 - Rebuilds of the image are not reproducible bit-for-bit (the base images are pinned by digest, but package downloads and timestamps are not).

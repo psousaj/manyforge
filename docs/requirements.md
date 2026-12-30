@@ -21,4 +21,4 @@ No tenant code on host; no per-static-site VM; deny cross-tenant data access; pr
 
 ## Scope
 
-Astro SSG/SSR and Elysia; TypeScript control plane. Bun + native BoxLite SDK + compiled executable selected; M0 acceptance tests required. Caddy, SQLite/Drizzle and filesystem (artifact blobs optionally in S3-compatible object storage, [ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md)). Single node. No Next/Nest, Coolify/Dokploy, Kubernetes or general-purpose BaaS in first release.
+Astro SSG/SSR, Elysia and HTTP servers compiled to a Linux x86-64 program (`bun build --compile`, Go, Rust; [ADR 0012 amendment](adr/0012-dynamic-artifact-hosting-mode.md#amendment-2026-12-30-compiled-linux-binaries)), uploaded already built; TypeScript control plane. Bun + native BoxLite SDK + compiled executable selected; M0 acceptance tests required. Caddy, SQLite/Drizzle and filesystem (artifact blobs optionally in S3-compatible object storage, [ADR 0011](adr/0011-artifact-blobs-in-s3-compatible-object-storage.md)). Single node. No Next/Nest, Coolify/Dokploy, Kubernetes or general-purpose BaaS in first release.

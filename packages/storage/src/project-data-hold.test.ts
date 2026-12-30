@@ -124,6 +124,7 @@ describe("migration order", () => {
       "0030_dashboard_sessions",
       "0031_project_site_hosts",
       "0032_env_secret_flag",
+      "0033_binary_artifact_runtimes",
     ]);
   });
 

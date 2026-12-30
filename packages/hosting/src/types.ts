@@ -8,6 +8,8 @@ export type DeliverFile = {
   readonly path: string;
   readonly size: number;
   readonly sha256: string;
+  /** True only for the entry of a `binary` app: the guest runs it directly. */
+  readonly executable?: boolean;
   open(): AsyncIterable<Uint8Array> | ReadableStream<Uint8Array> | Promise<AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>>;
 };
 

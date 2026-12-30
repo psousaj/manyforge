@@ -183,6 +183,19 @@ async function guestShell(sandboxId: string, script: string) {
   return { code: result.exitCode, out: new TextDecoder().decode(result.stdout).trim(), err: new TextDecoder().decode(result.stderr).trim().slice(0, 300) };
 }
 
+/** Runs a test script inside the guest that serves `target`. */
+async function guestExec(a: { target: unknown; script: string }) {
+  const route = supervisor.routeFor(a.target as never);
+  if (!route.ok) throw new Error(`no route: ${route.reason}`);
+  const port = route.endpoint.port;
+  route.release();
+  for (const info of await runtime.list()) {
+    const inspected = await runtime.inspect(info.id);
+    if (inspected.endpoints?.some((endpoint) => endpoint.port === port)) return guestShell(info.id, a.script);
+  }
+  throw new Error("no sandbox owns that endpoint");
+}
+
 /** From inside the guest that serves `target`, try to reach the places a tenant must never reach. */
 async function guestProbe(a: { target: unknown; otherPorts?: number[]; extra?: Array<[string, number]> }) {
   const route = supervisor.routeFor(a.target as never);
@@ -297,6 +310,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<unknow
   mintToken: (a) => mintToken(a as never),
   setEgress: (a) => projectRuntime.setEgress(a.projectId as string, a.egress as never),
   guestProbe: (a) => guestProbe(a as never),
+  guestExec: (a) => guestExec(a as never),
+  retireProject: (a) => supervisor.retireProject(a.projectId as string),
   hello: () => ({ proxyPort: proxy.port, gatewayPort: gatewayServer.port, siteHostSuffix: SITE_BASE, pid: process.pid }),
   project: () => {
     const id = `prj_${crypto.randomUUID()}`;

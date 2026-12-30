@@ -27,6 +27,7 @@ import { createHash } from "node:crypto";
 import {
   ArtifactManifestError,
   parseArtifactManifest,
+  RUNTIME_DESCRIPTOR_PATH,
   type ArtifactEntry,
   type ArtifactLimits,
   type ArtifactManifest,
@@ -118,6 +119,9 @@ async function walk(root: string, rootInfo: PendingDirectory, realRoot: string, 
   const pending: PendingDirectory[] = [rootInfo];
   let visited = 0;
   let totalBytes = 0;
+  // A dynamic artifact may hold one large program; the manifest parser enforces the same rule on the final list.
+  const dynamic = await lstat(join(root, RUNTIME_DESCRIPTOR_PATH)).then((info) => info.isFile(), () => false);
+  const maxFileBytes = dynamic ? Math.max(limits.maxFileBytes, limits.maxDynamicFileBytes ?? 0) : limits.maxFileBytes;
   while (pending.length > 0) {
     const dir = pending.pop() as PendingDirectory;
     checkAborted(options.signal);
@@ -168,7 +172,7 @@ async function walk(root: string, rootInfo: PendingDirectory, realRoot: string, 
           if (found.length >= limits.maxEntries) {
             throw new ManyForgeClientError("too_many_entries", "artifact directory has too many files", "too-many-entries");
           }
-          if (info.size > limits.maxFileBytes) {
+          if (info.size > maxFileBytes) {
             throw new ManyForgeClientError("file_too_large", `file exceeds the per-file limit: ${path}`, "file-too-large");
           }
           totalBytes += info.size;

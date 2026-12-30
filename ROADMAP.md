@@ -8,7 +8,7 @@ Milestone identifiers below are planning groups, not release promises. Native Gi
 | M1 | Core foundation | Typed configuration, SQLite migrations, state machine, runtime boundary |
 | M2 | Static hosting | Artifact ingestion, isolated build, preview, publish, rollback, deletion |
 | M3 | Agent interface | Authenticated REST, MCP, SDK, jobs, logs |
-| M4 | Dynamic hosting | Astro SSR and Elysia in isolated microVMs |
+| M4 | Dynamic hosting | Astro SSR and Elysia in isolated microVMs; compiled Linux x86-64 HTTP servers (#29, post-v1) |
 | M5 | Domains | Ownership verification, routing, TLS, reconciliation |
 | M6 | Distribution | Linux/systemd and OCI, doctor, backup/restore, migration |
 | M7 | Optimization | Quotas, garbage collection, scale-to-zero |

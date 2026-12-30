@@ -43,25 +43,43 @@ export class BoundedBodyReader {
     read(): Promise<{ done: boolean; value?: Uint8Array | undefined }>;
     cancel(): Promise<void>;
   };
-  readonly #deadline: Promise<never>;
+  readonly #signal: AbortSignal;
   #pending: Uint8Array | undefined;
 
   constructor(stream: ReadableStream<Uint8Array>, signal: AbortSignal) {
     this.#reader = stream.getReader();
-    this.#deadline = new Promise<never>((_, reject) => {
+    this.#signal = signal;
+  }
+
+  /**
+   * One read, or the deadline, whichever comes first. The listener is per read and removed after it: racing every read
+   * against one long-lived promise keeps every chunk reachable until the upload ends.
+   */
+  #read(): Promise<{ done: boolean; value?: Uint8Array | undefined }> {
+    const signal = this.#signal;
+    return new Promise((resolve, reject) => {
       const fail = () =>
         reject(signal.reason instanceof Error ? signal.reason : new UploadTimeoutError("upload deadline exceeded"));
-      if (signal.aborted) fail();
-      else signal.addEventListener("abort", fail, { once: true });
+      if (signal.aborted) return fail();
+      signal.addEventListener("abort", fail, { once: true });
+      this.#reader.read().then(
+        (result) => {
+          signal.removeEventListener("abort", fail);
+          resolve(result);
+        },
+        (error) => {
+          signal.removeEventListener("abort", fail);
+          reject(error);
+        },
+      );
     });
-    this.#deadline.catch(() => undefined); // observed per read; avoid an unhandled rejection
   }
 
   /** Up to `max` bytes (at least 1), or `undefined` at end of stream. */
   async next(max: number): Promise<Uint8Array | undefined> {
     if (this.#pending === undefined) {
       for (;;) {
-        const result = await Promise.race([this.#reader.read(), this.#deadline]);
+        const result = await this.#read();
         if (result.done) return undefined;
         if (!(result.value instanceof Uint8Array)) throw new TypeError("request body yielded a non-byte chunk");
         if (result.value.byteLength > 0) {

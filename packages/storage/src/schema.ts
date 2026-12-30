@@ -182,7 +182,7 @@ export const previewSlugReservations = sqliteTable("preview_slug_reservations", 
   ambiguous: integer("ambiguous", { mode: "boolean" }).notNull(),
 });
 
-export const ARTIFACT_RUNTIME_KINDS = ["astro-ssr", "elysia"] as const;
+export const ARTIFACT_RUNTIME_KINDS = ["astro-ssr", "elysia", "binary"] as const;
 
 /**
  * Validated runtime descriptor of a dynamic artifact (ADR 0012; migration 0010). Derived from the artifact's

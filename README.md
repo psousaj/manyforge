@@ -2,7 +2,7 @@
 
 **Build. Isolate. Deploy.**
 
-Agent-first, self-hosted application hosting engine for Astro and Elysia applications, with artifact-first deployments and microVM isolation.
+Agent-first, self-hosted application hosting engine for Astro and Elysia applications and compiled Linux x86-64 HTTP servers, with artifact-first deployments and microVM isolation.
 
 ## Goals
 

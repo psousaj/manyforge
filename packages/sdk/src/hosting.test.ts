@@ -51,6 +51,16 @@ afterEach(async () => {
   await env.cleanup();
 });
 
+test("an upload of a compiled binary reports its kind", async () => {
+  const program = `\x7fELF\x02\x01\x01${"\0".repeat(9)}\x02\0\x3e\0\x01\0\0\0\0\x10\x40\0${"\0".repeat(36)}`;
+  const content = {
+    server: program,
+    ".manyforge/runtime.json": JSON.stringify({ schema: 1, kind: "binary", runtime: "linux-x64-v1", entry: "server", health: { path: "/health" } }),
+  };
+  const uploaded = await agent.uploadArtifact(projectId, await manifestOf(content), content);
+  expect(uploaded.runtime).toEqual({ kind: "binary", runtime: "linux-x64-v1", entry: "server", healthPath: "/health", env: { required: [], optional: [] } });
+});
+
 async function waitFor<T>(read: () => Promise<T | undefined>): Promise<T> {
   for (let i = 0; i < 400; i++) {
     const value = await read();

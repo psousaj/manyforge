@@ -32,7 +32,7 @@ const mem = () => {
 describe("migrations 0028 to 0030", () => {
   const ids = MIGRATIONS.map((m) => m.id);
   test("are appended in order with the expected names", () => {
-    expect(ids.slice(ids.indexOf("0027_project_group"))).toEqual(["0027_project_group", "0028_project_name", "0029_preview_id_listing", "0030_dashboard_sessions", "0031_project_site_hosts", "0032_env_secret_flag"]);
+    expect(ids.slice(ids.indexOf("0027_project_group"))).toEqual(["0027_project_group", "0028_project_name", "0029_preview_id_listing", "0030_dashboard_sessions", "0031_project_site_hosts", "0032_env_secret_flag", "0033_binary_artifact_runtimes"]);
   });
 
   test("a populated 0027 database upgrades keeping every row: names and sealed ids start NULL", () => {

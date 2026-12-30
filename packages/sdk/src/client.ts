@@ -25,6 +25,11 @@ export type ClientOptions = {
   /** Timeout for an artifact upload. Default 330 000 ms (the server's own upload deadline is 300 s). */
   readonly uploadTimeoutMs?: number;
   /**
+   * Uploads framed above 64 MiB are sent with `Content-Encoding: gzip` unless this is `false` (a server that does not
+   * accept it answers `411 length_required`). Smaller uploads are never compressed.
+   */
+  readonly compressUploads?: boolean;
+  /**
    * Timeout for `setAuthEnabled`, which waits for provisioning (or for a first enable to finish
    * before disabling). Default {@link DEFAULT_AUTH_ENABLE_TIMEOUT_MS}: the server's 30 s deadline
    * plus 15 s, so the caller sees the server's typed `auth_provisioning_timeout` rather than a
@@ -119,7 +124,7 @@ export type PreviewSummary = {
 };
 /** What the server understood of a dynamic artifact's `.manyforge/runtime.json` (ADR 0012). */
 export type ArtifactRuntimeSummary = {
-  kind: "astro-ssr" | "elysia";
+  kind: "astro-ssr" | "elysia" | "binary";
   runtime: string;
   entry: string;
   healthPath: string;
@@ -773,7 +778,7 @@ function runtimeSummary(value: unknown): ArtifactRuntimeSummary | null {
   if (value === undefined || value === null) return null;
   const o = rec(value, "runtime");
   const kind = str(o, "kind");
-  if (kind !== "astro-ssr" && kind !== "elysia") return invalidResponse("runtime.kind");
+  if (kind !== "astro-ssr" && kind !== "elysia" && kind !== "binary") return invalidResponse("runtime.kind");
   const env = rec(o.env, "runtime.env");
   return {
     kind,
@@ -899,13 +904,17 @@ export function createClient(options: ClientOptions) {
   ): Promise<UploadedArtifact> {
     const segment = projectSegment(projectId);
     let bodyError: unknown;
-    const { body, contentLength, dispose } = artifactUploadBody(manifest, source, (error) => {
+    const onBodyError = (error: unknown) => {
       bodyError = error;
-    });
+    };
+    const { body, contentLength, dispose } = artifactUploadBody(manifest, source, onBodyError, options.compressUploads !== false);
     let reply: { status: number; json: unknown };
     try {
       reply = await send("POST", `/v1/projects/${segment}/artifacts`, {
-        headers: { "content-type": ARTIFACT_UPLOAD_CONTENT_TYPE, "content-length": String(contentLength) },
+        headers: {
+          "content-type": ARTIFACT_UPLOAD_CONTENT_TYPE,
+          ...(contentLength === undefined ? { "content-encoding": "gzip" } : { "content-length": String(contentLength) }),
+        },
         body,
         timeoutMs: uploadTimeoutMs,
         signal: opts?.signal,

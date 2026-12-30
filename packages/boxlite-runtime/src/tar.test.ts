@@ -145,6 +145,29 @@ describe("deterministic tar", () => {
     expect(entries.filter((entry) => entry.type === "5")).toHaveLength(4);
   });
 
+  test("gives only a file marked executable mode 0755, also behind a PAX header; the host staging stays 0600", async () => {
+    const long = `${"d".repeat(60)}/${"e".repeat(60)}/server`;
+    const root = stagingRoot();
+    const marked = await writeDeterministicTar({
+      stagingRoot: root,
+      files: [{ ...file("server", "elf"), executable: true }, { ...file(long, "elf too"), executable: true }, file("server.txt", "x"), { ...file("z", "z"), executable: false }],
+      limits: LIMITS,
+    });
+    const modes = Object.fromEntries(entriesOf(readFileSync(marked.path)).map((entry) => [entry.name, Number.parseInt(entry.mode, 8)]));
+    expect(modes.server).toBe(0o755);
+    expect(modes[long.slice(0, 100)]).toBe(0o755);
+    expect(modes["server.txt"]).toBe(0o644);
+    expect(modes.z).toBe(0o644);
+    expect(statSync(marked.path).mode & 0o777).toBe(0o600);
+
+    const out = join(root, "..", "unpacked");
+    expect(Bun.spawnSync(["mkdir", "-p", out]).exitCode).toBe(0);
+    expect(Bun.spawnSync(["sh", "-c", 'umask 022; exec tar -xf "$1" -C "$2" --no-same-owner --no-same-permissions', "sh", marked.path, out]).exitCode).toBe(0);
+    expect(statSync(join(out, "server")).mode & 0o777).toBe(0o755);
+    expect(statSync(join(out, long)).mode & 0o777).toBe(0o755);
+    expect(statSync(join(out, "server.txt")).mode & 0o777).toBe(0o644);
+  });
+
   test("uses PAX extended headers for paths over 100 bytes, and real tar reads them back", async () => {
     const long = `${"d".repeat(60)}/${"e".repeat(60)}/ünï.txt`;
     const staged = await writeDeterministicTar({

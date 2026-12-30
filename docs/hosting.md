@@ -52,6 +52,10 @@ When the process exits (exit hook) or a restart attempt fails, it is re-served *
 
 A dynamic preview creates an instance with the **preview** env scope. When its lifetime ends, or the instance is evicted, the preview is **paused**: routing answers 503 `paused` until `restartPreview`. `previewDeleted` destroys the instance. A paused preview needs no row: it is a preview with no live instance.
 
+## Compiled binaries (kind `binary`)
+
+Alias `linux-x64-v1` ([ADR 0012 amendment](adr/0012-dynamic-artifact-hosting-mode.md#amendment-2026-12-30-compiled-linux-binaries); **not yet validated on KVM**). The process is `/app/<entry>` with no arguments, in `/app`, and only that file is executable. Everything else (environment, health gate, restarts, rollouts, egress, limits) is as for a Bun app. When it cannot start, read the instance logs: a missing shared library or a too-new glibc is reported there by the loader; a program built against musl has no loader in the guest and cannot run. It is expected to exit 127, possibly with the guest's line `executable '/app/<entry>' not found in $PATH` (from BoxLite 0.16.4's source; not yet observed on KVM). On a 126 or 127 exit with no output from the program, the log gets the platform's line suggesting a static or glibc build. A runtime failure (not an exit) adds no such line.
+
 ## Production rollouts
 
 Kinds: `publish`, `rollback`, `env_change`, `recycle` (`egress_change` is not implemented). Steps:
@@ -137,4 +141,4 @@ The adapter halts every VM at its lifetime (7 days for production) and refuses `
 - The supervisor drives the adapter's `serve` one process per instance; a hung process is restarted by stopping and starting the VM because the adapter has no kill-by-process call.
 - The health `Host` header is the public host when the supervisor knows the preview id (not after a restart, when only the hash is stored): the fallback is `localhost`.
 - Environment values are held in plaintext in the controller's memory for the life of an instance (to restart it and to redact its output) and are passed to the adapter in `serve`'s `env`; the adapter's KVM suite shows they reach no file of the BoxLite home.
-- Not covered: websockets, per-instance egress controls beyond `none`/`public_internet`, an API to read or set the egress policy, more than two VMs, soak.
+- Not covered: workers without an HTTP port, persistent guest disk, ARM64, websockets, per-instance egress controls beyond `none`/`public_internet`, an API to read or set the egress policy, more than two VMs, soak.

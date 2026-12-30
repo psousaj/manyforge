@@ -179,7 +179,7 @@ Enviar arquivos idênticos de novo gera o mesmo `digest` (`created: false`). Um 
 | O quê | Limite |
 | --- | --- |
 | Arquivos por envio | 5.000 |
-| Tamanho de um arquivo | 64 MiB |
+| Tamanho de um arquivo | 64 MiB (128 MiB num artefato com `.manyforge/runtime.json`) |
 | Tamanho total do artefato | 256 MiB |
 | Tamanho de um caminho | 512 bytes (segmento: 255) |
 | Bytes por chamada de `put_files` | 2 MiB decodificados |

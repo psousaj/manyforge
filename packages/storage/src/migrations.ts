@@ -2161,6 +2161,62 @@ END;
 ALTER TABLE project_env_values ADD COLUMN secret INTEGER NOT NULL DEFAULT 1 CHECK (secret IN (0, 1));
 `,
   },
+  {
+    id: "0033_binary_artifact_runtimes",
+    // Appended (0000-0032 are untouched). The runtime kind `binary` (ADR 0012 amendment: a compiled Linux x86-64 server).
+    // SQLite cannot alter a CHECK constraint, so artifact_runtimes is rebuilt with the wider one: the same columns in the same
+    // order, the same other constraints, every row copied, and the three immutability triggers recreated. No table references
+    // artifact_runtimes; its own reference to projects is checked as the rows are copied. DROP TABLE fires no triggers.
+    sql: `
+CREATE TABLE artifact_runtimes_v2 (
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  kind TEXT NOT NULL CHECK (kind IN ('astro-ssr', 'elysia', 'binary')),
+  runtime_alias TEXT NOT NULL CHECK (length(runtime_alias) BETWEEN 1 AND 64),
+  image_ref TEXT NOT NULL CHECK (length(image_ref) BETWEEN 1 AND 512),
+  entry TEXT NOT NULL CHECK (length(entry) BETWEEN 1 AND 512),
+  port INTEGER NOT NULL CHECK (port BETWEEN 1024 AND 65535),
+  health_path TEXT NOT NULL CHECK (length(health_path) BETWEEN 1 AND 256 AND substr(health_path, 1, 1) = '/'),
+  health_timeout_s INTEGER NOT NULL CHECK (health_timeout_s BETWEEN 5 AND 120),
+  env_required TEXT NOT NULL CHECK (
+    json_valid(env_required) AND json_type(env_required) = 'array' AND json_array_length(env_required) <= 64
+  ),
+  env_optional TEXT NOT NULL CHECK (
+    json_valid(env_optional) AND json_type(env_optional) = 'array' AND json_array_length(env_optional) <= 64
+  ),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  memory_mib INTEGER CHECK (memory_mib IS NULL OR memory_mib BETWEEN 96 AND 4096),
+  PRIMARY KEY (project_id, digest)
+) STRICT;
+
+INSERT INTO artifact_runtimes_v2
+  (project_id, digest, kind, runtime_alias, image_ref, entry, port, health_path, health_timeout_s, env_required, env_optional, created_at, memory_mib)
+  SELECT project_id, digest, kind, runtime_alias, image_ref, entry, port, health_path, health_timeout_s, env_required, env_optional, created_at, memory_mib
+  FROM artifact_runtimes ORDER BY rowid;
+
+DROP TABLE artifact_runtimes;
+ALTER TABLE artifact_runtimes_v2 RENAME TO artifact_runtimes;
+
+CREATE TRIGGER artifact_runtimes_no_replace
+BEFORE INSERT ON artifact_runtimes
+WHEN EXISTS (SELECT 1 FROM artifact_runtimes WHERE project_id = NEW.project_id AND digest = NEW.digest)
+BEGIN
+  SELECT RAISE(ABORT, 'artifact_runtimes rows are immutable and never replaced');
+END;
+
+CREATE TRIGGER artifact_runtimes_no_update
+BEFORE UPDATE ON artifact_runtimes
+BEGIN
+  SELECT RAISE(ABORT, 'artifact_runtimes rows are immutable');
+END;
+
+CREATE TRIGGER artifact_runtimes_no_delete
+BEFORE DELETE ON artifact_runtimes
+BEGIN
+  SELECT RAISE(ABORT, 'artifact_runtimes rows are immutable and never deleted');
+END;
+`,
+  },
 ];
 
 export class MigrationError extends Error {

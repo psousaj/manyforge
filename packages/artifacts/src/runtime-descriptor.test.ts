@@ -93,8 +93,14 @@ function parse(descriptor: unknown, extraFiles: Record<string, string> = {}) {
 }
 
 describe("the runtime catalog", () => {
-  test("has exactly bun-1.4.5, pinned to an immutable oven/bun digest", () => {
-    expect(Object.keys(RUNTIME_CATALOG)).toEqual(["bun-1.4.5"]);
+  test("has exactly bun-1.4.5 and linux-x64-v1, each pinned to an immutable digest and serving its own kinds", () => {
+    expect(Object.keys(RUNTIME_CATALOG)).toEqual(["bun-1.4.5", "linux-x64-v1"]);
+    expect(RUNTIME_CATALOG["linux-x64-v1"]?.image).toBe(
+      "gcr.io/distroless/cc-debian13@sha256:83d77aa79d94f59196cd465202a399b02b8ddd3b8353153b11c07915accac78e",
+    );
+    expect(RUNTIME_CATALOG["bun-1.4.5"]?.kinds).toEqual(["astro-ssr", "elysia"]);
+    expect(RUNTIME_CATALOG["linux-x64-v1"]?.kinds).toEqual(["binary"]);
+    expect(Object.isFrozen(RUNTIME_CATALOG["linux-x64-v1"])).toBe(true);
     expect(RUNTIME_CATALOG["bun-1.4.5"]?.image).toBe(
       "oven/bun@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b",
     );
@@ -471,6 +477,142 @@ describe("reserved environment names (audit info)", () => {
     }
     for (const name of ["PATHS", "MY_PATH", "NODE_OPTION", "BUNDLE", "DATABASE_URL", "LD_PRELOADED", "API_KEY"]) {
       expect([name, envNameProblem(name)]).toEqual([name, undefined]);
+    }
+  });
+});
+
+/** A 64-byte ELF64 header (little-endian x86-64 executable unless told otherwise) followed by a little payload. */
+function elf(over: { magic?: number[]; cls?: number; data?: number; type?: number; machine?: number; entry?: bigint } = {}, extra = 200): Uint8Array {
+  const bytes = new Uint8Array(64 + extra);
+  bytes.set(over.magic ?? [0x7f, 0x45, 0x4c, 0x46]);
+  bytes[4] = over.cls ?? 2;
+  bytes[5] = over.data ?? 1;
+  bytes[6] = 1;
+  const view = new DataView(bytes.buffer);
+  const little = (over.data ?? 1) === 1;
+  view.setUint16(16, over.type ?? 2, little);
+  view.setUint16(18, over.machine ?? 62, little);
+  view.setBigUint64(24, over.entry ?? 0x401000n, little);
+  return bytes;
+}
+
+const BINARY = { schema: 1, kind: "binary", runtime: "linux-x64-v1", entry: "server", health: { path: "/health" } };
+
+describe("kind binary", () => {
+  const parseBinary = (descriptor: unknown, files: Record<string, Uint8Array | string> = { server: elf() }) =>
+    parseRuntimeDescriptor(bytesOf(descriptor), manifestOf({ ...files, [RUNTIME_DESCRIPTOR_PATH]: bytesOf(descriptor) }));
+
+  test("takes any manifest path as entry, with the linux-x64-v1 image", () => {
+    for (const entry of ["server", "bin/app", "app.exe", "x.js", ".manyforge-server"]) {
+      expect(parseBinary({ ...BINARY, entry }, { [entry]: elf() })).toMatchObject({ kind: "binary", runtime: "linux-x64-v1", entry, imageRef: RUNTIME_CATALOG["linux-x64-v1"]?.image });
+    }
+  });
+
+  test.each([
+    ["binary on the Bun runtime", { ...BINARY, runtime: "bun-1.4.5" }, "runtime", "kind-mismatch"],
+    ["elysia on the Linux runtime", { ...BINARY, kind: "elysia" }, "runtime", "kind-mismatch"],
+    ["astro-ssr on the Linux runtime", { ...BINARY, kind: "astro-ssr" }, "runtime", "kind-mismatch"],
+    ["an entry that is not in the manifest", { ...BINARY, entry: "other" }, "entry", "not-in-manifest"],
+    ["an entry in the platform directory", { ...BINARY, entry: ".manyforge/server" }, "entry", "reserved-path"],
+    ["arguments", { ...BINARY, args: ["--x"] }, "$", "unknown-key"],
+    ["an image", { ...BINARY, image: "alpine" }, "$", "unknown-key"],
+  ])("rejects %s", (_name, descriptor, field, reason) => {
+    expect(reasonOf(() => parseBinary(descriptor))).toEqual({ field, reason });
+  });
+
+  test("the existing kinds still require a JavaScript entry", () => {
+    expect(reasonOf(() => parse({ ...VALID, entry: "app" }, { app: "x" }))).toEqual({ field: "entry", reason: "invalid" });
+  });
+
+  /** Drains the guard as a store would; `order` is the order in which the files arrive. */
+  async function upload(entryBytes: Uint8Array, order: "descriptor-first" | "entry-first", chunkSize = 7, descriptor: unknown = BINARY) {
+    const files = { server: entryBytes, "z.txt": "z", [RUNTIME_DESCRIPTOR_PATH]: bytesOf(descriptor) };
+    const manifest = manifestOf(files);
+    const byPath = new Map(inputs(files, chunkSize).map((file) => [file.path, file]));
+    const paths = order === "descriptor-first" ? [RUNTIME_DESCRIPTOR_PATH, "server", "z.txt"] : ["server", RUNTIME_DESCRIPTOR_PATH, "z.txt"];
+    const guard = guardRuntimeDescriptor(manifest, paths.map((path) => byPath.get(path) as ArtifactFileInput));
+    const delivered: string[] = [];
+    try {
+      for await (const file of guard.files) {
+        for await (const _ of file.chunks) void _;
+        delivered.push(file.path);
+      }
+    } catch (error) {
+      expect(delivered).not.toContain("z.txt"); // refused before the input ends, so nothing is committed
+      throw error;
+    }
+    return guard.descriptor();
+  }
+
+  const script = new TextEncoder().encode("#!/bin/sh\nexec true\n".padEnd(100, " "));
+  const bad: Array<[string, Uint8Array, string]> = [
+    ["an empty file", new Uint8Array(0), "not-elf"],
+    ["a script", script, "not-elf"],
+    ["a wrong magic", elf({ magic: [0x7f, 0x45, 0x4c, 0x00] }), "not-elf"],
+    ["a Mach-O executable", elf({ magic: [0xcf, 0xfa, 0xed, 0xfe] }), "not-elf"],
+    ["a truncated header", elf().subarray(0, 40), "not-elf"],
+    ["a 32-bit executable", elf({ cls: 1, machine: 3 }), "wrong-architecture"],
+    ["a big-endian executable", elf({ data: 2 }), "wrong-architecture"],
+    ["an arm64 executable", elf({ machine: 183 }), "wrong-architecture"],
+    ["a relocatable object", elf({ type: 1, entry: 0n }), "not-executable"],
+    ["a core dump", elf({ type: 4 }), "not-executable"],
+    ["a shared library without an entry point", elf({ type: 3, entry: 0n }), "not-executable"],
+    ["an executable without an entry point", elf({ type: 2, entry: 0n }), "not-executable"],
+  ];
+
+  for (const order of ["descriptor-first", "entry-first"] as const) {
+    test.each(bad)(`refuses %s (${order}) with field entry and a fixed reason`, async (_name, bytes, reason) => {
+      await expect(upload(bytes, order)).rejects.toMatchObject({ name: "RuntimeDescriptorError", field: "entry", reason });
+    });
+
+    test(`accepts an ET_EXEC, a position-independent ET_DYN and one-byte chunks (${order})`, async () => {
+      expect(await upload(elf(), order)).toMatchObject({ kind: "binary" });
+      expect(await upload(elf({ type: 3, entry: 0x1040n }), order)).toMatchObject({ kind: "binary" });
+      expect(await upload(elf(), order, 1)).toMatchObject({ kind: "binary" });
+      expect(await upload(elf({ entry: 1n << 40n }, 0), order, 64)).toMatchObject({ kind: "binary" });
+    });
+
+    test(`does not look at the entry of a Bun app (${order})`, async () => {
+      const files = { server: script, "z.txt": "z", [RUNTIME_DESCRIPTOR_PATH]: bytesOf({ ...BINARY, kind: "elysia", runtime: "bun-1.4.5", entry: "server.js" }), "server.js": "x" };
+      const guard = guardRuntimeDescriptor(manifestOf(files), inputs(files));
+      for await (const file of guard.files) for await (const _ of file.chunks) void _;
+      expect(guard.descriptor()?.kind).toBe("elysia");
+    });
+  }
+
+  test("the header is copied as it streams, so a source that reuses its buffer cannot change what was checked", async () => {
+    const files = { server: elf(), [RUNTIME_DESCRIPTOR_PATH]: bytesOf(BINARY) };
+    const buffer = new Uint8Array(64);
+    async function* reusing() {
+      const bytes = elf();
+      for (let at = 0; at < bytes.length; at += 64) {
+        buffer.fill(0);
+        buffer.set(bytes.subarray(at, at + 64));
+        yield buffer.subarray(0, Math.min(64, bytes.length - at));
+      }
+    }
+    const guard = guardRuntimeDescriptor(manifestOf(files), [{ path: "server", chunks: reusing() }, ...inputs(files).filter((file) => file.path !== "server")]);
+    for await (const file of guard.files) for await (const _ of file.chunks) void _;
+    expect(guard.descriptor()?.kind).toBe("binary");
+  });
+
+  test("with a real store: a refused binary commits nothing, the same files with an executable commit", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mf-runtime-elf-"));
+    try {
+      const store = await openArtifactStore({ root: dir, limits: DEFAULT_ARTIFACT_LIMITS });
+      const commit = async (bytes: Uint8Array) => {
+        const files = { server: bytes, [RUNTIME_DESCRIPTOR_PATH]: bytesOf(BINARY) };
+        const manifest = manifestOf(files);
+        const guard = guardRuntimeDescriptor(manifest, inputs(files, 1024));
+        return { manifest, result: store.commit({ projectId: "p", manifest: wire(manifest), files: guard.files }) };
+      };
+      const refused = await commit(script);
+      await expect(refused.result).rejects.toMatchObject({ field: "entry", reason: "not-elf" });
+      expect(await store.lookup("p", refused.manifest.digest)).toBeUndefined();
+      const accepted = await commit(elf());
+      expect((await accepted.result).created).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

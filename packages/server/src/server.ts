@@ -241,7 +241,12 @@ function redirectToPrimary(request: Request, primary: string): Response {
 export function createServer(options: CreateServerOptions): Server {
   const { config, storage, artifacts } = options;
   const clock = options.clock ?? Date.now;
-  const limits = options.limits ?? DEFAULT_ARTIFACT_LIMITS;
+  const configured = options.limits ?? DEFAULT_ARTIFACT_LIMITS;
+  // A store may take less than configured (an S3 cache smaller than a compiled program): announce and enforce that.
+  const limits =
+    artifacts.maxDynamicFileBytes === undefined || configured.maxDynamicFileBytes === undefined
+      ? configured
+      : { ...configured, maxDynamicFileBytes: Math.min(configured.maxDynamicFileBytes, artifacts.maxDynamicFileBytes) };
   const authCapacityReady = (projectId: string): boolean => {
     if (options.authCapacityState === undefined || options.authCapacityState() === "ok") return true;
     const row = options.authAdmin?.store.get(projectId);

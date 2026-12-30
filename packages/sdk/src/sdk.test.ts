@@ -231,6 +231,14 @@ describe("local refusal happens before anything is sent", () => {
     expect(sent()).toEqual([]);
   });
 
+  test("only a directory with a runtime descriptor may hold a file over the static per-file limit", async () => {
+    const limits = { maxEntries: 10, maxTotalBytes: 1000, maxFileBytes: 3, maxPathBytes: 100, maxDynamicFileBytes: 100 };
+    const fixed = await tree({ server: "x".repeat(100) });
+    expect((await expectRejects(scanArtifactDirectory(fixed.dist, limits), ManyForgeClientError)).code).toBe("file_too_large");
+    const dynamic = await tree({ server: "x".repeat(100), ".manyforge/runtime.json": "{}" });
+    expect((await scanArtifactDirectory(dynamic.dist, limits)).manifest.entries).toHaveLength(2);
+  });
+
   test("a non-canonical file name is refused with the manifest validator's reason", async () => {
     const t = await tree({ "index.html": "ok", "100%25.txt": "x" });
     const error = await expectRejects(admin.uploadArtifactFromDirectory(id, t.dist), ManyForgeClientError);

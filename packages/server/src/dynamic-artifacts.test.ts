@@ -29,6 +29,14 @@ const dynamicSite = (descriptor: unknown = DESCRIPTOR, extra: Record<string, str
   ...extra,
   ".manyforge/runtime.json": typeof descriptor === "string" ? descriptor : JSON.stringify(descriptor),
 });
+/** Enough of an ELF64 x86-64 executable for the upload check; all ASCII, so it survives the text encoding. */
+const ELF = `\x7fELF\x02\x01\x01${"\0".repeat(9)}\x02\0\x3e\0\x01\0\0\0\0\x10\x40\0${"\0".repeat(36)}code`;
+const BINARY = { schema: 1, kind: "binary", runtime: "linux-x64-v1", entry: "server", health: { path: "/health" } };
+const binarySite = (program: string, descriptor: unknown = BINARY): Record<string, string> => ({
+  server: program,
+  ".manyforge/runtime.json": JSON.stringify(descriptor),
+});
+
 const STATIC_SITE = { "index.html": "<h1>static</h1>", "about/index.html": "<h1>about</h1>" };
 
 let env: Env | undefined;
@@ -85,6 +93,33 @@ describe("artifact-hosting mode: a valid dynamic artifact", () => {
     expect(stat.reply.json.runtime).toBeNull();
     expect(stat.digest).toBe(encodeArtifactUpload(STATIC_SITE).digest);
     expect(rows(env)).toBe(1);
+  });
+
+  test("a binary app is stored with its kind and image; a file that cannot be run is refused on `entry` and nothing is committed", async () => {
+    env = await setup({ mode: "artifact-hosting" });
+    const { id, token } = await createProject(env);
+
+    const ok = await upload(env, id, token, binarySite(ELF));
+    expect(ok.reply.status).toBe(201);
+    expect(ok.reply.json.runtime).toEqual({ kind: "binary", runtime: "linux-x64-v1", entry: "server", healthPath: "/health", env: { required: [], optional: [] } });
+    expect(new ArtifactRuntimeStore(env.storage.db).get(id, ok.digest)).toMatchObject({ kind: "binary", imageRef: RUNTIME_CATALOG["linux-x64-v1"]?.image as string });
+
+    const cases: Array<[Record<string, string>, { field: string; reason: string }]> = [
+      [binarySite("#!/bin/sh\nSECRET-SCRIPT\n"), { field: "entry", reason: "not-elf" }],
+      [binarySite(ELF.replace("\x3e", "\x28")), { field: "entry", reason: "wrong-architecture" }],
+      [binarySite(ELF.replace("\x02\0\x3e", "\x01\0\x3e")), { field: "entry", reason: "not-executable" }],
+      [binarySite(ELF, { ...BINARY, entry: "missing" }), { field: "entry", reason: "not-in-manifest" }],
+      [binarySite(ELF, { ...BINARY, runtime: "bun-1.4.5" }), { field: "runtime", reason: "kind-mismatch" }],
+    ];
+    for (const [files, details] of cases) {
+      const refused = await upload(env, id, token, files);
+      expect(refused.reply.status).toBe(422);
+      expect(refused.reply.json.error).toMatchObject({ code: "runtime_descriptor_invalid", details });
+      expect(JSON.stringify(refused.reply.json)).not.toContain("SECRET-SCRIPT");
+      expect(await env.artifacts.lookup(id, refused.digest)).toBeUndefined();
+    }
+    expect(rows(env)).toBe(1);
+    expect(await stagingEntries(env)).toEqual([]);
   });
 
   test("the same artifact again is 200 created:false with the same summary and no second row", async () => {
@@ -383,6 +418,20 @@ describe("the MCP upload path", () => {
 
     const staticOne = await stage(STATIC_SITE);
     expect(ok(await tool(staticOne.client, "finish_upload", { upload_id: staticOne.uploadId })).runtime).toBeNull();
+  });
+
+  test("finish_upload reports a binary app, and names why a binary entry is refused", async () => {
+    env = await setup({ mode: "artifact-hosting", mcp: await testMcpConfig() });
+    const good = await stage(binarySite(ELF));
+    expect(ok(await tool(good.client, "finish_upload", { upload_id: good.uploadId })).runtime).toMatchObject({ kind: "binary", runtime: "linux-x64-v1", entry: "server" });
+
+    const script = await stage(binarySite("#!/bin/sh\n"));
+    const reply = await tool(script.client, "finish_upload", { upload_id: script.uploadId });
+    expect(reply.isError).toBe(true);
+    const error = JSON.parse(reply.content[0]?.text as string).error;
+    expect(error).toMatchObject({ status: 422, code: "runtime_descriptor_invalid" });
+    expect(JSON.stringify(error)).toContain("not-elf");
+    ok(await tool(script.client, "abort_upload", { upload_id: script.uploadId }));
   });
 
   test("an invalid descriptor is reported with its code and field, the staged files are kept, and nothing is committed", async () => {

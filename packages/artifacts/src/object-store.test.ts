@@ -505,6 +505,14 @@ describe("cache bounds", () => {
     expect(await listCachedBlobs(join(root, "blob-cache"))).not.toContain(sha(A));
   });
 
+  test("a cache under the dynamic per-file limit lowers that limit to what it can serve", async () => {
+    const tight = await open({ cacheBytes: 400, limits: { ...limits, maxFileBytes: 100, maxDynamicFileBytes: 1_000 } });
+    const dynamic = (size: number) => ({ ".manyforge/runtime.json": "{}", server: big("x", size) });
+    await expect(commit(dynamic(401), {}, tight)).rejects.toMatchObject({ code: "file-too-large" });
+    expect((await commit(dynamic(400), {}, tight)).created).toBe(true);
+    expect(await bodyOf(dynamic(400), "server", tight)).toHaveLength(400);
+  });
+
   test("a budget smaller than the largest admissible file is refused", async () => {
     await expect(open({ cacheBytes: limits.maxFileBytes - 1 })).rejects.toThrow(TypeError);
   });

@@ -131,7 +131,8 @@ export function createMcpEndpoint(deps: McpEndpointDeps): McpEndpoint {
     }
 
     const credential = deps.internal.mint(who.scope);
-    const client = createClient({ baseUrl: deps.issuer, token: credential.secret, fetch: bridge });
+    // In-process: there is no network to save, so compressing would only cost this server CPU and memory.
+    const client = createClient({ baseUrl: deps.issuer, token: credential.secret, fetch: bridge, compressUploads: false });
     const context: McpRequestContext = { grantId: who.grantId, scope: who.scope, client };
     const remoteAdmin =
       who.scope.kind === "admin"

@@ -30,10 +30,14 @@ import { createSupervisor, type Supervisor } from "../supervisor";
 import type { ManagedEnvSource } from "../managed-env";
 
 const enc = new TextEncoder();
+
+/** Enough of an ELF64 x86-64 executable for the upload check (all ASCII, so it survives the text encoding). */
+export const elfStub = (marker: string): string => `\x7fELF\x02\x01\x01${"\0".repeat(9)}\x02\0\x3e\0\x01\0\0\0\0\x10\x40\0${"\0".repeat(36)}${marker}`;
 const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
 
 export type TestDescriptor = {
-  readonly kind?: "astro-ssr" | "elysia";
+  /** `binary` makes a `linux-x64-v1` app whose entry (default `server`) is an ELF stub. */
+  readonly kind?: "astro-ssr" | "elysia" | "binary";
   readonly entry?: string;
   readonly health?: { readonly path: string; readonly timeoutSeconds?: number };
   readonly env?: { readonly required?: readonly string[]; readonly optional?: readonly string[] };
@@ -162,18 +166,20 @@ export async function harness(
       return id;
     },
     async dynamicArtifact(projectId, marker, descriptor = {}) {
+      const binary = descriptor.kind === "binary";
+      const entry = descriptor.entry ?? (binary ? "server" : "server/entry.mjs");
       const body = {
         schema: 1,
         kind: descriptor.kind ?? "elysia",
-        runtime: "bun-1.4.5",
-        entry: descriptor.entry ?? "server/entry.mjs",
+        runtime: binary ? "linux-x64-v1" : "bun-1.4.5",
+        entry,
         ...(descriptor.port !== undefined ? { port: descriptor.port } : {}),
         health: { path: descriptor.health?.path ?? "/healthz", ...(descriptor.health?.timeoutSeconds !== undefined ? { timeoutSeconds: descriptor.health.timeoutSeconds } : {}) },
         env: { required: descriptor.env?.required ?? [], optional: descriptor.env?.optional ?? [] },
         ...(descriptor.memoryMiB !== undefined ? { memoryMiB: descriptor.memoryMiB } : {}),
       };
       return commit(projectId, {
-        [descriptor.entry ?? "server/entry.mjs"]: `export default "${marker}";`,
+        [entry]: binary ? elfStub(marker) : `export default "${marker}";`,
         "client/index.html": `<h1>${marker}</h1>`,
         ".manyforge/runtime.json": JSON.stringify(body),
       });

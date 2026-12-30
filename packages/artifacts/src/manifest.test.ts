@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   ArtifactManifestError,
+  DEFAULT_ARTIFACT_LIMITS,
+  DYNAMIC_ARTIFACT_MAX_BYTES,
   parseArtifactManifest,
   validateArtifactPath,
   verifyArtifactContent,
@@ -438,5 +440,30 @@ describe("validateArtifactPath", () => {
 
   test("rejects invalid limits like the manifest parser", () => {
     expect(codeOf(() => validateArtifactPath("a", { ...limits, maxPathBytes: 0 }))).toBe("invalid-limits");
+  });
+});
+
+describe("per-file limit of a dynamic artifact", () => {
+  const split: ArtifactLimits = { ...limits, maxFileBytes: 100, maxDynamicFileBytes: 1_000 };
+  const descriptor = entry(".manyforge/runtime.json", 50);
+
+  test("only an artifact with a runtime descriptor may hold a file over maxFileBytes, wherever it is listed", () => {
+    expect(parse(manifest(entry("server", 1_000), descriptor), split).entries).toHaveLength(2);
+    expect(parse(manifest(descriptor, entry("server", 1_000)), split).entries).toHaveLength(2);
+    for (const files of [[entry("server", 101)], [entry("server", 101), entry("runtime.json")], [entry("server", 101), entry("x/.manyforge/runtime.json")]]) {
+      expect(codeOf(() => parse(manifest(...files), split))).toBe("file-too-large");
+    }
+    expect(codeOf(() => parse(manifest(entry("server", 1_001), descriptor), split))).toBe("file-too-large");
+  });
+
+  test("without the higher limit nothing changes, and a lower one never tightens maxFileBytes", () => {
+    const { maxDynamicFileBytes: _unused, ...plain } = split;
+    expect(codeOf(() => parse(manifest(entry("server", 101), descriptor), plain))).toBe("file-too-large");
+    expect(parse(manifest(entry("server", 100), descriptor), { ...split, maxDynamicFileBytes: 1 }).entries).toHaveLength(2);
+    expect(codeOf(() => parse(manifest(entry("a")), { ...split, maxDynamicFileBytes: 0 }))).toBe("invalid-limits");
+  });
+
+  test("the admission defaults: 64 MiB per static file, the whole dynamic cap for a compiled program", () => {
+    expect(DEFAULT_ARTIFACT_LIMITS).toMatchObject({ maxFileBytes: 64 * 1024 * 1024, maxDynamicFileBytes: DYNAMIC_ARTIFACT_MAX_BYTES });
   });
 });

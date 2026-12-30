@@ -115,6 +115,8 @@ export function decodeStrictBase64(text: string): Buffer | undefined {
   return bytes.toString("base64") === text ? bytes : undefined;
 }
 
+const perFileCeiling = (limits: ArtifactLimits) => Math.max(limits.maxFileBytes, limits.maxDynamicFileBytes ?? 0);
+
 export class UploadStaging {
   readonly #options: Required<Omit<UploadStagingOptions, "root" | "limits" | "now">> & Pick<UploadStagingOptions, "root" | "limits" | "now">;
   readonly #sessions = new Map<string, Session>();
@@ -141,6 +143,7 @@ export class UploadStaging {
       maxFiles: limits.maxEntries,
       maxTotalBytes: limits.maxTotalBytes,
       maxFileBytes: limits.maxFileBytes,
+      maxDynamicFileBytes: perFileCeiling(limits),
       maxPathBytes: limits.maxPathBytes,
       maxBytesPerCall,
       maxFilesPerCall,
@@ -329,7 +332,10 @@ export class UploadStaging {
       throw error;
     }
     if (chunk.size !== undefined && (!Number.isSafeInteger(chunk.size) || chunk.size < 0)) throw new ToolInputError("invalid_size", "size must be a non-negative integer", { path });
-    if (chunk.size !== undefined && chunk.size > limits.maxFileBytes) throw new ToolInputError("file_too_large", "the file exceeds the per-file limit", { path, limit: limits.maxFileBytes });
+    // Files arrive in any order, so whether this is a dynamic artifact is not known yet: a chunk is held to the higher
+    // limit and finish_upload's manifest check refuses a static artifact with a file over `maxFileBytes`.
+    const maxFile = perFileCeiling(limits);
+    if (chunk.size !== undefined && chunk.size > maxFile) throw new ToolInputError("file_too_large", "the file exceeds the per-file limit", { path, limit: maxFile });
     if (chunk.sha256 !== undefined && !SHA256_HEX.test(chunk.sha256)) throw new ToolInputError("invalid_digest", "sha256 must be 64 lowercase hex characters", { path });
 
     let file = session.files.get(path);
@@ -353,7 +359,7 @@ export class UploadStaging {
     if (chunk.sha256 !== undefined && file.declaredSha256 !== undefined && file.declaredSha256 !== chunk.sha256) {
       throw new ToolInputError("digest_changed", "sha256 differs from the one given before", { path });
     }
-    if (file.received + bytes.byteLength > limits.maxFileBytes) throw new ToolInputError("file_too_large", "the file exceeds the per-file limit", { path, limit: limits.maxFileBytes });
+    if (file.received + bytes.byteLength > maxFile) throw new ToolInputError("file_too_large", "the file exceeds the per-file limit", { path, limit: maxFile });
     if (session.totalReceived + bytes.byteLength > limits.maxTotalBytes) throw new ToolInputError("upload_too_large", "the upload exceeds the total size limit", { limit: limits.maxTotalBytes });
     if (this.#stagedBytes + bytes.byteLength > this.#options.maxStagingBytes) throw new ToolInputError("server_busy", "the staging area is full; try again later");
 

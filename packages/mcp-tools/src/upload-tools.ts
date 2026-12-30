@@ -15,6 +15,8 @@ export type UploadLimitsView = {
   readonly maxFiles: number;
   readonly maxTotalBytes: number;
   readonly maxFileBytes: number;
+  /** Per-file limit of an artifact with `.manyforge/runtime.json`. */
+  readonly maxDynamicFileBytes: number;
   readonly maxPathBytes: number;
   /** Decoded bytes accepted by one put_files call. */
   readonly maxBytesPerCall: number;
@@ -52,6 +54,7 @@ export function createRemoteUploadTools(hooks: UploadHooks): readonly ToolDefini
     maxFiles: z.number().int(),
     maxTotalBytes: z.number().int(),
     maxFileBytes: z.number().int(),
+    maxDynamicFileBytes: z.number().int().describe("Per-file limit of an artifact with .manyforge/runtime.json (a compiled binary)"),
     maxPathBytes: z.number().int(),
     maxBytesPerCall: z.number().int(),
     maxFilesPerCall: z.number().int(),
@@ -62,7 +65,7 @@ export function createRemoteUploadTools(hooks: UploadHooks): readonly ToolDefini
       name: "begin_upload",
       title: "Begin upload",
       description:
-        "Start staging a compiled static site (for example an Astro dist/) for a project. Returns an upload_id, when it expires and the limits. Then call put_files until every file is sent, and finish_upload. Nothing becomes public. An upload that is not finished expires; at most two uploads per grant can be open at once.",
+        "Start staging a compiled static site (for example an Astro dist/) for a project. Returns an upload_id, when it expires and the limits. Then call put_files until every file is sent, and finish_upload. maxDynamicFileBytes applies only to an artifact with .manyforge/runtime.json: a static artifact with a file over maxFileBytes is refused by finish_upload (invalid_manifest, file-too-large). Nothing becomes public. An upload that is not finished expires; at most two uploads per grant can be open at once.",
       inputSchema: z.strictObject({ project_id: PROJECT_ID }),
       outputSchema: { uploadId: z.string(), projectId: z.string(), expiresAt: z.string(), limits: limitsShape },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },

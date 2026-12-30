@@ -112,6 +112,19 @@ describe("serve output and exit hooks", () => {
     expect(rec.output).toEqual([{ id, port: 3000, stream: "stderr", text: "TypeError: boom\n" }]);
   });
 
+  test("serve reports a dead process only after its last words were delivered, however late they arrive", async () => {
+    const h = make();
+    const rec = recorder();
+    const { runtime, id } = await started(h, rec.hooks, resettingPort());
+    const line = "server: error while loading shared libraries: libfoo.so.1: cannot open shared object file\n";
+    // The stream delivers well after the exit status, past serve's own 100 ms poll.
+    h.fake.execHandler = () => ({ exitCode: 127, stderr: [line], stderrGate: Bun.sleep(600) });
+    const error = (await runtime.serve(id, request).catch((e: unknown) => e)) as SandboxError;
+    expect(error.detail).toEqual({ code: "workload_exited", exitCode: 127 });
+    // A supervisor tears the sandbox down on this error, so the output must already have reached the hook.
+    expect(rec.output.map((chunk) => chunk.text)).toEqual([line]);
+  });
+
   test("a clean exit later on reports its code; a signal exit is 128 + signal", async () => {
     const h = make();
     const rec = recorder();

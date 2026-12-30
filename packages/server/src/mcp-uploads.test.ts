@@ -7,7 +7,7 @@ import { encodeArtifactUpload } from "@manyforge/artifacts";
 import { ToolInputError } from "@manyforge/mcp-tools";
 import { authorizedClient } from "./mcp-test-support";
 import { decodeStrictBase64, prepareStagingRoot, UploadStaging } from "./mcp-uploads";
-import { createProject, siteHost, setup, testMcpConfig, type Env } from "./test-support";
+import { createProject, siteHost, setup, testMcpConfig, type Env, setupObjectStore } from "./test-support";
 
 const MINUTE = 60_000;
 
@@ -333,6 +333,35 @@ describe("optional size and sha256, verified when given", () => {
 });
 
 describe("limits", () => {
+  test("begin_upload reports, and put_files enforces, the limit of an object store whose cache is smaller than configured", async () => {
+    await env.cleanup();
+    env = (await setupObjectStore({ mode: "artifact-hosting", mcp, cacheBytes: 300, limits: { maxEntries: 3, maxTotalBytes: 2_000, maxFileBytes: 20, maxPathBytes: 50, maxDynamicFileBytes: 400 } })) as unknown as Env; // only the server is used
+    const { client, projectId } = await admin();
+    const started = ok(await call(client, "begin_upload", { project_id: projectId }));
+    expect(started.limits).toMatchObject({ maxFileBytes: 20, maxDynamicFileBytes: 300 });
+    expect(errorOf(await put(client, started.uploadId as string, [{ path: "server", offset: 0, data_base64: b64("a"), size: 301 }]))).toMatchObject({ code: "file_too_large", details: { limit: 300 } });
+  });
+
+  test("a file over the static per-file limit is accepted in a dynamic artifact and refused at finish in a static one", async () => {
+    await env.cleanup();
+    env = await setup({ mode: "artifact-hosting", mcp, limits: { maxEntries: 3, maxTotalBytes: 2_000, maxFileBytes: 20, maxPathBytes: 50, maxDynamicFileBytes: 400 } });
+    const { client, projectId } = await admin();
+
+    const started = ok(await call(client, "begin_upload", { project_id: projectId }));
+    expect(started.limits).toMatchObject({ maxFileBytes: 20, maxDynamicFileBytes: 400 });
+    const staticId = started.uploadId as string;
+    expect(errorOf(await put(client, staticId, [{ path: "big.bin", offset: 0, data_base64: b64("a"), size: 401 }])).code).toBe("file_too_large");
+    ok(await put(client, staticId, [{ path: "big.bin", offset: 0, data_base64: b64("x".repeat(100)), last: true }]));
+    expect(errorOf(await call(client, "finish_upload", { upload_id: staticId }))).toMatchObject({ code: "invalid_manifest", details: { reason: "file-too-large" } });
+
+    const elf = `\x7fELF\x02\x01\x01${"\0".repeat(9)}\x02\0\x3e\0\x01\0\0\0\0\x10\x40\0${"\0".repeat(36)}${"x".repeat(100)}`;
+    const descriptor = JSON.stringify({ schema: 1, kind: "binary", runtime: "linux-x64-v1", entry: "server", health: { path: "/h" } });
+    const id = await begin(client, projectId);
+    ok(await put(client, id, [{ path: "server", offset: 0, data_base64: b64(elf), last: true }]));
+    ok(await put(client, id, [{ path: ".manyforge/runtime.json", offset: 0, data_base64: b64(descriptor), last: true }]));
+    expect(ok(await call(client, "finish_upload", { upload_id: id }))).toMatchObject({ fileCount: 2, runtime: { kind: "binary" } });
+  });
+
   test("bytes per file, bytes in total and files in total", async () => {
     await env.cleanup();
     env = await setup({ mcp, limits: { maxEntries: 3, maxTotalBytes: 30, maxFileBytes: 20, maxPathBytes: 50 } });

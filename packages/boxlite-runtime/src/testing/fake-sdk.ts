@@ -36,6 +36,8 @@ export type ExecScript = {
   readonly waitThrows?: Error;
   /** The streams never close (a grandchild holding the pipe): `next()` stays pending after the chunks. */
   readonly stuckStreams?: boolean;
+  /** stderr arrives only after this resolves, which may be after `wait()` reported the exit. */
+  readonly stderrGate?: Promise<unknown>;
 };
 
 export type FakeBox = {
@@ -151,10 +153,11 @@ export class FakeBoxlite {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const stream = (chunks: readonly string[] | undefined): BoxliteExecStream => {
+    const stream = (chunks: readonly string[] | undefined, after?: Promise<unknown>): BoxliteExecStream => {
       const queue = [...(chunks ?? [])];
       return {
         async next() {
+          await after;
           if (queue.length > 0) return queue.shift() as string;
           if (script.stuckStreams) await new Promise<never>(() => undefined);
           if (script.hang) await gate;
@@ -164,7 +167,7 @@ export class FakeBoxlite {
     };
     return {
       stdout: async () => stream(script.stdout),
-      stderr: async () => stream(script.stderr),
+      stderr: async () => stream(script.stderr, script.stderrGate),
       wait: async () => {
         if (script.waitThrows) throw script.waitThrows;
         if (script.hang) await gate;

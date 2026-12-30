@@ -7,7 +7,8 @@ import { type UploadedArtifact, uploadedArtifactSchema } from "./schemas";
  *   u32 big-endian N | N bytes of manifest JSON | file bytes back to back
  *
  * Files follow in manifest order sorted by the UTF-8 bytes of `path`. The browser sets
- * `Content-Length` from the Blob, which is exactly `4 + N + sum(sizes)`. The server re-validates
+ * `Content-Length` from the Blob, which is exactly `4 + N + sum(sizes)`, or the gzipped size when
+ * that is above 64 MiB and the body is sent with `Content-Encoding: gzip`. The server re-validates
  * every path, size and hash; the checks here only fail early with a clear message.
  */
 export const ARTIFACT_CONTENT_TYPE = "application/vnd.manyforge.artifact.v1";
@@ -18,9 +19,13 @@ export const ARTIFACT_LIMITS = {
   maxTotalBytes: 256 * 1024 * 1024,
   maxFileBytes: 64 * 1024 * 1024,
   maxPathBytes: 512,
+  maxDynamicFileBytes: 128 * 1024 * 1024,
 } as const;
 
-export type ArtifactLimits = { maxEntries: number; maxTotalBytes: number; maxFileBytes: number; maxPathBytes: number };
+export type ArtifactLimits = { maxEntries: number; maxTotalBytes: number; maxFileBytes: number; maxPathBytes: number; maxDynamicFileBytes?: number };
+
+/** Framed bodies above this are gzipped: a proxy in front of the server may cap request bodies (Cloudflare: 100 MB). */
+export const COMPRESS_ABOVE_BYTES = 64 * 1024 * 1024;
 
 /** One file to upload: its path inside the artifact and its bytes. */
 export type ArtifactInputFile = { readonly path: string; readonly blob: Blob };
@@ -30,7 +35,9 @@ export type ManifestEntry = { path: string; size: number; sha256: string };
 export type PreparedArtifact = {
   readonly entries: readonly ManifestEntry[];
   readonly body: Blob;
+  /** The size of `body`, as sent. */
   readonly contentLength: number;
+  readonly contentEncoding?: "gzip";
   readonly totalBytes: number;
 };
 
@@ -100,12 +107,15 @@ export async function prepareArtifact(
 
   const seen = new Set<string>();
   let totalBytes = 0;
+  // Only an artifact with a runtime descriptor may hold one large program.
+  const dynamic = files.some((file) => file.path === ".manyforge/runtime.json");
+  const maxFileBytes = dynamic ? Math.max(limits.maxFileBytes, limits.maxDynamicFileBytes ?? 0) : limits.maxFileBytes;
   for (const file of files) {
     const problem = artifactPathProblem(file.path, limits.maxPathBytes);
     if (problem) throw new ArtifactPrepareError(problem, `caminho inválido (${problem}): ${file.path}`);
     if (seen.has(file.path)) throw new ArtifactPrepareError("duplicate-path", `caminho repetido: ${file.path}`);
     seen.add(file.path);
-    if (file.blob.size > limits.maxFileBytes) throw new ArtifactPrepareError("file-too-large", `arquivo grande demais: ${file.path}`);
+    if (file.blob.size > maxFileBytes) throw new ArtifactPrepareError("file-too-large", `arquivo grande demais: ${file.path}`);
     totalBytes += file.blob.size;
     if (totalBytes > limits.maxTotalBytes) throw new ArtifactPrepareError("total-too-large", "o artefato passa do limite total");
   }
@@ -132,7 +142,9 @@ export async function prepareArtifact(
   new DataView(head.buffer).setUint32(0, json.byteLength, false);
   head.set(json, 4);
   const body = new Blob([head, ...sorted.map((f) => f.blob)], { type: ARTIFACT_CONTENT_TYPE });
-  return { entries, body, contentLength: head.byteLength + totalBytes, totalBytes };
+  if (body.size <= COMPRESS_ABOVE_BYTES) return { entries, body, contentLength: body.size, totalBytes };
+  const gzipped = await new Response(body.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+  return { entries, body: gzipped, contentLength: gzipped.size, contentEncoding: "gzip", totalBytes };
 }
 
 export type UploadOptions = {
@@ -154,6 +166,7 @@ export function uploadArtifact(projectId: string, artifact: PreparedArtifact, op
     xhr.responseType = "text";
     for (const [name, value] of Object.entries(baseHeaders())) xhr.setRequestHeader(name, value);
     xhr.setRequestHeader("Content-Type", ARTIFACT_CONTENT_TYPE);
+    if (artifact.contentEncoding !== undefined) xhr.setRequestHeader("Content-Encoding", artifact.contentEncoding);
     xhr.upload.onprogress = (event) => options.onProgress?.(event.loaded, event.lengthComputable ? event.total : artifact.contentLength);
 
     const abort = () => xhr.abort();

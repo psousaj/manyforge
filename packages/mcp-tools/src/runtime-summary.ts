@@ -6,8 +6,8 @@ import { z } from "zod";
  */
 export const RUNTIME_SUMMARY = z
   .object({
-    kind: z.enum(["astro-ssr", "elysia"]),
-    runtime: z.string().describe("Runtime alias from the built-in catalog, for example bun-1.4.5"),
+    kind: z.enum(["astro-ssr", "elysia", "binary"]),
+    runtime: z.string().describe("Runtime alias from the built-in catalog: bun-1.4.5, or linux-x64-v1 for a compiled binary"),
     entry: z.string().describe("The server entry file inside the artifact"),
     healthPath: z.string().describe("Path the platform probes before routing traffic"),
     env: z.object({
@@ -19,7 +19,7 @@ export const RUNTIME_SUMMARY = z
   .describe("The runtime the artifact declares, or null for a static artifact");
 
 export type RuntimeSummaryView = {
-  readonly kind: "astro-ssr" | "elysia";
+  readonly kind: "astro-ssr" | "elysia" | "binary";
   readonly runtime: string;
   readonly entry: string;
   readonly healthPath: string;

@@ -8,6 +8,7 @@ Agents -> authenticated REST/MCP -> TypeScript control plane -> job scheduler ->
 
 - Astro SSG: prebuilt artifact upload or source built in disposable microVM; validated output copied to immutable release directory; VM destroyed. No dedicated runtime; today the ManyForge gateways serve the release behind Caddy, direct serving by Caddy is deferred.
 - Astro SSR and Elysia: build isolated, package immutable runtime artifact, boot microVM, healthcheck, register private upstream. Runtime compatibility including Astro adapter must be validated.
+- Compiled binaries (ADR 0012 amendment): the uploaded Linux x86-64 program is run as it is in a glibc guest; ManyForge does not build it.
 - A project may contain multiple services later; start with explicit workload type per deployment.
 
 ## Runtime boundary
