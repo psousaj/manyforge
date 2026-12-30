@@ -15,6 +15,7 @@ import { projectSettingsSchema } from "@/forms/schemas";
 import { zodForm } from "@/forms/typed-schema";
 import { describeError } from "@/lib/errors";
 import { useConfirmStore } from "@/stores/confirm";
+import EgressCard from "./EgressCard.vue";
 
 const props = defineProps<{ id: string }>();
 const router = useRouter();
@@ -109,6 +110,8 @@ async function askDelete(): Promise<void> {
         </div>
       </form>
     </section>
+
+    <EgressCard :key="id" :project-id="id" />
 
     <section class="border-destructive/50 bg-destructive/5 grid gap-3 rounded-lg border p-4" aria-labelledby="danger-title">
       <div class="flex items-start gap-3">

@@ -150,11 +150,16 @@ export const instanceSchema = z.object({
   expiresAt: iso.nullable().optional(),
   lastUsedAt: iso.nullable().optional(),
   memoryMiB: z.number().optional(),
+  /** The internet access its VM was created with; absent while it has no VM, and from older servers. */
+  egress: z.string().optional(),
 });
 
 export const projectRuntimeSchema = z.object({
   group: nullableString.optional().transform((v) => v ?? null),
-  egress: z.string(),
+  /** The saved setting; what a running VM has is in its instance. */
+  egress: z.string().optional(),
+  /** A replaced VM with the previous policy could not be confirmed destroyed yet; the server keeps retrying. */
+  egressCleanupPending: z.boolean().optional().transform((v) => v === true),
   production: z
     .object({ digest, dynamic: z.boolean(), state: z.string(), instance: instanceSchema.nullable() })
     .nullable(),
@@ -172,6 +177,16 @@ export const projectRuntimeSchema = z.object({
   instances: z.array(instanceSchema),
 });
 export type ProjectRuntime = z.output<typeof projectRuntimeSchema>;
+
+export const egressPolicies = ["none", "public_internet"] as const;
+export type EgressPolicy = (typeof egressPolicies)[number];
+/** `rollout` is `null` when no VM had to be replaced; `cleanupPending`: a VM with the other policy may still be running. */
+export const egressUpdatedSchema = z.object({
+  egress: z.enum(egressPolicies),
+  rollout: z.object({ rolloutId: nullableString, state: z.string() }).nullable(),
+  cleanupPending: z.boolean().optional().transform((v) => v === true),
+});
+export type EgressUpdated = z.output<typeof egressUpdatedSchema>;
 
 export const serverRuntimeSchema = z.object({
   reconciled: z.boolean(),

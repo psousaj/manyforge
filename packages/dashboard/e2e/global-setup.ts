@@ -26,7 +26,7 @@ export const DEFAULT_PROXY_PORT = 18443;
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
 
-function freePort(): Promise<number> {
+export function freePort(): Promise<number> {
   return new Promise((done, fail) => {
     const probe = createNetServer();
     probe.once("error", fail);
@@ -39,7 +39,7 @@ function freePort(): Promise<number> {
 }
 
 /** Resolves on the server's own "listening" line; rejects with what it printed if it exits first. */
-function started(child: ChildProcess): Promise<void> {
+export function started(child: ChildProcess): Promise<void> {
   return new Promise((done, fail) => {
     let output = "";
     const onData = (chunk: Buffer) => {
@@ -52,7 +52,7 @@ function started(child: ChildProcess): Promise<void> {
   });
 }
 
-function exited(child: ChildProcess): Promise<void> {
+export function exited(child: ChildProcess): Promise<void> {
   return new Promise((done) => {
     if (child.exitCode !== null || child.signalCode !== null) return done();
     child.once("exit", () => done());
@@ -68,6 +68,41 @@ function listen(server: TlsServer, port: number): Promise<void> {
   });
 }
 
+/**
+ * The TLS front for a server on `serverPort`: a throwaway self-signed certificate for the management host (written to `work`), every
+ * request relayed with its headers intact. Resolves with the function that closes it.
+ */
+export async function startTlsFront({ work, serverPort, proxyPort }: { work: string; serverPort: number; proxyPort: number }): Promise<() => Promise<void>> {
+  execFileSync(
+    "openssl",
+    [
+      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
+      "-keyout", join(work, "key.pem"), "-out", join(work, "cert.pem"), "-subj", `/CN=${MANAGEMENT_HOST}`, "-addext", `subjectAltName=DNS:${MANAGEMENT_HOST}`,
+    ],
+    { stdio: "ignore" },
+  );
+
+  const front = createTlsServer({ key: readFileSync(join(work, "key.pem")), cert: readFileSync(join(work, "cert.pem")) }, (incoming, outgoing) => {
+    const upstream = httpRequest(
+      { host: "127.0.0.1", port: serverPort, method: incoming.method, path: incoming.url, headers: incoming.headers },
+      (answer) => {
+        outgoing.writeHead(answer.statusCode ?? 502, answer.headers);
+        answer.pipe(outgoing);
+      },
+    );
+    upstream.on("error", () => {
+      if (!outgoing.headersSent) outgoing.writeHead(502);
+      outgoing.end();
+    });
+    incoming.pipe(upstream);
+  });
+  await listen(front, proxyPort);
+  return async () => {
+    front.closeAllConnections();
+    await new Promise<void>((done) => front.close(() => done()));
+  };
+}
+
 export default async function globalSetup(): Promise<() => Promise<void>> {
   const bun = process.env.BUN ?? "bun";
   const proxyPort = Number(process.env.E2E_PROXY_PORT ?? DEFAULT_PROXY_PORT);
@@ -79,16 +114,6 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   const hashed = spawnSync(bun, [join(repoRoot, "packages/server/src/hash-password-main.ts")], { input: `${OPERATOR_PASSWORD}\n`, encoding: "utf8" });
   if (hashed.status !== 0) throw new Error(`hash-password failed: ${hashed.stderr}`);
   const operatorHash = hashed.stdout.trim();
-
-  // A throwaway certificate for the management host.
-  execFileSync(
-    "openssl",
-    [
-      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
-      "-keyout", join(work, "key.pem"), "-out", join(work, "cert.pem"), "-subj", `/CN=${MANAGEMENT_HOST}`, "-addext", `subjectAltName=DNS:${MANAGEMENT_HOST}`,
-    ],
-    { stdio: "ignore" },
-  );
 
   const serverPort = await freePort();
   const server = spawn(bun, [join(repoRoot, "packages/server/src/main.ts")], {
@@ -110,28 +135,13 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   });
   await started(server);
 
-  const front = createTlsServer({ key: readFileSync(join(work, "key.pem")), cert: readFileSync(join(work, "cert.pem")) }, (incoming, outgoing) => {
-    const upstream = httpRequest(
-      { host: "127.0.0.1", port: serverPort, method: incoming.method, path: incoming.url, headers: incoming.headers },
-      (answer) => {
-        outgoing.writeHead(answer.statusCode ?? 502, answer.headers);
-        answer.pipe(outgoing);
-      },
-    );
-    upstream.on("error", () => {
-      if (!outgoing.headersSent) outgoing.writeHead(502);
-      outgoing.end();
-    });
-    incoming.pipe(upstream);
-  });
-  await listen(front, proxyPort);
+  const closeFront = await startTlsFront({ work, serverPort, proxyPort });
 
   // Workers inherit this: the browser maps the management host (default port) to the TLS front.
   process.env.E2E_PROXY_PORT = String(proxyPort);
 
   return async () => {
-    front.closeAllConnections();
-    await new Promise<void>((done) => front.close(() => done()));
+    await closeFront();
     server.kill("SIGTERM");
     await exited(server);
     rmSync(work, { recursive: true, force: true });

@@ -20,11 +20,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { keys, useAction, usePreviews } from "@/composables/queries";
+import { keys, useAction, usePreviews, useProjectRuntime } from "@/composables/queries";
 import { useReleaseActions } from "@/composables/release-actions";
 import { useBulkRun, useSelection } from "@/composables/selection";
 import { MAX_PREVIEW_HOURS, createPreviewSchema } from "@/forms/schemas";
 import { zodForm } from "@/forms/typed-schema";
+import { outdatedPreviewDigests } from "@/lib/egress";
 import { toastError } from "@/lib/errors";
 import { listForConfirm } from "@/lib/bulk";
 import { formatRelative, shortDigest } from "@/lib/format";
@@ -148,7 +149,11 @@ async function askDelete(p: Addressable): Promise<void> {
   if (ok) await remove.mutateAsync(p.previewId).catch(() => undefined);
 }
 
-const canRestart = (p: PreviewRow) => p.instance !== null && ["paused", "failed", "unavailable"].includes(p.instance.state);
+/** A running preview whose VM has the project's previous internet access: the server replaces it on restart. */
+const runtime = useProjectRuntime(() => props.id);
+const outdatedDigests = computed(() => outdatedPreviewDigests(runtime.data.value));
+const canRestart = (p: PreviewRow) =>
+  p.instance !== null && (["paused", "failed", "unavailable"].includes(p.instance.state) || (p.instance.state === "ready" && outdatedDigests.value.has(p.digest)));
 
 // Bulk -------------------------------------------------------------------------------------------------
 

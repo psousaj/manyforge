@@ -1,5 +1,6 @@
 import { toast } from "vue-sonner";
 import { isApiError } from "@/api";
+import { egressWasSaved } from "@/lib/egress";
 
 /** Short pt-BR explanations for the API's fixed codes; the code itself is always shown too. */
 const MESSAGES: Record<string, string> = {
@@ -61,6 +62,7 @@ const MESSAGES: Record<string, string> = {
   project_deletion_failed: "A exclusão parou no meio. Repita para concluir.",
   project_deletion_timeout: "A exclusão ainda está em andamento. Repita para aguardar.",
   invalid_request: "Requisição inválida.",
+  not_found: "Este servidor não tem esse recurso. Atualize o ManyForge.",
   internal_error: "Erro interno do servidor.",
 };
 
@@ -68,6 +70,10 @@ export function describeError(error: unknown): { title: string; description: str
   if (isApiError(error)) {
     const known = MESSAGES[error.code];
     const status = error.status ? ` (HTTP ${error.status})` : "";
+    if (egressWasSaved(error)) {
+      const reason = error.code === "runtime_unavailable" ? "O servidor não conseguiu trocar a máquina virtual agora." : (known ?? error.message);
+      return { title: "Escolha salva, mas não aplicada ao app no ar.", description: `${reason} ${error.code}${status}` };
+    }
     const serverMessage = known && error.message !== error.code ? `: ${error.message}` : "";
     return { title: known ?? error.message, description: `${error.code}${status}${serverMessage}` };
   }

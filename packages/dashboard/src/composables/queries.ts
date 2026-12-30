@@ -34,8 +34,13 @@ export function useProject(id: MaybeRefOrGetter<string>) {
 export const useReleases = (id: MaybeRefOrGetter<string>) =>
   useQuery({ queryKey: computed(() => keys.releases(toValue(id))), queryFn: () => api.listReleases(toValue(id), { limit: 50 }) });
 
-export const useProjectRuntime = (id: MaybeRefOrGetter<string>) =>
-  useQuery({ queryKey: computed(() => keys.runtime(toValue(id))), queryFn: () => api.getProjectRuntime(toValue(id)) });
+/** `refetchInterval`: for a screen that is following a change of the runtime; `false` otherwise. */
+export const useProjectRuntime = (id: MaybeRefOrGetter<string>, refetchInterval: MaybeRefOrGetter<number | false> = false) =>
+  useQuery({
+    queryKey: computed(() => keys.runtime(toValue(id))),
+    queryFn: () => api.getProjectRuntime(toValue(id)),
+    refetchInterval: computed(() => toValue(refetchInterval)),
+  });
 
 export const usePreviews = (id: MaybeRefOrGetter<string>) =>
   useQuery({ queryKey: computed(() => keys.previews(toValue(id))), queryFn: () => api.listPreviews(toValue(id)) });
@@ -73,6 +78,8 @@ export function useAction<TVars, TResult>(options: {
   success?: string | ((result: TResult, vars: TVars) => string | null);
   invalidate?: (vars: TVars, result: TResult | undefined) => readonly (readonly unknown[])[];
   onSuccess?: (result: TResult, vars: TVars) => void;
+  /** Failures the screen itself explains: no toast for them. */
+  silent?: (error: unknown) => boolean;
 }) {
   const client = useQueryClient();
   return useMutation({
@@ -82,7 +89,9 @@ export function useAction<TVars, TResult>(options: {
       if (message) toast.success(message);
       options.onSuccess?.(result, vars);
     },
-    onError: (error) => toastError(error),
+    onError: (error) => {
+      if (!options.silent?.(error)) toastError(error);
+    },
     onSettled: async (result, _error, vars) => {
       for (const key of options.invalidate?.(vars, result) ?? []) await client.invalidateQueries({ queryKey: key });
     },

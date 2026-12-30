@@ -2,6 +2,7 @@ import { z } from "zod";
 import { type Http, seg } from "./http";
 import {
   type AuthProvider,
+  type EgressPolicy,
   type ProjectSummary,
   type ReleaseOutcome,
   authConfigSchema,
@@ -11,6 +12,7 @@ import {
   databaseSchema,
   domainListSchema,
   domainSchema,
+  egressUpdatedSchema,
   envListSchema,
   envUpdatedSchema,
   logsSchema,
@@ -88,6 +90,9 @@ export function createApi(http: Http) {
     // Runtime
     getServerRuntime: () => request({ method: "GET", path: "/v1/runtime", schema: serverRuntimeSchema }),
     getProjectRuntime: (id: string) => request({ method: "GET", path: `${project(id)}/runtime`, schema: projectRuntimeSchema }),
+    /** Saves the project's internet access and moves the live app to it (a health-gated replacement of its VM). */
+    setEgress: (id: string, egress: EgressPolicy) =>
+      request({ method: "PUT", path: `${project(id)}/runtime/egress`, body: { egress }, schema: egressUpdatedSchema }),
 
     // Releases
     listReleases: (id: string, opts: { limit?: number; beforeSeq?: number } = {}) =>
